@@ -446,27 +446,60 @@ static int l_quit(lua_State *L) { (void)L; CloseApp(); return 0; }
  * koshim-заглушка ReaderUI кинет ошибку, и плагин покажет своё штатное
  * «Не удалось открыть файл». Читалку НЕ сопровождаем CloseApp: прошивка
  * сама переключает задачи; если она вернёт нас из книги, перерисовку
- * сделает EVT_SHOW. Возврат: ret < 0 — ошибка прошивки (false для Lua). */
-static int l_open_book(lua_State *L)
-{
-    static int (*p_open_book)(const char *, const char *, int) = NULL;
-    static int resolved = 0;
-    const char *path = luaL_checkstring(L, 1);
+ * сделает EVT_SHOW. Возврат: ret < 0 — ошибка прошивки (false для Lua).
+ *
+ * ОТЛОЖЕННЫЙ ЗАПУСК (фикс «зависает на открытой книге»): вызов из Lua-события
+ * означал, что весь стек Lua (тап -> ConfirmBox -> openBook) оставался
+ * занят на момент переключения задач, все события сваливались в
+ * re-entrancy guard, а перерисовка/flush гонки с уже стартующей читалкой
+ * шли внутри того же события. Теперь Lua-вызов ТОЛЬКО запоминает путь
+ * (возврат true сразу), а OpenBook прошивка вызывает lua_event() ПОСЛЕ
+ * завершения события: Lua-стек свободен, G_lua_busy=0, отложенный кадр
+ * UIM:flush() уже отрисован, очередь EXIT обработана. Пока Lua занят
+ * долгой операцией, отложенный запуск дожидается конца события. */
+static char s_deferred_book[2048] = {0};
+static int s_deferred_book_pending = 0;
 
+/* Один dlsym на процесс (как у iv_sleep): указатель и факт наличия символа */
+static int (*open_book_fn(void))(const char *, const char *, int)
+{
+    static int (*p)(const char *, const char *, int) = NULL;
+    static int resolved = 0;
     if (!resolved) {
         resolved = 1;
-        p_open_book = (int (*)(const char *, const char *, int))
+        p = (int (*)(const char *, const char *, int))
             dlsym(RTLD_DEFAULT, "OpenBook");
-        logmarkf("OpenBook: %s", p_open_book ? "dlsym ok — книги открываются системной читалкой"
-                                             : "нет в libinkview — открытие книг недоступно");
+        logmarkf("OpenBook: %s", p
+            ? "dlsym ok — книги открываются системной читалкой (отложенный запуск)"
+            : "нет в libinkview — открытие книг недоступно");
     }
-    if (!p_open_book) { lua_pushboolean(L, 0); return 1; }
+    return p;
+}
 
-    {
-        int ret = p_open_book(path, NULL, 0);
-        logmarkf("OpenBook: path='%s' ret=%d", path, ret);
-        lua_pushboolean(L, ret >= 0);
+static void deferred_open_book(void)
+{
+    int (*p)(const char *, const char *, int) = open_book_fn();
+    int ret;
+
+    s_deferred_book_pending = 0;
+    if (!p) {
+        logmark("OpenBook: отложенный запуск невозможен (нет символа)");
+        return;
     }
+    ret = p(s_deferred_book, NULL, 0);
+    logmarkf("OpenBook: path='%s' ret=%d", s_deferred_book, ret);
+}
+
+static int l_open_book(lua_State *L)
+{
+    const char *path = luaL_checkstring(L, 1);
+
+    /* Символа нет — честный false ещё из Lua: koshim-заглушка ReaderUI
+     * кинет ошибку, и плагин покажет «Не удалось открыть файл». */
+    if (!open_book_fn()) { lua_pushboolean(L, 0); return 1; }
+    snprintf(s_deferred_book, sizeof(s_deferred_book), "%s", path);
+    s_deferred_book_pending = 1;
+    lua_pushboolean(L, 1);
     return 1;
 }
 
@@ -686,6 +719,76 @@ static void lua_event(int type, int par1, int par2)
         logmark("EVT_EXIT: отложенный (пришёл во время долгой Lua-операции)");
         handler(EVT_EXIT, 0, 0);
     }
+    /* Отложенный запуск книги (см. комментарий к host.open_book): строго
+     * ПОСЛЕ завершения Lua-события. Если приложение закрылось (EXIT),
+     * запуск отменяем — открывать книгу из умирающего процесса нельзя. */
+    if (s_deferred_book_pending) {
+        if (type == EVT_EXIT || G_exit_pending || !G_L) {
+            s_deferred_book_pending = 0;
+            logmark("OpenBook: отложенный запуск отменён (EXIT)");
+        } else {
+            deferred_open_book();
+        }
+    }
+}
+
+/* Тик таймера прошивки (SetHardTimer -> timer_trampoline): вызывает
+ * app.on_timer() под pcall — тот выполняет созревшие таймеры UIManager
+ * (закрытие InfoMessage по timeout) и отрисовывает подложку. Контекст —
+ * цикл inkview ВНЕ handler(): если Lua занят долгой операцией (G_lua_busy,
+ * перекачка событий через iv_sleep), тик пропускается — созревшие таймеры
+ * выполнит ближайшее событие ввода (прежняя семантика, ничего не ломается). */
+static void timer_trampoline(void)
+{
+    if (!G_L || G_lua_busy) return;
+    lua_getglobal(G_L, "app");
+    if (!lua_istable(G_L, -1)) { lua_pop(G_L, 1); return; }
+    lua_getfield(G_L, -1, "on_timer");
+    if (!lua_isfunction(G_L, -1)) { lua_pop(G_L, 2); return; }
+    G_lua_busy = 1; /* на время колбэка — как в lua_event() */
+    if (lua_pcall(G_L, 0, 0, 0) != 0) {
+        const char *err = lua_tostring(G_L, -1);
+        snprintf(G_lua_errbuf, sizeof(G_lua_errbuf), "Ошибка Lua on_timer:\n%s",
+                 err ? err : "(нет текста)");
+        G_lua_error = G_lua_errbuf;
+        logmarkf("LUA ERROR %s", G_lua_errbuf);
+        lua_pop(G_L, 1);
+    }
+    lua_pop(G_L, 1); /* app */
+    G_lua_busy = 0;
+}
+
+/* host.set_timer(ms) -> boolean — одноразовый таймер прошивки на тик
+ * app.on_timer. inkview.h (сверено по PBSDK/include/inkview.h, SDK 5/6):
+ *   typedef void (*iv_timerproc)();
+ *   void SetHardTimer(const char *name, iv_timerproc tproc, int ms);
+ *   void ClearTimer(iv_timerproc tproc);
+ * «Hard» — срабатывает из цикла inkview независимо от событий ввода;
+ * таймеров на один колбэк — один (ClearTimer перед установкой). dlsym как
+ * у iv_sleep/OpenBook: символа нет -> false — тогда закрытие InfoMessage
+ * по timeout доедает ближайшее событие ввода (прежнее поведение). */
+static int l_set_timer(lua_State *L)
+{
+    typedef void (*iv_timerproc)();
+    static void (*p_set_hard_timer)(const char *, iv_timerproc, int) = NULL;
+    static void (*p_clear_timer)(iv_timerproc) = NULL;
+    static int resolved = 0;
+    int ms = (int)luaL_checkinteger(L, 1);
+
+    if (!resolved) {
+        resolved = 1;
+        p_set_hard_timer = (void (*)(const char *, iv_timerproc, int))
+            dlsym(RTLD_DEFAULT, "SetHardTimer");
+        p_clear_timer = (void (*)(iv_timerproc))dlsym(RTLD_DEFAULT, "ClearTimer");
+        logmarkf("SetHardTimer: %s", p_set_hard_timer
+            ? "dlsym ok — закрытие сообщений по таймеру прошивки доступно"
+            : "нет в libinkview — закрытие сообщений по таймеру недоступно");
+    }
+    if (!p_set_hard_timer || ms <= 0) { lua_pushboolean(L, 0); return 1; }
+    if (p_clear_timer) p_clear_timer(timer_trampoline);
+    p_set_hard_timer("atsync_uim", timer_trampoline, ms);
+    lua_pushboolean(L, 1);
+    return 1;
 }
 
 /* Диагностика "тапы не доходят": состояние задачи и ввода. Все функции —
@@ -894,6 +997,7 @@ static int handler(int type, int par1, int par2)
                     { "net_ping",      l_net_ping },
                     { "sleep",         l_sleep },
                     { "time",          l_time },
+                    { "set_timer",     l_set_timer },
                     { "quit",          l_quit },
                     { "open_book",     l_open_book },
                     { "open_keyboard", l_open_keyboard },

@@ -170,11 +170,45 @@ function Chapter.new(title)
     return setmetatable({ title = title, children = {} }, Chapter)
 end
 function Chapter:add(element) if element and element:has_value() then self.children[#self.children + 1] = element end return self end
+
+--[[ «Только картинки»: элемент (p, div, figure — #text прозрачен) содержит
+одни <image> и ни одного символа текста. ]]
+local function images_only(el)
+    if el.value and el.value ~= "" then return false end
+    if #el.children == 0 then return false end
+    for _, ch in ipairs(el.children) do
+        if ch.name == "image" then
+            -- картинка
+        elseif ch.name == "#text" then
+            if not images_only(ch) then return false end
+        else
+            return false
+        end
+    end
+    return true
+end
+
+-- Плоский список картинок из элемента-контейнера (см. images_only).
+local function collect_images(el, out)
+    for _, ch in ipairs(el.children) do
+        if ch.name == "image" then out[#out + 1] = ch
+        elseif ch.name == "#text" then collect_images(ch, out) end
+    end
+end
+
 function Chapter:xml()
     local section = Element.new("section")
     if self.title and self.title ~= "" then section:add(Element.new("title"):add(paragraph(self.title))) end
     for _, child in ipairs(self.children) do
-        if child.name == "p" or child.name == "subtitle" or child.name == "image" or child.name == "empty-line" or child.name == "cite" then section:add(child)
+        -- Картинка абзацем (<p><img …></p> или <figure><img/></figure>):
+        -- выводим <image> прямо в section, вне <p>. Читалка рендерит такой
+        -- элемент отдельным блоком ПО ЦЕНТРУ страницы, а <image> внутри
+        -- <p> наследует стиль абзаца — картинка с красной строкой.
+        if images_only(child) then
+            local imgs = {}
+            collect_images(child, imgs)
+            for _, img in ipairs(imgs) do section:add(img) end
+        elseif child.name == "p" or child.name == "subtitle" or child.name == "image" or child.name == "empty-line" or child.name == "cite" then section:add(child)
         else section:add(paragraph():add(child)) end
     end
     return section

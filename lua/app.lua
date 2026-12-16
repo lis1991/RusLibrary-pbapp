@@ -29,6 +29,7 @@ local UIM = require("koshim.uimanager")
 local Client = require("AuthorTodayClient")
 local Storage = require("AuthorTodayStorage")
 local PBProgress = require("pb_progress")
+local FB2Lib = require("HTML2FB2Lib")
 
 -- main.lua плагина: та же строка-в-строку, что в KOReader-плагине
 local AuthorToday = require("main")
@@ -61,6 +62,116 @@ local function install_progress_bridge(plugin)
     end
 end
 
+--[[
+Обложка для серверных FB2 (фикс «обложки нет у всех книг»). Сервер
+/v1/work/{id}/download отдаёт файл БЕЗ coverpage и без binary обложки —
+а ветка сборки из глав (main.lua) обложку кладёт только для книг,
+скачанных через расшифровку глав. Поэтому большинство книг (всё, что
+скачано с сервера) приходит без обложки.
+
+После syncOneWork: если книга собрана сервером (server_built) и в её FB2
+нет <coverpage>, качаем картинку (coverUrl из записи библиотеки; кеш
+cover.img — тот же файл, что использует сборщик из глав) и строковой
+вставкой добавляем <coverpage> в title-info и <binary> в конец FB2.
+Повтор не нужен: entry.cover_injected пишется в манифест книги.
+]]
+local function image_mime(data)
+    local sniffed = require("ATImageConv").sniffMime(data)
+    if sniffed == "image/bmp" then return sniffed end
+    return sniffed == "image/webp" and nil or sniffed
+end
+
+local function inject_server_cover(entry, lib_work)
+    local work_id = tostring(entry.id)
+    -- собранные из глав файлы обложку кладёт сам сборщик (add_cover);
+    -- флаг в манифесте: «обработка обложки завершена, больше не читать файл»
+    if entry.cover_injected or not entry.server_built then
+        entry.cover_injected = true
+        return
+    end
+    if not Storage:workSetting(work_id, "add_cover") then
+        entry.cover_injected = true -- осознанно без обложки (настройка)
+        return
+    end
+    local url = lib_work and lib_work.coverUrl or nil
+    if not url then return end -- URL появится при синке полной библиотеки
+    if url:find("format=webp", 1, true) then url = url:gsub("%?.*$", "") end
+    local data = Storage:readFile(entry.path)
+    if not data or not data:find("<FictionBook", 1, true)
+        or data:find("<coverpage", 1, true) then
+        entry.cover_injected = true -- файл не FB2 или обложка уже есть
+        return
+    end
+    -- картинка: сначала кеш книги, при промахе — сервер
+    local cache_path = Storage:getWorkCacheDir(work_id) .. "/cover.img"
+    local img, mime = Storage:readFile(cache_path), nil
+    if img then mime = image_mime(img) end
+    if not img or not mime then
+        local download = Client:downloadImage(url)
+        if not download.ok or not download.data then
+            -- без флага: попытка повторится при следующей синхронизации
+            host.log("cover: скачать не удалось (повторим при синке):",
+                tostring(download.error))
+            return
+        end
+        img = download.data
+        mime = download.mime or image_mime(img) or "image/jpeg"
+        Storage:writeFile(cache_path, img)
+    end
+    local suffix = mime == "image/png" and ".png" or mime == "image/gif" and ".gif" or ".jpg"
+    local id = "cover" .. suffix
+    local binary = string.format('<binary id="%s" content-type="%s">', id, mime)
+        .. FB2Lib.base64(img) .. "</binary>"
+    local coverpage = string.format('<coverpage><image l:href="#%s"/></coverpage>', id)
+    -- coverpage — внутрь title-info до <sequence>/<lang> (порядок схемы FB2:
+    -- ... coverpage?, sequence*, lang?), binary — перед </FictionBook>
+    local ti = data:find("<title-info>", 1, true)
+    local ti_close = data:find("</title-info>", 1, true)
+    local at = nil
+    if ti and ti_close then
+        local seq = data:find("<sequence", ti, true)
+        local lang = data:find("<lang", ti, true)
+        if seq and seq < ti_close then at = seq
+        elseif lang and lang < ti_close then at = lang
+        else at = ti_close end
+    end
+    if not at then
+        entry.cover_injected = true
+        host.log("cover: в файле нет title-info, вставка пропущена:", entry.path)
+        return
+    end
+    data = data:sub(1, at - 1) .. coverpage .. data:sub(at)
+    local fb_end = data:find("</FictionBook>", 1, true)
+    if fb_end then
+        data = data:sub(1, fb_end - 1) .. binary .. data:sub(fb_end)
+    end
+    if Storage:writeFile(entry.path, data) then
+        entry.cover_injected = true
+        Storage:saveWork(entry)
+        host.log("cover: обложка добавлена в серверный FB2:", entry.path)
+    end
+end
+
+-- Мост обложки: обёртка syncOneWork (запись манифеста уже сохранена
+-- движком плагина — флаг cover_injected ляжет вместе с saveWork выше).
+local function install_cover_bridge(plugin)
+    local orig_sync_one = plugin.syncOneWork
+    plugin.syncOneWork = function(self, lib_work, stats)
+        local ok, err = orig_sync_one(self, lib_work, stats)
+        if ok and lib_work and lib_work.id then
+            local entry = Storage:getWork(tostring(lib_work.id))
+            if entry then
+                local ok_inject, err_inject = pcall(inject_server_cover, entry, lib_work)
+                if not ok_inject then
+                    -- ошибка вставки не роняет синхронизацию
+                    host.log("cover: inject failed:", tostring(err_inject))
+                end
+            end
+        end
+        return ok, err
+    end
+end
+
 local KEY_BACK, KEY_HOME = 0x1b, 0x1a
 
 -- Таблица модуля. ОБЯЗАТЕЛЬНО до первого «function app.*» (0011): без неё
@@ -70,6 +181,10 @@ local KEY_BACK, KEY_HOME = 0x1b, 0x1a
 local app = {}
 
 local plugin = nil
+
+-- Для смоук-теста: вставка обложки проверяется напрямую (полный цикл
+-- syncOneWork в моке не прогоняется)
+app.inject_server_cover = inject_server_cover
 
 -- Импорт кук из data_dir/cookies.txt при старте. Файл НЕ удаляется:
 -- после успешного импорта переименовывается в cookies.imported (раньше
@@ -118,6 +233,15 @@ local function handle_tap(x, y)
     -- стек пуст (все меню закрыты) — приложение уже завершено в handle_key
 end
 
+--[[ Тик таймера прошивки (host.set_timer -> timer_trampoline в main.c):
+выполняет созревшие таймеры UIManager (закрытие InfoMessage по timeout)
+и, если закрытие оставило экран «грязным», рисует подложку. Входное
+событие отсутствует, поэтому flush нужен явно. ]]
+function app.on_timer()
+    UIM:tick()
+    UIM:flush()
+end
+
 local function handle_key(code)
     if not UIM:empty() then
         if code == KEY_HOME then
@@ -144,6 +268,7 @@ function app.on_event(evtype, par1, par2)
         try_import_cookies()
         plugin = AuthorToday:new()
         install_progress_bridge(plugin)
+        install_cover_bridge(plugin)
         plugin:init()
         -- стартового «домашнего» экрана больше нет: приложение сразу
         -- открывает меню плагина (требование пользователя)

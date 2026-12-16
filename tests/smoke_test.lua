@@ -130,6 +130,7 @@ local mock_routes = {
 
 local mock_state = { font = nil } -- изменяемое состояние мока (шрифт и т.п.)
 local update_log = {}             -- журнал host.update(mode): "full" | "partial"
+local timer_armed = {}            -- журнал host.set_timer(ms): таймеры прошивки
 
 -- объявлен ЗАРАНЕЕ: set_font_file ниже ссылается на mock_host.fs_mode из
 -- замыкания, а внутри собственного конструктора таблицы local ещё не в scope
@@ -152,6 +153,12 @@ mock_host = {
     net_status = function() return 0 end,
     sleep = function() end,
     time = function() return os.time() end,
+    -- одноразовый таймер прошивки (SetHardTimer в main.c): тик приходит в
+    -- app.on_timer; тесты двигают дедлайны вручную (UIM._timers[].at)
+    set_timer = function(ms)
+        timer_armed[#timer_armed + 1] = ms
+        return true
+    end,
     quit = function() end,
     data_dir = function() return TMP end,
     exec_dir = function() return root end,
@@ -450,6 +457,7 @@ check("app: EVT_INIT/EVT_SHOW доводят отрисовку до host.update
 -- стартового «домашнего» экрана больше нет: EVT_INIT сразу открывает меню
 -- плагина (раньше стек после EVT_INIT был пуст — домэкран рисовался мимо UIM)
 local UIM_app = require("koshim.uimanager")
+local FB2Lib15 = require("HTML2FB2Lib") -- для проверки base64 обложки в тесте 15
 check("app: домашнего экрана нет — меню открыто сразу после EVT_INIT",
     not UIM_app:empty(),
     "empty=" .. tostring(UIM_app:empty()))
@@ -824,9 +832,15 @@ check("sync: бесплатная книга — все главы",
     #plugin25:chaptersForSync({ price = 0 }, paid_chapters, nil) == 4)
 local with_locked = plugin25:chaptersForSync(
     { price = 179, isPurchased = false, freeChapterCount = 4 }, paid_chapters,
-    { locked_chapters = { ["2"] = "закрыта" } })
+    { locked_chapters = { ["2"] = "закрыта" }, locked_at = { ["2"] = os.time() } })
 check("sync: закрытые главы из манифеста не запрашиваются снова",
     #with_locked == 3 and with_locked[1].id == 1 and with_locked[2].id == 3)
+-- манифест без locked_at (старый): блокировка «остыла» — глава перепроверяется
+local old_locked = plugin25:chaptersForSync(
+    { price = 179, isPurchased = false, freeChapterCount = 4 }, paid_chapters,
+    { locked_chapters = { ["2"] = "закрыта" } })
+check("sync: старый манифест без locked_at — закрытая глава перепроверяется",
+    #old_locked == 4)
 
 -- i) покупка сохранённым на сервере способом: настройки, карты, заказ
 Storage:write("api_token", "smoke_pay_token")
@@ -1173,6 +1187,113 @@ check("notif: тап по уведомлению книги открывает �
             :find("Новая глава", 1, true) ~= nil,
     tostring(plugin25._menu_stack and plugin25._menu_stack[#plugin25._menu_stack].title))
 plugin25:closeMenu()
+
+------------------------------------------------------------------------
+-- 15. таймер прошивки (закрытие InfoMessage), обложка серверных FB2,
+--     картинки глав по центру страницы
+------------------------------------------------------------------------
+
+print("-- таймеры, обложка, картинки")
+
+local UIM15 = require("koshim.uimanager")
+
+-- a) одиночное сообщение: timeout=4 по умолчанию, подсказки «закроется
+-- само…» убраны, UIM:show arm-ит таймер прошивки, тик закрывает окно
+local msg15 = InfoMessage25:new{ text = "Сообщение, которое должно закрыться само." }
+msg15:paint()
+check("timer: одиночное сообщение получило timeout=4", msg15.timeout == 4,
+    tostring(msg15.timeout))
+check("timer: подсказки «закроется само…» убраны — футер пуст", #msg15._foot == 0,
+    tostring(#msg15._foot))
+local armed_before = #timer_armed
+UIM15._timers = {} -- чистый лист: только таймер этого сообщения
+UIM15:show(msg15)
+local armed_ms = timer_armed[#timer_armed]
+check("timer: UIM:show поставил таймер прошивки",
+    #timer_armed == armed_before + 1 and armed_ms ~= nil
+        and armed_ms >= 100 and armed_ms <= 4000,
+    tostring(armed_ms))
+local pager15 = InfoMessage25:new{ text = long25 }
+pager15:ensure_pages()
+check("timer: многостраничное окно не закрывается само",
+    pager15.timeout == nil and #pager15._pages > 1,
+    tostring(pager15.timeout) .. "/" .. tostring(#pager15._pages))
+local err15 = InfoMessage25:new{ text = "Ошибка с явным таймаутом.", timeout = 10 }
+err15:ensure_pages()
+check("timer: явный timeout не перекрывается", err15.timeout == 10)
+local stack15 = #UIM15._stack
+UIM15._timers[#UIM15._timers].at = os.time() - 1 -- дедлайн в прошлое
+check("timer: тик (app.on_timer) закрыл сообщение", pcall(function()
+    app.on_timer()
+end) and #UIM15._stack == stack15 - 1,
+    "стек " .. tostring(#UIM15._stack) .. "/" .. tostring(stack15))
+
+-- b) обложка серверных FB2: coverpage в title-info, binary в конец,
+-- флаг в манифесте, идемпотентность
+local tin_jpeg = "\255\216\255\224\0\16JFIF\0\1\1\0\0\1\0\1\0\0" -- JPEG-магия, >=12 байт
+mock_routes[#mock_routes + 1] = {
+    pattern = "images%.author%.today/cover%-test%.jpg",
+    response = function()
+        return 200, { ["content-type"] = "image/jpeg" }, tin_jpeg
+    end,
+}
+Storage:write("add_cover", true)
+local fb2_15 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    .. '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">'
+    .. "<description><title-info><genre>network_literature</genre><book-title>Тест</book-title>"
+    .. '<sequence name="Цикл"/><lang>ru</lang></title-info>'
+    .. "<document-info><id>h2f2l_1</id><version>1.0</version></document-info></description>"
+    .. "<body><section><p>Текст.</p></section></body></FictionBook>"
+local cover_entry = { id = "888", server_built = true, path = TMP .. "/cover_test.fb2" }
+Storage:writeFile(cover_entry.path, fb2_15)
+app.inject_server_cover(cover_entry,
+    { id = 888, coverUrl = "https://images.author.today/cover-test.jpg?format=webp" })
+local data15 = Storage:readFile(cover_entry.path)
+local cp_at = data15 and data15:find('<coverpage><image l:href="#cover.jpg"/></coverpage>', 1, true)
+local ti_at = data15 and data15:find("<title-info>", 1, true)
+local seq_at = data15 and data15:find("<sequence", 1, true)
+local lang_at = data15 and data15:find("<lang>", 1, true)
+local bin_at = data15 and data15:find('<binary id="cover.jpg"', 1, true)
+local fbend_at = data15 and data15:find("</FictionBook>", 1, true)
+check("cover: coverpage вставлен в title-info до <sequence> (порядок схемы FB2)",
+    cp_at and ti_at and seq_at and cp_at > ti_at and cp_at < seq_at,
+    tostring(cp_at) .. "/" .. tostring(seq_at))
+check("cover: binary обложки перед </FictionBook>",
+    bin_at and fbend_at and bin_at < fbend_at
+        and data15:find(FB2Lib15 and FB2Lib15.base64(tin_jpeg) or "", 1, true) ~= nil,
+    tostring(bin_at) .. "/" .. tostring(fbend_at))
+check("cover: манифест помечен cover_injected", cover_entry.cover_injected == true)
+local size15 = #data15
+local entry15b = { id = "888", server_built = true, path = cover_entry.path }
+app.inject_server_cover(entry15b, { id = 888,
+    coverUrl = "https://images.author.today/cover-test.jpg" })
+check("cover: повторная вставка пропущена (файл не тронут)",
+    entry15b.cover_injected == true and #Storage:readFile(cover_entry.path) == size15)
+
+-- c) картинки глав: <p><img/></p> и <div><img/></div> → <image> напрямую
+-- в section (читалка рендерит блоком по центру), смешанный абзац не тронут
+local xml15 = FB2:build({
+    id = "77", title = "Картинки", author = "Автор",
+}, {
+    { id = 1, title = "Глава", html = "<p>Текст до.</p>"
+        .. '<p><img src="a.jpg"/></p>'
+        .. '<div><img src="b.jpg"/></div>'
+        .. "<p>Текст с картинкой <img src=\"c.jpg\"/> внутри.</p>" },
+}, { add_cover = false, add_images = true, fetch_image = function(url)
+        return { ok = true, data = "IMG:" .. url, mime = "image/jpeg" }
+    end })
+check("img: <p><image> больше не выводится — картинка вне абзаца",
+    xml15:find("<p><image", 1, true) == nil)
+check("img: картинка из <p> вынесена в section",
+    xml15:find('<image l:href="#image1.jpg"></image>', 1, true) ~= nil)
+check("img: картинка из div/figure вынесена в section",
+    xml15:find('<image l:href="#image2.jpg"></image>', 1, true) ~= nil)
+check("img: binary обеих картинок на месте",
+    xml15:find('<binary content-type="image/jpeg" id="image1.jpg">', 1, true) ~= nil
+        and xml15:find('<binary content-type="image/jpeg" id="image2.jpg">', 1, true) ~= nil)
+check("img: смешанный абзац (текст+картинка) остался абзацем",
+    xml15:find("Текст с картинкой", 1, true) ~= nil
+        and xml15:find('<image l:href="#image3.jpg"></image>', 1, true) ~= nil)
 
 ------------------------------------------------------------------------
 

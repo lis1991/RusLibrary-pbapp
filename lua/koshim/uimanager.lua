@@ -11,8 +11,11 @@ UIManager:show(widget), UIManager:close(widget), UIManager:scheduleIn.
   - «транзитные» виджеты (InfoMessage) не копятся в стеке: новое сообщение
     заменяет предыдущее, пока не встретится несменяемый (меню, диалог) —
     иначе синхронизация с 30+ Trapper:info раздула бы стек;
-  - scheduleIn срабатывает на ближайшем событии ввода (отдельного потока
-    таймеров у хоста нет; для autosync-заглушки main.lua этого достаточно).
+  - scheduleIn ставит таймер ПРОШИВКИ на ближайший дедлайн (host.set_timer
+    = SetHardTimer через dlsym, тик приходит в app.on_timer): InfoMessage
+    с timeout действительно закрывается сам через 3–5 с. На прошивках без
+    SetHardTimer — прежняя семантика: таймеры доедают ближайшее событие
+    ввода (это видно в журнале строкой «SetHardTimer: …»).
 Экран рисуют сами виджеты через ui.lua/host.* — см. koshim/menu.lua и др. ]]
 local host = require("host")
 local refresh = require("koshim.refresh")
@@ -93,17 +96,39 @@ function UIM:empty() return #self._stack == 0 end
 function UIM:scheduleIn(seconds, fn)
     self._timers[#self._timers + 1] =
         { at = host.time() + math.max(0, tonumber(seconds) or 0), fn = fn }
+    self:arm_host_timer()
 end
 
--- Вызывается app.lua на каждом событии inkview (и в on_tap/on_key):
--- отдельного тика у хоста нет, таймеры доедают ближайшее событие.
+--[[ Одноразовый таймер прошивки на ближайший дедлайн. host.time() имеет
+секундное разрешение, SetHardTimer — миллисекунды: тик приходит с точностью
+до мс, но созревшим таймер считается по секундам (закрытие может запоздать
+до ~1 с — для InfoMessage с timeout 3–5 с это незаметно). Порог 100 мс не
+даёт устройству крутиться на таймерах «вхолостую». Если host.set_timer
+нет (смок-мок, прошивка без SetHardTimer) — прежнее поведение: дедлайны
+выполняются на ближайшем событии ввода (UIM:on_tap/on_key -> tick). ]]
+function UIM:arm_host_timer()
+    if not host.set_timer then return end -- смок-мок / прошивка без таймеров
+    local nearest = nil
+    for _, t in ipairs(self._timers) do
+        if not nearest or t.at < nearest then nearest = t.at end
+    end
+    local dt = nearest and (nearest - host.time()) or nil
+    if dt and dt > 0 then
+        host.set_timer(math.max(100, math.floor(dt * 1000)))
+    end
+end
+
+-- Вызывается app.lua на каждом событии inkview (on_tap/on_key) и из тика
+-- таймера прошивки (app.on_timer).
 function UIM:tick()
     if #self._timers == 0 then return end
-    local now, rest = host.time(), {}
+    local now, rest, fired = host.time(), {}, false
     for _, t in ipairs(self._timers) do
-        if t.at <= now then pcall(t.fn) else rest[#rest + 1] = t end
+        if t.at <= now then pcall(t.fn); fired = true else rest[#rest + 1] = t end
     end
     self._timers = rest
+    -- остались будущие дедлайны — таймер прошивки нужно переarm-ить
+    if fired or #rest > 0 then self:arm_host_timer() end
 end
 
 function UIM:on_tap(x, y)

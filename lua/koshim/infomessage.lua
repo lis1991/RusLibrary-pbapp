@@ -24,8 +24,14 @@ FreeSansFull (scripts/measure_font_widths.py): средняя буква 0.44 в
 разрыв, пустая строка — отбивка абзаца. Страницы считаются один раз на показ.
 
 Сообщение — транзитный виджет: следующее InfoMessage заменяет предыдущее.
-timeout (если задан) сработает на ближайшем событии ввода (отдельного
-потока таймеров у хоста нет). ]]
+
+ТАЙМЕР (фикс «закроется само, но не закрывается»): у одиночных сообщений
+(одна страница, без кнопки действия) без явного timeout ставится timeout
+4 с; закрытие выполняет таймер прошивки (SetHardTimer -> app.on_timer,
+см. uimanager). Тексты-подсказки «закроется само, либо тап по экрану» и
+«тап по экрану — закрыть» убраны (требование пользователя): футер пуст,
+тап мимо кнопок по-прежнему закрывает окно. Многостраничные окна и окна
+с кнопкой действия не закрываются сами — их читают/листают. ]]
 local host = require("host")
 local ui = require("ui")
 local oop = require("koshim.oop")
@@ -163,6 +169,11 @@ function InfoMessage:ensure_pages()
     end
     if #pages == 0 then pages[1] = "" end
     self._pages = pages
+    -- Одиночное сообщение без явного timeout закрывается само (4 с).
+    -- UIM:show после paint() видит widget.timeout и ставит таймер прошивки.
+    if #pages == 1 and not self.action_text and self.timeout == nil then
+        self.timeout = 4
+    end
 end
 
 function InfoMessage:paint()
@@ -187,9 +198,9 @@ function InfoMessage:paint()
             self._page > 1 and "стр. назад" or false,
             self._page < #self._pages and "вперёд" or "закрыть")
     else
-        local hint = self.timeout and "закроется само, либо тап по экрану"
-            or "тап по экрану — закрыть"
-        self._foot = ui.footer_bar(nil, hint)
+        -- подсказки «закроется само…» убраны: закрытие по таймеру прошивки
+        -- (timeout) или по тапу мимо кнопок
+        self._foot = ui.footer_bar(nil, nil)
     end
     refresh.after_paint()
 end
