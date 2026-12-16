@@ -692,6 +692,31 @@ function AuthorTodayClient:fetchChapter(work_id, chapter_id, user_id)
     return { ok = true, html = html }
 end
 
+--[[
+Живая ли веб-сессия: страница /reader/{workId} встраивает в JS-состояние
+userId: <число> для авторизованной сессии и userId: null — для
+неавторизованной. Проверено на сайте 2026-12-16: протухшие куки из
+браузера давали «userId: null» и отказ «Unauthorized» на КУПЛЕННУЮ
+платную главу — при этом страницы библиотеки рендерились с именем
+пользователя. На этом строится честная диагностика закрытых глав.
+]]
+function AuthorTodayClient:readerSessionAlive(work_id)
+    local url = string.format("%s/reader/%s", self.WEB, tostring(work_id))
+    local result, body = self:_fetchBody({
+        url = url,
+        headers = { ["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+    })
+    if not result.ok then
+        return { ok = false,
+            error = "Страница ридера недоступна (HTTP " .. tostring(result.status) .. ")" }
+    end
+    local index = ATUtils.parseReaderIndex(body or "")
+    if index and index.userId then
+        return { ok = true, user_id = tostring(index.userId) }
+    end
+    return { ok = false, error = "сервер не признаёт сессию (userId: null)" }
+end
+
 -- ------------------------------------------------------------------
 -- Библиотека и метаданные книги (мобильный API)
 -- ------------------------------------------------------------------

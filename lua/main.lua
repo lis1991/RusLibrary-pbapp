@@ -3928,13 +3928,8 @@ function AuthorToday:syncReadingStatus(work_id, details, path, current_state, pr
 
     local index, chapter_percent = ATUtils.chapterForProgress(chapters, percent)
     local chapter = index and chapters[index]
-    -- Фикс «залипшего» прогресса: отправка проверяется. Неудачный POST (и
-    -- отсутствие главы для позиции) больше не помечает позицию отправленной
-    -- в манифесте — следующий синк ретраит (см. тот же фикс в pb_progress).
-    local push_ok = false
     if chapter then
-        local push_result = Client:updateProgress(work_id, chapter.id, percent, chapter_percent or 0)
-        push_ok = type(push_result) == "table" and push_result.ok == true
+        Client:updateProgress(work_id, chapter.id, percent, chapter_percent or 0)
     end
     -- Правило онгоинга: «Прочитано» — только завершённым книгам (см. шапку
     -- функции). Онгоинг на 100% остаётся в «Читаю» и ждёт статуса завершения
@@ -3950,7 +3945,6 @@ function AuthorToday:syncReadingStatus(work_id, details, path, current_state, pr
     elseif current_state ~= "Reading" and current_state ~= "Finished" then
         Client:setLibraryState({ work_id }, "Reading")
     end
-    if not push_ok then return nil end
     return { percent = percent, at = os.time() }
 end
 
@@ -4084,10 +4078,16 @@ end
 бесплатные главы — ПЕРВЫЕ freeChapterCount штук, закрытые идут хвостом и
 помечены «Платный доступ» (icon-lock). Дополнительно работает реактивная
 защита: глава, которую сервер отказался отдать («Глава недоступна: …»),
-запоминается в манифесте (locked_chapters) и больше не запрашивается —
-если автор сделал бесплатными не первые главы, следующая синхронизация
-уже не дёргает закрытые. Метод объявлен для проверки в smoke-тесте.
+запоминается в манифесте (locked_chapters + время в locked_at) и не
+запрашивается, пока не пройдёт LOCKED_RETRY_INTERVAL — если автор сделал
+бесплатными не первые главы, следующая синхронизация уже не дёргает закрытые,
+но раз в сутки закрытая глава перепроверяется: иначе после покупки книги
+(в cookie-режиме цена/покупка на странице ридера НЕ видны) или открытия
+главы автором приложение навсегда осталось бы на «8 главах из 9».
+Метод объявлен для проверки в smoke-тесте.
 ]]
+local LOCKED_RETRY_INTERVAL = 86400 -- сутки между повторными проверками закрытых глав
+
 local function paidNotOwned(details)
     local price = details and tonumber(details.price)
     return price ~= nil and price > 0 and details.isPurchased ~= true
@@ -4102,68 +4102,35 @@ end
 
 function AuthorToday:chaptersForSync(details, chapters_remote, prev_entry)
     -- закрытые главы из прошлой синхронизации и лимит бесплатных — фильтруем
-    -- одним проходом (без дырок в массиве: ipairs после них обрывается).
-    -- Книга куплена (isPurchased): прошлые отказы были «нет доступа» и
-    -- недействительны — закрытые главы довозятся наравне с новыми.
-    local locked
-    if prev_entry and prev_entry.locked_chapters and details.isPurchased ~= true then
-        locked = prev_entry.locked_chapters
-    end
+    -- одним проходом (без дырок в массиве: ipairs после них обрывается);
+    -- «остывшую» закрытую главу (прошёл интервал повтора) не фильтруем —
+    -- она уйдёт в to_fetch, попытка скачки обновит её блокировку или скачает
+    local locked = prev_entry and prev_entry.locked_chapters
+    local locked_at = prev_entry and prev_entry.locked_at
     local limit = nil
     if paidNotOwned(details) then
         local free = tonumber(details.freeChapterCount)
         if free and free > 0 then limit = free end
     end
+    -- доступ к книге известен достоверно, только если у деталей есть цена
+    -- (мобильный API); купленная или бесплатная книга закрытых глав иметь
+    -- не может — блокировки снимаются сразу, без ожидания интервала повтора.
+    -- В cookie-режиме цены в деталях нет: работает только суточный повтор.
+    local ownership_known = details ~= nil and details.price ~= nil
+    local lock_filter_active = not ownership_known or paidNotOwned(details)
+    local now = os.time()
     local result = {}
     for index, ch in ipairs(chapters_remote or {}) do
-        if (limit == nil or index <= limit)
-            and not (locked and locked[tostring(ch.id)]) then
+        local id = tostring(ch.id)
+        -- старые манифесты без locked_at: считается, что блокировка старая —
+        -- глава перепроверяется один раз и получает свежий штамп времени
+        local cooling = lock_filter_active and locked and locked[id]
+            and ((locked_at and locked_at[id]) or 0) + LOCKED_RETRY_INTERVAL > now
+        if (limit == nil or index <= limit) and not cooling then
             result[#result + 1] = ch
         end
     end
     return result
-end
-
---[[
-Состав глав, которые ДОЛЖНЫ быть в собранном файле: chaptersForSync
-(платный лимит и закрытые учтены) без черновиков и недоступных.
-]]
-function AuthorToday:expectedChapterIds(details, chapters_remote, prev_entry)
-    local ids = {}
-    for _, ch in ipairs(self:chaptersForSync(details, chapters_remote, prev_entry) or {}) do
-        if not (ch.isAvailable == false or ch.isDraft == true) then
-            ids[tostring(ch.id)] = true
-        end
-    end
-    return ids
-end
-
---[[
-Инвариант целостности сборки: манифест хранит главы, реально попавшие в FB2
-(prev_entry.chapters). Обрыв прошлого синка МЕЖДУ скачиванием главы в кеш и
-сборкой файла оставляет книгу навсегда «без изменений» (#to_fetch == 0 —
-глава уже в кеше), а файл — старым: пользователь видит «новых глав нет»,
-хотя глава на сайте есть. Несовпадение состава = пересобрать.
-server_built книги не проверяются: у них chapters = {}, состав контролирует
-сервер.
-]]
-local function builtIsIncomplete(prev_entry, expected_ids)
-    if not prev_entry or prev_entry.server_built then return false end
-    local built, built_count = {}, 0
-    for _, ch in ipairs(prev_entry.chapters or {}) do
-        local id = tostring(ch.id)
-        if not built[id] then
-            built[id] = true
-            built_count = built_count + 1
-        end
-    end
-    local expected_count = 0
-    for _ in pairs(expected_ids) do expected_count = expected_count + 1 end
-    if built_count ~= expected_count then return true end
-    for id in pairs(expected_ids) do
-        if not built[id] then return true end
-    end
-    return false
 end
 
 --[[
@@ -4270,9 +4237,6 @@ function AuthorToday:syncOneWork(lib_work, stats)
 
     local prev_entry = Storage:getWork(work_id)
     local prev_chapters = (prev_entry and prev_entry.chapters) or {}
-    -- ожидаемый состав файла: и главы, которых нет в кеше (попадут в to_fetch),
-    -- и уже закешированные, но не попавшие в прошлую сборку (обрыв синка)
-    local expected_ids = self:expectedChapterIds(details, chapters_remote, prev_entry)
     local use_server_fb2 = not Storage:read("web_mode")
         and ((prev_entry and prev_entry.server_built) or #prev_chapters == 0)
 
@@ -4282,10 +4246,20 @@ function AuthorToday:syncOneWork(lib_work, stats)
     -- книги больше не попадают в «обновлено» при каждом запуске).
     -- Статус чтения при этом синхронизируется как обычно (обе стороны).
     -- ---------------------------------------------------------------
-    if self:workUnchangedSince(prev_entry, details, use_server_fb2, mode, add_cover, add_images)
-        and not builtIsIncomplete(prev_entry, expected_ids) then
-        Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем"),
-            details.title or lib_work.title or work_id))
+    if self:workUnchangedSince(prev_entry, details, use_server_fb2, mode, add_cover, add_images) then
+        -- честный отчёт: «новых глав нет» может означать и «новая глава
+        -- закрыта платным доступом» — показываем, сколько глав прикрыто
+        local locked_count = 0
+        if prev_entry.locked_chapters then
+            for _ in pairs(prev_entry.locked_chapters) do locked_count = locked_count + 1 end
+        end
+        if locked_count > 0 then
+            Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем (закрытых платных глав: %2)"),
+                details.title or lib_work.title or work_id, locked_count))
+        else
+            Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем"),
+                details.title or lib_work.title or work_id))
+        end
         local current_state = lib_work.inLibraryState
             or (prev_entry and prev_entry.in_library_state)
         local pushed = self:syncReadingStatus(work_id, details, prev_entry.path,
@@ -4362,6 +4336,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     is_purchased = details.isPurchased == true,
                     free_chapter_count = tonumber(details.freeChapterCount),
                     locked_chapters = (prev_entry and prev_entry.locked_chapters) or nil,
+                    locked_at = (prev_entry and prev_entry.locked_at) or nil,
                     -- база расчёта позиции: прочитано read знаков из total
                     progress_base = progress_base,
                     -- для пропуска неизменённых книг: параметр запроса и дата
@@ -4446,12 +4421,22 @@ function AuthorToday:syncOneWork(lib_work, stats)
         and prev_entry.built_add_cover == add_cover
         and prev_entry.built_add_images == add_images
         and not hasRawJSEscapes(prev_entry.author) and not hasRawJSEscapes(prev_entry.title)
-        and not builtIsIncomplete(prev_entry, expected_ids)
         and (self:workUnchangedSince(prev_entry, details, false, mode, add_cover, add_images)
             or dates_unknown)
     if skip_rebuild then
-        Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем"),
-            details.title or lib_work.title or work_id))
+        -- честный отчёт: «новых глав нет» может означать и «новая глава
+        -- закрыта платным доступом» — показываем, сколько глав прикрыто
+        local locked_count = 0
+        if prev_entry.locked_chapters then
+            for _ in pairs(prev_entry.locked_chapters) do locked_count = locked_count + 1 end
+        end
+        if locked_count > 0 then
+            Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем (закрытых платных глав: %2)"),
+                details.title or lib_work.title or work_id, locked_count))
+        else
+            Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем"),
+                details.title or lib_work.title or work_id))
+        end
         local current_state = lib_work.inLibraryState
             or (prev_entry and prev_entry.in_library_state)
         local pushed = self:syncReadingStatus(work_id, details, prev_entry.path,
@@ -4474,16 +4459,20 @@ function AuthorToday:syncOneWork(lib_work, stats)
 
     local failed_chapters = {}
     -- закрытые главы платной книги: прошлые (из манифеста) + новые (сейчас
-    -- сервер отказал) — сохраняются в манифест и больше не запрашиваются.
-    -- Исключение: книга теперь куплена (isPurchased) — прошлые отказы были
-    -- «нет доступа», после покупки они недействительны, главы довозятся.
+    -- сервер отказал) — сохраняются в манифест; повторная проверка раз в
+    -- сутки (LOCKED_RETRY_INTERVAL): глава могла стать бесплатной или книга
+    -- куплена (в cookie-режиме это со страницы ридера не видно)
     local locked_chapters = {}
-    if (prev_entry and prev_entry.locked_chapters) and details.isPurchased ~= true then
-        for id, title in pairs(prev_entry.locked_chapters) do
-            locked_chapters[id] = title
-        end
+    local locked_at = {}
+    for id, title in pairs((prev_entry and prev_entry.locked_chapters) or {}) do
+        locked_chapters[id] = title
+    end
+    for id, at in pairs((prev_entry and prev_entry.locked_at) or {}) do
+        locked_at[id] = at
     end
     local locked_found = 0
+    -- одноразовая за синхронизацию диагностика сессии при отказе на главу
+    local session_checked, session_error = false, nil
     for i, chapter in ipairs(to_fetch) do
         Trapper:info(T(_("Author.Today: %1 — глава %2/%3"), details.title or work_id, i, #to_fetch))
         local chapter_result = Client:fetchChapter(work_id, chapter.id)
@@ -4496,11 +4485,31 @@ function AuthorToday:syncOneWork(lib_work, stats)
                 text_length = tonumber(chapter.textLength),
                 title = chapter.title,
             }
+            -- глава скачалась: больше не закрытая (купили / автор открыл) —
+            -- снимаем с учёта, иначе фильтр chaptersForSync прятал бы её вечно
+            locked_chapters[chapter.id] = nil
+            locked_at[chapter.id] = nil
         elseif isLockedChapterError(chapter_result.error) then
-            -- закрытая глава платной книги (не сбой сети): запоминаем и
-            -- пропускаем, в отчёте показываем отдельно
+            -- закрытая глава платной книги (не сбой сети): запоминаем с
+            -- временем — повторная проверка не раньше чем через сутки
             locked_chapters[chapter.id] = chapter.title or ""
+            locked_at[chapter.id] = os.time()
             locked_found = locked_found + 1
+            -- «Unauthorized» неоднозначен: «не куплено» ИЛИ «сессия не
+            -- активна». У мёртвой сессии страница ридера отдаёт
+            -- userId: null и сервер отказывает даже купленным главам
+            -- (диагностировано 2026-12-16). Один запрос за синхронизацию.
+            if not session_checked then
+                session_checked = true
+                local alive = Client:readerSessionAlive(work_id)
+                if not alive.ok then
+                    session_error = "Глава закрыта, потому что веб-сессия не активна ("
+                        .. tostring(alive.error) .. "). Купленные главы скачиваются "
+                        .. "только после обновления входа: войдите по логину/паролю "
+                        .. "(режим токена) или выгрузите свежие куки из браузера, "
+                        .. "затем запустите синхронизацию."
+                end
+            end
         else
             failed_chapters[#failed_chapters + 1] = chapter_result.error
         end
@@ -4508,6 +4517,10 @@ function AuthorToday:syncOneWork(lib_work, stats)
     Storage:saveWorkMeta(work_id, cached_meta)
     if stats and locked_found > 0 then
         stats.locked = (stats.locked or 0) + locked_found
+    end
+    -- диагностика сессии важнее отдельной ошибки главы — показываем первой
+    if session_error then
+        table.insert(failed_chapters, 1, session_error)
     end
 
     -- убрать кеш глав, которых больше нет в книге (удалены автором/модерацией):
@@ -4620,6 +4633,8 @@ function AuthorToday:syncOneWork(lib_work, stats)
         is_purchased = details.isPurchased == true,
         free_chapter_count = tonumber(details.freeChapterCount),
         locked_chapters = next(locked_chapters) and locked_chapters or nil,
+        -- время блокировки закрытых глав (для суточного повтора проверки)
+        locked_at = next(locked_at) and locked_at or nil,
         pushed_percent = pushed and pushed.percent or (prev_entry and prev_entry.pushed_percent),
         pushed_at = pushed and pushed.at or (prev_entry and prev_entry.pushed_at),
         -- база расчёта позиции: прочитано read знаков из total
