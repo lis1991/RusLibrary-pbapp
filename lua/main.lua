@@ -3928,8 +3928,13 @@ function AuthorToday:syncReadingStatus(work_id, details, path, current_state, pr
 
     local index, chapter_percent = ATUtils.chapterForProgress(chapters, percent)
     local chapter = index and chapters[index]
+    -- Фикс «залипшего» прогресса: отправка проверяется. Неудачный POST (и
+    -- отсутствие главы для позиции) больше не помечает позицию отправленной
+    -- в манифесте — следующий синк ретраит (см. тот же фикс в pb_progress).
+    local push_ok = false
     if chapter then
-        Client:updateProgress(work_id, chapter.id, percent, chapter_percent or 0)
+        local push_result = Client:updateProgress(work_id, chapter.id, percent, chapter_percent or 0)
+        push_ok = type(push_result) == "table" and push_result.ok == true
     end
     -- Правило онгоинга: «Прочитано» — только завершённым книгам (см. шапку
     -- функции). Онгоинг на 100% остаётся в «Читаю» и ждёт статуса завершения
@@ -3945,6 +3950,7 @@ function AuthorToday:syncReadingStatus(work_id, details, path, current_state, pr
     elseif current_state ~= "Reading" and current_state ~= "Finished" then
         Client:setLibraryState({ work_id }, "Reading")
     end
+    if not push_ok then return nil end
     return { percent = percent, at = os.time() }
 end
 
@@ -4096,8 +4102,13 @@ end
 
 function AuthorToday:chaptersForSync(details, chapters_remote, prev_entry)
     -- закрытые главы из прошлой синхронизации и лимит бесплатных — фильтруем
-    -- одним проходом (без дырок в массиве: ipairs после них обрывается)
-    local locked = prev_entry and prev_entry.locked_chapters
+    -- одним проходом (без дырок в массиве: ipairs после них обрывается).
+    -- Книга куплена (isPurchased): прошлые отказы были «нет доступа» и
+    -- недействительны — закрытые главы довозятся наравне с новыми.
+    local locked
+    if prev_entry and prev_entry.locked_chapters and details.isPurchased ~= true then
+        locked = prev_entry.locked_chapters
+    end
     local limit = nil
     if paidNotOwned(details) then
         local free = tonumber(details.freeChapterCount)
@@ -4111,6 +4122,48 @@ function AuthorToday:chaptersForSync(details, chapters_remote, prev_entry)
         end
     end
     return result
+end
+
+--[[
+Состав глав, которые ДОЛЖНЫ быть в собранном файле: chaptersForSync
+(платный лимит и закрытые учтены) без черновиков и недоступных.
+]]
+function AuthorToday:expectedChapterIds(details, chapters_remote, prev_entry)
+    local ids = {}
+    for _, ch in ipairs(self:chaptersForSync(details, chapters_remote, prev_entry) or {}) do
+        if not (ch.isAvailable == false or ch.isDraft == true) then
+            ids[tostring(ch.id)] = true
+        end
+    end
+    return ids
+end
+
+--[[
+Инвариант целостности сборки: манифест хранит главы, реально попавшие в FB2
+(prev_entry.chapters). Обрыв прошлого синка МЕЖДУ скачиванием главы в кеш и
+сборкой файла оставляет книгу навсегда «без изменений» (#to_fetch == 0 —
+глава уже в кеше), а файл — старым: пользователь видит «новых глав нет»,
+хотя глава на сайте есть. Несовпадение состава = пересобрать.
+server_built книги не проверяются: у них chapters = {}, состав контролирует
+сервер.
+]]
+local function builtIsIncomplete(prev_entry, expected_ids)
+    if not prev_entry or prev_entry.server_built then return false end
+    local built, built_count = {}, 0
+    for _, ch in ipairs(prev_entry.chapters or {}) do
+        local id = tostring(ch.id)
+        if not built[id] then
+            built[id] = true
+            built_count = built_count + 1
+        end
+    end
+    local expected_count = 0
+    for _ in pairs(expected_ids) do expected_count = expected_count + 1 end
+    if built_count ~= expected_count then return true end
+    for id in pairs(expected_ids) do
+        if not built[id] then return true end
+    end
+    return false
 end
 
 --[[
@@ -4217,6 +4270,9 @@ function AuthorToday:syncOneWork(lib_work, stats)
 
     local prev_entry = Storage:getWork(work_id)
     local prev_chapters = (prev_entry and prev_entry.chapters) or {}
+    -- ожидаемый состав файла: и главы, которых нет в кеше (попадут в to_fetch),
+    -- и уже закешированные, но не попавшие в прошлую сборку (обрыв синка)
+    local expected_ids = self:expectedChapterIds(details, chapters_remote, prev_entry)
     local use_server_fb2 = not Storage:read("web_mode")
         and ((prev_entry and prev_entry.server_built) or #prev_chapters == 0)
 
@@ -4226,7 +4282,8 @@ function AuthorToday:syncOneWork(lib_work, stats)
     -- книги больше не попадают в «обновлено» при каждом запуске).
     -- Статус чтения при этом синхронизируется как обычно (обе стороны).
     -- ---------------------------------------------------------------
-    if self:workUnchangedSince(prev_entry, details, use_server_fb2, mode, add_cover, add_images) then
+    if self:workUnchangedSince(prev_entry, details, use_server_fb2, mode, add_cover, add_images)
+        and not builtIsIncomplete(prev_entry, expected_ids) then
         Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем"),
             details.title or lib_work.title or work_id))
         local current_state = lib_work.inLibraryState
@@ -4389,6 +4446,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
         and prev_entry.built_add_cover == add_cover
         and prev_entry.built_add_images == add_images
         and not hasRawJSEscapes(prev_entry.author) and not hasRawJSEscapes(prev_entry.title)
+        and not builtIsIncomplete(prev_entry, expected_ids)
         and (self:workUnchangedSince(prev_entry, details, false, mode, add_cover, add_images)
             or dates_unknown)
     if skip_rebuild then
@@ -4416,10 +4474,14 @@ function AuthorToday:syncOneWork(lib_work, stats)
 
     local failed_chapters = {}
     -- закрытые главы платной книги: прошлые (из манифеста) + новые (сейчас
-    -- сервер отказал) — сохраняются в манифест и больше не запрашиваются
+    -- сервер отказал) — сохраняются в манифест и больше не запрашиваются.
+    -- Исключение: книга теперь куплена (isPurchased) — прошлые отказы были
+    -- «нет доступа», после покупки они недействительны, главы довозятся.
     local locked_chapters = {}
-    for id, title in pairs((prev_entry and prev_entry.locked_chapters) or {}) do
-        locked_chapters[id] = title
+    if (prev_entry and prev_entry.locked_chapters) and details.isPurchased ~= true then
+        for id, title in pairs(prev_entry.locked_chapters) do
+            locked_chapters[id] = title
+        end
     end
     local locked_found = 0
     for i, chapter in ipairs(to_fetch) do

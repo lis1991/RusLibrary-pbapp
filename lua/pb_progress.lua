@@ -284,6 +284,8 @@ function PB.syncBook(ctx)
     local new_pushed = nil
 
     local db = PB.readProgress(conn, path)
+    -- причина, по которой пуш на сервер не состоялся (для журнала)
+    local skip_reason = not db and "нет позиции в базе PocketBook" or nil
 
     -- ------------------------------------------------------------------
     -- 0. Пересчёт после довоза глав (требование пользователя): манифест
@@ -326,30 +328,53 @@ function PB.syncBook(ctx)
         end
         local changed = pushed_percent == nil
             or math.abs(db.fraction - pushed_percent) >= CHANGED_DELTA
-        if device_newer and changed then
+        if not device_newer then
+            skip_reason = "сервер свежее устройства (дельта часов > 60 сек)"
+        elseif not changed then
+            skip_reason = string.format(
+                "позиция не изменилась с прошлой отправки (fraction=%.3f, pushed=%s)",
+                db.fraction,
+                pushed_percent and string.format("%.3f", pushed_percent) or "nil")
+        else
             -- БЕЗ «and ... or»: idiom обрезал бы второй результат
             -- (проценты внутри главы)
             local index, chapter_percent
             if chapters then
                 index, chapter_percent = ATUtils.chapterForProgress(chapters, db.fraction)
             end
-            if index then
+            if not index then
+                skip_reason = chapters
+                    and "позиция не отображается на список глав"
+                    or "нет списка глав (details.chapters)"
+            else
                 local chapter = chapters[index]
-                client:updateProgress(work_id, chapter.id, db.fraction, chapter_percent or 0)
-                result.pushed = true
-                new_pushed = { percent = db.fraction, at = os.time() }
-                -- Полка — те же правила, что в syncReadingStatus: «Прочитано»
-                -- только завершённым книгам (правило онгоинга), полка не
-                -- откатывается.
-                local is_finished = details.isFinished
-                if is_finished == nil then is_finished = lib_work.isFinished end
-                local current_state = lib_work.inLibraryState
-                if db.fraction >= FINISHED_FRACTION and is_finished == true then
-                    if current_state ~= "Finished" then
-                        client:setLibraryState({ work_id }, "Finished")
+                -- Фикс «залипшего» прогресса: результат отправки проверяется.
+                -- Раньше неудачный POST всё равно помечал позицию отправленной
+                -- (pb_progress_pushed), и она не ретраилась, пока доля не
+                -- сдвинется на 0.5% книги.
+                local push_result = client:updateProgress(
+                    work_id, chapter.id, db.fraction, chapter_percent or 0)
+                if type(push_result) == "table" and push_result.ok then
+                    result.pushed = true
+                    new_pushed = { percent = db.fraction, at = os.time() }
+                    -- Полка — те же правила, что в syncReadingStatus: «Прочитано»
+                    -- только завершённым книгам (правило онгоинга), полка не
+                    -- откатывается.
+                    local is_finished = details.isFinished
+                    if is_finished == nil then is_finished = lib_work.isFinished end
+                    local current_state = lib_work.inLibraryState
+                    if db.fraction >= FINISHED_FRACTION and is_finished == true then
+                        if current_state ~= "Finished" then
+                            client:setLibraryState({ work_id }, "Finished")
+                        end
+                    elseif current_state ~= "Reading" and current_state ~= "Finished" then
+                        client:setLibraryState({ work_id }, "Reading")
                     end
-                elseif current_state ~= "Reading" and current_state ~= "Finished" then
-                    client:setLibraryState({ work_id }, "Reading")
+                else
+                    skip_reason = "update-progress не отправлен: "
+                        .. tostring(type(push_result) == "table"
+                            and push_result.error or push_result)
+                    host.log("pb_progress:", tostring(work_id), skip_reason)
                 end
             end
         end
@@ -400,6 +425,11 @@ function PB.syncBook(ctx)
                 storage:saveWork(manifest, true)
             end
         end
+    end
+    -- Диагностика «молчаливых» пропусков: без этой строки журнал не отвечает
+    -- на вопрос «почему позиция этой книги не ушла на сервер».
+    if not result.pushed and not result.adopted and skip_reason then
+        host.log("pb_progress:", tostring(work_id), "skip:", skip_reason)
     end
     if result.pushed or result.adopted then
         local parts = { "pb_progress:", tostring(work_id) }

@@ -20,7 +20,22 @@ end
 
 function M.isConnected() return connected() end
 
-function M.runWhenConnected(callback)
+function M.runWhenConnected(a, b)
+    -- Стиль вызова: runWhenConnected(fn) ИЛИ runWhenConnected(self, fn)
+    -- (двоеточием — от KOReader-совместимых вызовов main.lua). При точечном
+    -- объявлении функции колон-вызов класть в callback саму таблицу модуля:
+    -- «attempt to call local 'callback' (a table value)», networkmgr.lua:30 —
+    -- сеть поднималась (net_connect() OK), а действие после него терялось.
+    local callback = type(a) == "function" and a or b
+    if type(callback) ~= "function" then
+        local UIM = require("koshim.uimanager")
+        local InfoMessage = require("koshim.infomessage")
+        UIM:show(InfoMessage:new{
+            text = "Внутренняя ошибка: сетевой колбэк не функция",
+            timeout = 4,
+        })
+        return
+    end
     if connected() then
         callback()
         return
