@@ -2,7 +2,7 @@
 main.lua зовёт её под pcall: ReaderUI:showReader(path). В KOReader за этим
 стоит встроенная читалка; в отдельном приложении её нет — книгу открывает
 СИСТЕМНАЯ читалка PocketBook через inkview OpenBook (хост: host.open_book,
-dlsym с откатом, как у iv_sleep из 0006 — вердикт в atsync.log строкой
+dlsym с откатом, как у iv_sleep из 0006 — вердикт в ruslibrary.log строкой
 «OpenBook: …»). Если символа на прошивке нет — error(), и main.lua
 показывает своё штатное «Не удалось открыть файл». ]]
 local host = require("host")

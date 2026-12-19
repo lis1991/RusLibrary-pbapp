@@ -45,7 +45,7 @@ local font_size = nil
 -- причём в двух макетах: <exec_dir>/<имя> (макет CI) и
 -- <exec_dir>/lua/<имя> (макет локальной сборки make). Короткое имя —
 -- в самом конце и только как последний шанс (если пользователь сам
--- скопировал шрифты в /ebrmain/fonts). Итог каждого шага — atsync.log.
+-- скопировал шрифты в /ebrmain/fonts). Итог каждого шага — ruslibrary.log.
 local FONT_FILES = { "FreeSansFull.ttf", "FreeSans.ttf", "UnifontExMono.ttf" }
 
 -- Выбор шрифта по приоритету (см. FONT_FILES выше). true — шрифт открыт.
@@ -102,7 +102,7 @@ function ui.init(opts)
     if not open_font(font_size, opts.font_name) then
         -- раньше ошибку кидал сам host.set_font — сообщение так же дойдёт
         -- до crash.log/экрана через штатный путь ошибок Lua
-        error("ui.init: ни один шрифт не открылся (FONT:/FONT FILE: в atsync.log)")
+        error("ui.init: ни один шрифт не открылся (FONT:/FONT FILE: в ruslibrary.log)")
     end
     -- Строка списка = хитзона: высота 2 шрифта (~9-11 мм на e-ink 300 dpi),
     -- чтобы в неё попадал палец; рамки экрана масштабируются от шрифта.

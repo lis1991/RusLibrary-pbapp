@@ -1,5 +1,5 @@
 /*
- * main.c — автономное приложение "Author.Today Sync" для PocketBook.
+ * main.c — автономное приложение "Rus.Library" для PocketBook.
  *
  * Архитектура (уровень 2 из сравнения): нативный inkview-хост со встроенной
  * LuaJIT VM. Вся логика синхронизации — Lua-модули плагина author_today.koplugin
@@ -66,7 +66,7 @@ int l_db_close(lua_State *L);
 int l_db_current_profile(lua_State *L);
 void pbdb_init(lua_State *L);
 
-/* Общий журнал приложения (crashlog.c): <папка данных>/atsync.log — в нём
+/* Общий журнал приложения (crashlog.c): <папка данных>/ruslibrary.log — в нём
  * и вехи старта/CRASH/подробный debug, и строки host.log (c_log ниже). */
 void crashlog_install(void);
 const char *crashlog_path(void);
@@ -76,7 +76,7 @@ void logmarkf(const char *fmt, ...);
 /* Каталог данных по умолчанию (первый ext-раздел у PocketBook).
  * Можно переопределить env-переменной AT_DATA_DIR или -DAT_DEFAULT_DATA_DIR=... */
 #ifndef AT_DEFAULT_DATA_DIR
-#define AT_DEFAULT_DATA_DIR "/mnt/ext1/author_today_sync"
+#define AT_DEFAULT_DATA_DIR "/mnt/ext1/ruslibrary"
 #endif
 /* Каталог приложения (файл icon.bmp ищется здесь); задаёт -DAT_APP_DIR=... */
 #ifndef AT_APP_DIR
@@ -93,7 +93,7 @@ static const char *G_bootstrap_error = NULL;
 /* Текст ошибки ПОСЛЕДНЕГО on_event под pcall. Ошибка отрисовки невидима
  * ни на экране (draw умирает до host.update — e-ink не обновляется,
  * «ничего не появляется»), ни в журнале (раньше host.log писал в отдельный
- * at_sync.log, теперь файл один). Дублируем в atsync.log и ПОКАЗЫВАЕМ на экране
+ * at_sync.log, теперь файл один). Дублируем в ruslibrary.log и ПОКАЗЫВАЕМ на экране
  * при следующей попытке отрисовки (лог 2026-12-06, сеанс 1647). */
 static char G_lua_errbuf[512] = {0};
 static const char *G_lua_error = NULL;
@@ -125,7 +125,7 @@ static void c_log(const char *fmt, ...)
 
     /* ОДИН общий журнал: тот же файл, что вехи старта/CRASH (crashlog.c).
      * Раньше host.log писал в отдельный at_sync.log — искали проблему
-     * в двух файлах в разных папках, теперь журнал один: atsync.log. */
+     * в двух файлах в разных папках, теперь журнал один: ruslibrary.log. */
     f = fopen(crashlog_path(), "a");
     if (!f) return;
     strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
@@ -178,11 +178,11 @@ static void scan_and_log_fonts(void)
 }
 
 /* Каталог приложения: dirname(/proc/self/exe) + имя бинаря без ".app".
- * Раскладка PocketBook/KOReader: applications/atsync.app (бинарь) и
- * applications/atsync/ (рядом каталог с Lua-кодом). Раньше брали только
+ * Раскладка PocketBook/KOReader: applications/ruslibrary.app (бинарь) и
+ * applications/ruslibrary/ (рядом каталог с Lua-кодом). Раньше брали только
  * dirname (/mnt/ext1/applications) — package.path смотрел на уровень ВЫШЕ
  * каталога с Lua, и require('app') на устройстве не находил модули
- * ("Crash" при запуске, см. журнал atsync.log). */
+ * ("Crash" при запуске, см. журнал ruslibrary.log). */
 static void exec_dir_of(char *out, size_t n)
 {
     char exe[1024];
@@ -196,7 +196,7 @@ static void exec_dir_of(char *out, size_t n)
     if (len <= 0) { snprintf(out, n, "."); return; }
     exe[len] = 0;
 
-    /* имя бинаря без суффикса ".app": atsync.app -> atsync */
+    /* имя бинаря без суффикса ".app": ruslibrary.app -> ruslibrary */
     snprintf(name, sizeof(name), "%s", exe);
     slash = strrchr(name, '/');
     base = slash ? slash + 1 : name;
@@ -236,7 +236,7 @@ static int l_invert_area(lua_State *L)
 /* host.set_font(name, size) — aa=1 (сглаживание), как в стандартных примерах SDK.
  * Если имя не открылось, пробуем типовые прошивочные (на U632.6.11 набор
  * шрифтов может отличаться — подозреваемая причина «белого экрана»), при
- * полном провале дампим список шрифтов устройства в журнал atsync.log. */
+ * полном провале дампим список шрифтов устройства в журнал ruslibrary.log. */
 static int l_set_font(lua_State *L)
 {
     static const char *fallbacks[] = { "Liberation", "LiberationMono",
@@ -583,7 +583,7 @@ static int l_data_dir(lua_State *L)
 }
 static int l_exec_dir(lua_State *L) { lua_pushstring(L, G_exec_dir); return 1; }
 
-/* host.log(...) — строка в общий журнал atsync.log */
+/* host.log(...) — строка в общий журнал ruslibrary.log */
 static int l_log(lua_State *L)
 {
     int n = lua_gettop(L), i;
@@ -676,7 +676,7 @@ static void lua_event(int type, int par1, int par2)
     if (!lua_istable(G_L, -1)) {
         /* Подстраховка от «невидимки» (0006): модуль без глобали ищем в
          * package.loaded.app и там же фиксируем как глобаль. Если и тут
-         * нет — пишем в общий журнал atsync.log, больше не молчим. */
+         * нет — пишем в общий журнал ruslibrary.log, больше не молчим. */
         lua_pop(G_L, 1);
         lua_getglobal(G_L, "package");
         lua_getfield(G_L, -1, "loaded");
@@ -786,14 +786,14 @@ static int l_set_timer(lua_State *L)
     }
     if (!p_set_hard_timer || ms <= 0) { lua_pushboolean(L, 0); return 1; }
     if (p_clear_timer) p_clear_timer(timer_trampoline);
-    p_set_hard_timer("atsync_uim", timer_trampoline, ms);
+    p_set_hard_timer("ruslibrary_uim", timer_trampoline, ms);
     lua_pushboolean(L, 1);
     return 1;
 }
 
 /* Диагностика "тапы не доходят": состояние задачи и ввода. Все функции —
  * из libinkview (объявлены в inkview.h 612, стабильно есть и в новых
- * прошивках). Строки попадают в общий журнал atsync.log. */
+ * прошивках). Строки попадают в общий журнал ruslibrary.log. */
 static void log_task_state(const char *when)
 {
     int cur = GetCurrentTask();
@@ -882,7 +882,7 @@ static void draw_bootstrap_error(const char *err)
     if (f) {
         SetFont(f, 0x000000);
         DrawTextRect(10, 10, ScreenWidth() - 20, ScreenHeight() / 3,
-                     (char *)"Ошибка загрузки Lua (журнал: atsync.log):", ALIGN_LEFT);
+                     (char *)"Ошибка загрузки Lua (журнал: ruslibrary.log):", ALIGN_LEFT);
         DrawTextRect(10, ScreenHeight() / 3, ScreenWidth() - 20,
                      ScreenHeight() - ScreenHeight() / 3 - 20,
                      (char *)err, ALIGN_LEFT);
@@ -892,7 +892,7 @@ static void draw_bootstrap_error(const char *err)
 }
 
 /* Режим отладки: файл <data_dir>/debug (по умолчанию
- * /mnt/ext1/author_today_sync/debug) существует — в общий журнал atsync.log пишется
+ * /mnt/ext1/ruslibrary/debug) существует — в общий журнал ruslibrary.log пишется
  * ПОЛНЫЙ поток (каждое событие, дампы списков задач). Файла нет — только
  * жизненный цикл и диагностика: main/INIT/SHOW/FOREGROUND/BACKGROUND/EXIT,
  * FONT:, DRAW:, LUA ERROR, crash-backtrace. Флаг проверяется один раз. */
@@ -964,7 +964,7 @@ static int handler(int type, int par1, int par2)
                 taskinfo *ti2 = GetTaskInfo(GetCurrentTask());
                 int tp = SetTaskParameters(GetCurrentTask(),
                                            (ti2 && ti2->appname) ? ti2->appname : NULL,
-                                           "Author.Today Sync", ic,
+                                           "Rus.Library", ic,
                                            ti2 ? ti2->flags : 0);
                 logmarkf("ICON: %dx%dx%d из %s, SetTaskParameters=%d",
                          ic->width, ic->height, ic->depth, src, tp);
@@ -1056,7 +1056,7 @@ static int handler(int type, int par1, int par2)
                 logmark("EVT_INIT: require('app') ok, глобаль 'app' выставлена");
             }
             /* Прокинуть EVT_INIT в Lua. Ошибки on_event ловит pcall:
-             * LUA ERROR в журнал atsync.log + текст на экране (0005). */
+             * LUA ERROR в журнал ruslibrary.log + текст на экране (0005). */
             lua_event(type, par1, par2);
             /* «done» пишем только по-честному: при сломанном bootstrap
              * on_event пропущен, и лог выше это уже сказал (0011). */
@@ -1144,7 +1144,7 @@ int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
     /* Диагностика "Crash" на устройстве: вехи старта + сигнальные
-     * обработчики -> <папка данных>/atsync.log (см. crashlog.c).
+     * обработчики -> <папка данных>/ruslibrary.log (см. crashlog.c).
      * Файла нет вовсе = бинарь не дошёл до main() (ошибка загрузки). */
     logmark("main: enter");
     crashlog_install();

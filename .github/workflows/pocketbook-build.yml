@@ -512,7 +512,7 @@ jobs:
           body: |
             Автосборка №${{ github.run_number }}, commit ${{ github.sha }}.
             Цель: ${{ steps.inp.outputs.target }}.
-            ZIP распаковать в КОРЕНЬ накопителя читалки (появится applications/atsync.app и applications/atsync/).
+            ZIP распаковать в КОРЕНЬ накопителя читалки (появится applications/ruslibrary.app и applications/ruslibrary/).
           files: dist/*.zip
           fail_on_unmatched_files: true
           overwrite_files: true

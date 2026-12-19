@@ -40,7 +40,7 @@
 
 1. Соберите архив сами (`PBSDK=<путь к SDK-B288> make package`) или скачайте артефакт CI (Actions → «PocketBook build (manual)») — `ruslibrary.zip`. Распакуйте его в корень карты памяти: появятся `applications/ruslibrary/` и `system/bin/ruslibrary.app`.
 2. Обновить только Lua-код без пересборки можно копированием содержимого папки `lua` репозитория в `/mnt/ext1/applications/ruslibrary/lua/` — C-хост ищет код и рядом с бинарником, и в `lua/`.
-3. Данные хранятся в `/mnt/ext1/author_today_sync`: там лежат книги, кеш обложек и настройки.
+3. Данные хранятся в `/mnt/ext1/ruslibrary`: там лежат книги, кеш обложек и настройки.
 
 | Файл | Что это |
 |---|---|

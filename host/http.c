@@ -1,5 +1,5 @@
 /*
- * http.c — host.http_request() для хоста Author.Today Sync.
+ * http.c — host.http_request() для хоста Rus.Library.
  *
  * Контракт повторяет то, что AuthorTodayClient.lua ждёт от ssl.https
  * (LuaSec), а Lua-шим ssl.https (lua/shim/preload.lua) передаёт дальше:
@@ -18,7 +18,7 @@
  * 301/302 (ему нужен заголовок location и его cookie-логика).
  *
  * TLS: на устройстве CA-бандл кладётся рядом с приложением
- * (applications/author_today_sync/ca-cert.pem). Если файл есть —
+ * (applications/ruslibrary/ca-cert.pem). Если файл есть —
  * CURLOPT_CAINFO на него; если нет — VERIFYPEER/VERIFYHOST отключаются
  * (MVP-режим, в README помечено как «заменить на бандл»).
  *
@@ -36,12 +36,12 @@
 #include <lauxlib.h>
 
 #ifndef AT_APP_DIR
-#define AT_APP_DIR "/mnt/ext1/applications/author_today_sync"
+#define AT_APP_DIR "/mnt/ext1/applications/ruslibrary"
 #endif
 #define AT_CAINFO AT_APP_DIR "/ca-cert.pem"
 #define DEFAULT_TIMEOUT 120
 
-/* Общий журнал приложения (crashlog.c): <папка данных>/atsync.log.
+/* Общий журнал приложения (crashlog.c): <папка данных>/ruslibrary.log.
  * Транспортные ошибки curl дублируем в него СРАЗУ — раньше сообщение
  * curl возвращалось в Lua, но performRequest плагина его терял, и на
  * устройстве причина была невидима (лог 2026-12-06 19:19: третий запрос

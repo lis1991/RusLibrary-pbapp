@@ -27,7 +27,7 @@ SDK_LIBS  := -L$(PBSDK)/usr/arm-obreey-linux-gnueabi/sysroot/usr/local/lib
 
 APP_NAME  := ruslibrary
 APP_DIR   := applications/$(APP_NAME)
-DATA_DIR  := /mnt/ext1/author_today_sync
+DATA_DIR  := /mnt/ext1/ruslibrary
 
 # LuaJIT рядом с проектом: make luajit клонирует и собирает (см. таргет)
 LUAJIT_DIR := ../luajit-2.1
