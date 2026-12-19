@@ -552,8 +552,11 @@ function AuthorToday:renderMenu()
         is_popout = false,
         show_parent = menu_container,
         -- полоса-переключатель вида под шапкой (список/карточки библиотеки;
-        -- text может быть функцией — перечитывается на каждой перерисовке)
+        -- text может быть функцией — перечитывается на каждой перерисовке);
+        -- пул обложек карточек — общий на уровень стека (card_page_pool)
         toggle = entry.toggle,
+        card_page_pool = entry.card_page_pool,
+        card_page_fetch = entry.card_page_fetch,
     }
     -- close_callback вызывается Menu: (а) после выбора пункта — см. выше;
     -- (б) при настоящем закрытии окна. Разбираем стек только в случае (б).
@@ -583,17 +586,27 @@ end
 -- Корневое меню плагина: очищает стек и рисует новый уровень.
 function AuthorToday:showMenu(title, build, opts)
     self._menu_stack = { { title = title, build = build,
-        toggle = opts and opts.toggle } }
+        toggle = opts and opts.toggle,
+        card_page_pool = opts and opts.card_page_pool,
+        card_page_fetch = opts and opts.card_page_fetch } }
     self:renderMenu()
 end
 
 -- Подменю: добавляет уровень поверх текущего (появляется «← Назад»).
+-- card_page_pool — пул обложек карточек: один на уровень стека, переживает
+-- refreshMenu (виджет пересоздаётся, пул остаётся) и умирает с уровнем.
 function AuthorToday:openSubmenu(title, build, opts)
+    opts = opts or {}
+    if opts.card_page_fetch and opts.card_page_pool == nil then
+        opts.card_page_pool = {}
+    end
     if not self._menu_stack or #self._menu_stack == 0 then
         return self:showMenu(title, build, opts)
     end
     self._menu_stack[#self._menu_stack + 1] = { title = title, build = build,
-        toggle = opts and opts.toggle }
+        toggle = opts.toggle,
+        card_page_pool = opts.card_page_pool,
+        card_page_fetch = opts.card_page_fetch }
     self:renderMenu()
 end
 
@@ -1609,49 +1622,30 @@ end
 -- Переключить вид списка (список ⟷ карточки с обложками). Вид одного
 -- переключателя в списке книг — по требованию пользователя: «нажал —
 -- переключил». Сохраняется в library_view (переживает перезапуск).
+-- Обложки карточек — только в оперативке: байты докачивает пул меню
+-- (card_page_fetch) при отрисовке страницы, смена страницы — выкинули.
 function AuthorToday:toggleLibraryView()
     local lib = self:ensureLibraryState()
     lib.view = lib.view == "cards" and "list" or "cards"
     self:saveLibraryView()
-    if lib.view == "cards" then
-        -- карточкам нужны файлы обложек: докачиваем отсутствующие сразу
-        -- (без сети карточки остаются с инициалами вместо обложки)
-        self:prepareLibraryCovers()
-    end
     self:refreshMenu()
-end
-
--- Докачка обложек текущего вида списка (Trapper-задача с прогрессом).
-function AuthorToday:prepareLibraryCovers()
-    networkJob(function()
-        Trapper:info(_("Author.Today: докачка обложек для карточек"))
-        local result = ATCovers.ensure(self:filteredLibraryWorks())
-        Trapper:reset()
-        local notes = {}
-        if result.done > 0 then notes[#notes + 1] = T(_("загружено: %1"), result.done) end
-        if result.failed > 0 then
-            notes[#notes + 1] = T(_("не удалось: %1 (повтор — снова переключить вид или синхронизация)"), result.failed)
-        end
-        if result.no_url > 0 then
-            notes[#notes + 1] = T(_("без адреса: %1 (выполните «Обновить список с сервера»)"), result.no_url)
-        end
-        if #notes > 0 then
-            showInfo(T(_("Обложки: %1."), table.concat(notes, ", ")), 6)
-        end
-        self:refreshMenu()
-    end)
 end
 
 -- Открыть чистый список книг (из меню библиотеки): сразу уровень списка,
 -- без промежуточных окон; сводка вида — в заголовке. Полоса-переключатель
--- вида — под шапкой (koshim Menu: toggle), одной строкой.
+-- вида — под шапкой (koshim Menu: toggle), одной строкой. Пул обложек —
+-- один на уровень списка (entry.cover_pool): переживает refreshMenu,
+-- умирает вместе с уровнем; карточки без адреса — инициал названия.
 function AuthorToday:openLibraryList()
     local shown = self:filteredLibraryWorks()
     self:openSubmenu(T(_("Список книг (%1)"), #shown), self.buildLibraryListItems,
         { toggle = {
             text = function() return self:libraryViewToggleLabel() end,
             callback = function() self:toggleLibraryView() end,
-        } })
+        },
+          card_page_fetch = function(card)
+              return ATCovers.fetch(card.cover_url)
+          end })
 end
 
 -- Строка одной книги в списке библиотеки: отметка, «скачана», полка,
@@ -1688,10 +1682,10 @@ function AuthorToday:buildLibraryBookRow(view, selected)
     }
 end
 
--- Карточка книги в виде с обложками: обложка слева (файл из хранилища
--- ATCovers; нет файла — инициал названия), название и две строки справа —
--- автор и строка статусов (та же, что у списка). Тап открывает то же меню
--- книги, что и строка списка.
+-- Карточка книги в виде с обложками: обложка слева (байты докачивает пул
+-- меню, только оперативка; нет адреса/сети — инициал названия), название
+-- и две строки справа — автор и строка статусов (та же, что у списка).
+-- Тап открывает то же меню книги, что и строка списка.
 function AuthorToday:buildLibraryBookCard(view, selected)
     local work_id = tostring(view.id)
     local parts = {}
@@ -1713,7 +1707,12 @@ function AuthorToday:buildLibraryBookCard(view, selected)
     return {
         text = view.title or work_id,
         card = {
-            image = ATCovers.path(work_id),
+            -- обложка — только в оперативке: ключ пула и адрес докачки;
+            -- адрес — из кеша библиотеки или из манифеста (пишется сборкой
+            -- из details.coverUrl; для старых книг появится при первом синке)
+            cover_id = work_id,
+            cover_url = view.coverUrl
+                or (downloaded and downloaded.cover_url) or nil,
             lines = {
                 (view.authorFIO and view.authorFIO ~= "")
                     and view.authorFIO or _("автор не указан"),
@@ -4401,14 +4400,20 @@ function AuthorToday:syncOneWork(lib_work, stats)
             -- Обложка для серверного FB2: сервер отдаёт файл БЕЗ coverpage
             -- и binary (причина «ни одной обложки не видно»). Качаем по
             -- details.coverUrl — надёжный источник, не зависящий от полей
-            -- кеша библиотеки — и вставляем в строку ДО записи файла. Файл
-            -- попутно кладётся в хранилище карточек (ATCovers.save внутри
-            -- download). webp не встраиваем (прошивка не декодирует).
+            -- кеша библиотеки — и вставляем в строку ДО записи файла.
+            -- Кеш сборщика cover.img (встраивается в файл книги — это не
+            -- кеш карточек); пул карточек живёт только в оперативке.
             local fb2_data = server_fb2.data
             if add_cover and details.coverUrl and details.coverUrl ~= "" then
-                local cover_data = ATCovers.read(work_id)
-                    or (ATCovers.download(work_id, details.coverUrl)
-                        and ATCovers.read(work_id) or nil)
+                local cache_cover = Storage:getWorkCacheDir(work_id)
+                    .. "/cover.img"
+                local cover_data = Storage:readFile(cache_cover)
+                if not cover_data then
+                    cover_data = ATCovers.fetch(details.coverUrl)
+                    if cover_data then
+                        Storage:writeFile(cache_cover, cover_data)
+                    end
+                end
                 if cover_data then
                     local cover_mime = ATImageConv.sniffMime(cover_data)
                     if cover_mime and cover_mime ~= "image/webp" then
@@ -4527,11 +4532,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     Storage:writeFile(cover_path, data)
                 end
             end
-            if data then
-                cover = { data = data, mime = mime }
-                -- хранилище карточек: тот же файл байтов, что внедрён в FB2
-                ATCovers.save(work_id, data)
-            end
+            if data then cover = { data = data, mime = mime } end
         end
     end
 

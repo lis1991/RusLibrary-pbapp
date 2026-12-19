@@ -12,11 +12,17 @@
 с отступом. subtitle/info из KOReader-семантики не приходят — их ставит
 только наш main.lua (workRowMenuItem/buildLibraryBookRow).
 
-v1.2 (вид-карточки): пункт с полем card = { image = путь|nil, lines = {...},
-badge = «строка статусов» } рисуется КАРТОЧКОЙ — обложка слева (host.draw_image,
-заглушка с инициалами, если файла нет), название и строки справа; высота
+v1.2 (вид-карточки): пункт с полем card = { cover_id = «ключ обложки»,
+cover_url = «откуда докачать», lines = {...}, badge = «строка статусов» }
+рисуется КАРТОЧКОЙ — обложка слева, название и строки справа; высота
 карточки — треть body, на экране 3 книги (пожелание пользователя, вид как
-в родной библиотеке Яндекс Книг). Полоса-переключатель вида под шапкой:
+в родной библиотеке Яндекс Книг). Обложки живут ТОЛЬКО в оперативке:
+menu.card_page_fetch = function(card) return байты|nil end вызывается
+перед отрисовкой страницы для карточек без данных, байты складываются в
+пул (menu.card_page_pool — общий для списка, иначе у виджета свой), пул
+чистится от карточек прошлой страницы; host.draw_image_data декодирует
+байты и хранит битмапы по поколению (экран×страница) — ушли со страницы,
+из памяти выкинуто. Полоса-переключатель вида под шапкой:
 menu.toggle = { text = «Вид: …», callback } — одна строка, тап переключил;
 menu.back = { text = «← Назад», callback } — кнопка возврата в левой трети
 той же строки (списки Яндекс Книг: назад + переключатель на одной полосе).
@@ -39,11 +45,21 @@ local refresh = require("koshim.refresh")
 
 local Menu = oop.extend(nil, {})
 local CLOSE_ZONE = 64 -- ширина зоны «×» в шапке, px
+local BASE_SERIAL = 0 -- счётчик экранов: поколение кеша обложек host
 
 function Menu.new(cls, o)
     o = o or {}
     setmetatable(o, cls)
     o._page = 1
+    -- Пул обложек карточек — ТОЛЬКО оперативка: свои байты или общий от
+    -- списка (card_page_pool — переживает refreshMenu, виджет пересоздаётся,
+    -- а пул живёт на уровне меню/стека); вместе с экраном пул умирает.
+    o._cover_pool = o.card_page_pool or {}
+    -- Поколение кеша host.draw_image_data: уникально на экран×страницу —
+    -- сменилось (новый экран или листание) → host выкидывает декодированные
+    -- битмапы прошлых страниц (в памяти только то, что на экране).
+    BASE_SERIAL = BASE_SERIAL + 1
+    o._image_base = BASE_SERIAL
     return o
 end
 
@@ -129,13 +145,15 @@ local function first_char(s)
     return s:sub(1, len)
 end
 
--- Обложка карточки: рамка, картинка (host.draw_image) или заглушка
--- с инициалом названия (файла нет / прошивка не декодирует).
-local function paint_cover(path, title, x, y, w, h)
+-- Обложка карточки: рамка, картинка (host.draw_image_data по БАЙТАМ из
+-- пула RAM — на диск обложки карточек не пишутся) или заглушка с инициалом
+-- названия (байтов нет / прошивка не декодирует).
+local function paint_cover(card, title, x, y, w, h, gen)
     host.fill_area(x, y, w, h, ui.DARK) -- рамка 1px
     local ok_image = false
-    if path and host.draw_image then
-        ok_image = host.draw_image(path, x + 1, y + 1, w - 2, h - 2)
+    if card and card.image_data and host.draw_image_data then
+        ok_image = host.draw_image_data(card.image_data,
+            x + 1, y + 1, w - 2, h - 2, gen)
     end
     if not ok_image then
         host.fill_area(x + 1, y + 1, w - 2, h - 2, ui.LIGHT)
@@ -146,14 +164,14 @@ end
 
 -- Карточка книги: обложка слева (пропорции ~3:4), текст справа — название
 -- (до 2 строк), строки авторов/статусов и нижняя строка-бейдж.
-local function paint_card(item, b, line_h)
+local function paint_card(item, b, line_h, gen)
     local w = ui.W()
     local card_h = b.y1 - b.y0
     host.fill_area(0, b.y0, w, card_h, ui.PAPER)
     local cover_h = card_h - 10
     local cover_w = math.min(math.floor(cover_h * 0.72),
                              math.floor(w / 3) - 2 * ui.MARGIN)
-    paint_cover(item.card.image, item.text, ui.MARGIN, b.y0 + 5, cover_w, cover_h)
+    paint_cover(item.card, item.text, ui.MARGIN, b.y0 + 5, cover_w, cover_h, gen)
     local tx = ui.MARGIN + cover_w + 12
     local tw = w - tx - ui.MARGIN
     local ly = b.y0 + 5
@@ -251,6 +269,32 @@ function Menu:paint()
         end
     end
     self._blocks = shown
+    -- Обложки страницы — ТОЛЬКО в оперативке (решение пользователя: скачали
+    -- отрисовали, страницу пролистали — из памяти выкинули). Перед
+    -- отрисовкой добираем недостающие байты через card_page_fetch (сеть
+    -- внутри отрисовки страницы карточек: ~3 запроса, дальше из пула),
+    -- выкидываем из пула всё, что не на текущей странице, и рисуем.
+    local gen = (self._image_base or 0) * 1000 + (self._page or 1)
+    if self.card_page_fetch then
+        local wanted = {}
+        for _, b in ipairs(shown) do
+            local card = b.item.card
+            if type(card) == "table" and card.cover_id then
+                wanted[card.cover_id] = true
+                if self._cover_pool[card.cover_id] == nil then
+                    local ok, data = pcall(self.card_page_fetch, card)
+                    -- false — неудача запомнена до смены страницы (не долбим
+                    -- сеть на каждой перерисовке), nil из fetch — то же
+                    self._cover_pool[card.cover_id] = (ok and data) or false
+                end
+                local data = self._cover_pool[card.cover_id]
+                if data then card.image_data = data end
+            end
+        end
+        for id in pairs(self._cover_pool) do
+            if not wanted[id] then self._cover_pool[id] = nil end
+        end
+    end
     -- отрисовка блоков: текстовый блок — абзац с переносом по словам;
     -- карточка — обложка слева, текст справа; книга — название/автор/объём
     -- на отдельных строках, между книгами тонкая линия; обычный пункт —
@@ -261,7 +305,7 @@ function Menu:paint()
             host.draw_text(ui.MARGIN, b.y0, w - 2 * ui.MARGIN, b.h - 8,
                 item.text_block, ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.BLACK)
         elseif is_card(item) then
-            paint_card(item, b, line_h)
+            paint_card(item, b, line_h, gen)
             if i < #shown then
                 host.fill_area(0, b.y1 - 1, w, 1, ui.LIGHT)
             end

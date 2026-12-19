@@ -779,7 +779,8 @@ check("menu: индикатор «N/M, пунктов» в центре футе
 menu25:handle_tap(10, menu25._blocks[1].y0 + 5)
 check("menu: тап по книге вызывает её пункт", tapped25)
 
--- e2) koshim Menu: вид-карточки (3 книги на страницу) и полоса-переключатель
+-- e2) koshim Menu: вид-карточки (3 книги на страницу), полоса-переключатель,
+-- пул обложек страницы в RAM (скачали — отрисовали — листнули — выкинули)
 -- do..end: регистры локальных освобождаются (лимит LuaJIT — 200 на чанк)
 do
 local MenuCards = require("koshim.menu")
@@ -787,21 +788,39 @@ local card_items25 = {}
 for i = 1, 4 do
     card_items25[#card_items25 + 1] = {
         text = "Книга " .. i,
-        card = { image = nil, lines = { "автор " .. i } },
+        card = { cover_id = "k" .. i, lines = { "автор " .. i } },
         callback = function() end,
     }
 end
-local mc25 = MenuCards:new{ title = "Т", item_table = card_items25 }
+local loader_seen25 = {}
+local mc25 = MenuCards:new{ title = "Т", item_table = card_items25,
+    card_page_fetch = function(card)
+        loader_seen25[#loader_seen25 + 1] = card.cover_id
+        return "BYTES-" .. card.cover_id
+    end }
 mc25:paint()
 check("menu: карточки — ровно 3 на страницу, четвёртая на следующей",
     mc25._npages == 2 and #mc25._blocks == 3
         and mc25._blocks[1].item.card ~= nil)
+check("menu: пул докачал ровно книги страницы, байты у карточек",
+    #loader_seen25 == 3
+        and mc25._blocks[1].item.card.image_data == "BYTES-k1"
+        and mc25._blocks[3].item.card.image_data == "BYTES-k3"
+        and mc25._cover_pool.k4 == nil)
 mc25:handle_tap(ui25.W() - 60, ui25.H() - 10) -- кнопка «вперёд» в футере
 check("menu: карточки — листание на страницу 2",
     mc25._page == 2 and #mc25._blocks == 1)
+check("menu: смена страницы — прошлый пул выкинут, новая докачана",
+    #loader_seen25 == 4 and loader_seen25[4] == "k4"
+        and mc25._cover_pool.k1 == nil and mc25._cover_pool.k4 == "BYTES-k4"
+        and mc25._blocks[1].item.card.image_data == "BYTES-k4")
+local repaint25 = #loader_seen25
+mc25:paint()
+check("menu: повторная отрисовка страницы сеть не дёргает (пул помнит)",
+    #loader_seen25 == repaint25)
 local toggled25 = nil
 local mt25 = MenuCards:new{ title = "Т", item_table = {
-        { text = "К", card = { image = nil }, callback = function() end } },
+        { text = "К", card = { cover_id = "k1" }, callback = function() end } },
     toggle = { text = "Вид: список", callback = function() toggled25 = true end } }
 mt25:paint()
 check("menu: полоса-переключатель рисуется и обрабатывает тап",
@@ -809,6 +828,16 @@ check("menu: полоса-переключатель рисуется и обр�
         and mt25:handle_tap(mt25._toggle_zones[1].x0 + 5,
             mt25._toggle_zones[1].y0 + 5)
         and toggled25 == true)
+check("menu: у нового виджета свой пул (если список не передал общий)",
+    mt25._cover_pool ~= mc25._cover_pool)
+local shared25 = {}
+local ms25 = MenuCards:new{ title = "Т", item_table = {
+        { text = "К", card = { cover_id = "s1" }, callback = function() end } },
+    card_page_pool = shared25,
+    card_page_fetch = function() return "S1" end }
+ms25:paint()
+check("menu: card_page_pool — байты складываются в переданный пул",
+    shared25.s1 == "S1" and ms25._blocks[1].item.card.image_data == "S1")
 end -- do (e2)
 
 -- e) main.lua: книга в списках = поля text/subtitle/info, не «• строка»
@@ -856,9 +885,10 @@ check("библиотека: вид «список» — строки без car
         and list_items25[1].subtitle == "Автор")
 Storage:write("library_view", { view = "cards" })
 local card_rows25 = AuthorToday25:new():buildLibraryListItems()
-check("библиотека: вид «карточки» — поле card (обложка/строки) у каждой",
+check("библиотека: вид «карточки» — поле card (ключ+адрес обложки) у каждой",
     #card_rows25 == 2 and type(card_rows25[1].card) == "table"
-        and tostring(card_rows25[1].card.image):find("501", 1, true) ~= nil
+        and card_rows25[1].card.cover_id == "501"
+        and card_rows25[1].card.cover_url == nil -- адрес появится после синка
         and #card_rows25[1].card.lines == 2
         and card_rows25[1].text == "Онгоинг"
         and type(card_rows25[1].callback) == "function")
@@ -1427,10 +1457,11 @@ check("img: смешанный абзац (текст+картинка) оста
 do
 local ybcovers25 = require("yb_covers")
 local YBMenu25 = require("YandexBooksMenu")
-check("yb: covers.save — jpeg сохранён и читается, webp — нет",
-    ybcovers25.save("yb_uuid_a", tin_jpeg) == true
-        and ybcovers25.read("yb_uuid_a") == tin_jpeg
-        and ybcovers25.save("yb_uuid_b", "RIFFxxxxWEBPxyz") == false)
+check("yb: covers.sniff — jpeg/png/webp/короткое",
+    ybcovers25.sniff(tin_jpeg) == "image/jpeg"
+        and ybcovers25.sniff("\137PNG\r\n\26\n" .. string.rep("x", 8)) == "image/png"
+        and ybcovers25.sniff("RIFFxxxxWEBPxyz") == "image/webp"
+        and ybcovers25.sniff("коротко") == nil)
 
 -- устойчивая сортировка: имя А→Я, автор без пропусков, прогресс
 local briefs25 = {

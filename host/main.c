@@ -319,49 +319,45 @@ static int l_text_height(lua_State *L)
     return 1;
 }
 
-/* host.draw_image(path, x, y, w, h) -> boolean — обложки в виде-карточках.
+/* host.draw_image_data(data, x, y, w, h, gen) -> boolean — обложки
+ * вида-карточек. Память держим ТОЛЬКО за тем, что на экране (требование
+ * пользователя: скачали — отрисовали — страницу пролистали — выкинули):
+ *   data — байты картинки (Lua держит их в пуле текущей страницы и сам
+ *          выкидывает при смене страницы);
+ *   gen  — поколение отрисовки (номер экрана×страница): сменилось — кеш
+ *          декодированных битмапов очищается целиком, старые страницы
+ *          в оперативке не остаются.
  *
- * Загружает картинку средствами ПРОШИВКИ (те же декодеры, что у читалки)
- * и рисует её в ячейку x,y,w,h: по центру, пропорционально (_LOADJPEG/
- * LoadPNGStretch умеют масштабировать сами); если декодер вернул кадр
- * крупнее ячейки — дожимаем StretchBitmap в прямоугольник ячейки.
- * Формат — по магическим байтам, не по расширению (cover.img, .epub-стиль
- * хранения без суффиксов): JPEG (FFD8), PNG (89 50 4E 47), BMP/GIF —
- * LoadBitmap (он у прошивки понимает и gif); webp НЕ декодируем — модуль
- * ATCovers такой файл не сохраняет вовсе (просит у CDN format=jpeg).
+ * Декодируют средства ПРОШИВКИ (те же, что у читалки): LoadJPEG/
+ * LoadPNGStretch/LoadBitmap через dlsym (как iv_sleep/OpenBook) — они
+ * умеют читать только файл, поэтому байты на мгновение пишутся во
+ * временный файл /tmp (tmpfs, оперативка; файл удаляется сразу после
+ * декодирования — ничего не остаётся). Масштабирование в ячейку w×h —
+ * пропорционально (proportional=1), кадр крупнее ячейки дожимает
+ * StretchBitmap. Формат — по магическим байтам, не по расширению:
+ * JPEG (FFD8), PNG (89 50 4E 47), BMP/GIF — LoadBitmap (он понимает и
+ * gif); webp НЕ декодируем — модули обложек такой файл не отдают.
  *
- * Все функции берём через dlsym (как iv_sleep/OpenBook): на прошивке без
- * символа (или при неудаче декодера) — честный false, Lua рисует заглушку.
- * Готовые ibitmap кешируются по пути (LRU, 16 слотов) со сверкой mtime:
- * перерисовка страниц карточек (тапы «вперёд/назад») не перекодирует jpeg
- * заново. Память под битмапы выделяет прошивка — free() чужого буфера
- * делать нельзя, поэтому кеш конечен, а выгрузка — конец процесса. */
-#define IMAGE_CACHE_SLOTS 16
+ * Кеш готовых ibitmap — по FNV-1a-хешу данных (+ w/h), 8 слотов, хватит
+ * на страницу карточек с запасом; повторная отрисовка того же экрана
+ * (тапы, refreshMenu с тем же пулом) не перекодирует jpeg заново.
+ * Память под битмапы выделяет прошивка — free() чужого буфера делать
+ * нельзя, поэтому выгрузка кеша — сброс слотов при смене gen или выход. */
+#define IMAGE_CACHE_SLOTS 8
 
-static ibitmap *image_cache_get(const char *path, int w, int h)
+static unsigned data_hash(const char *s, size_t n)
 {
-    static struct {
-        char path[1024];
-        time_t mtime;
-        int w, h;
-        ibitmap *bm;
-        unsigned lru;
-    } slots[IMAGE_CACHE_SLOTS];
-    static unsigned clock_tick = 0;
-    struct stat st;
-
-    clock_tick++;
-    for (int i = 0; i < IMAGE_CACHE_SLOTS; i++) {
-        if (slots[i].bm && strcmp(slots[i].path, path) == 0) {
-            if (stat(path, &st) == 0 && st.st_mtime != slots[i].mtime) {
-                slots[i].bm = NULL; /* файл перезаписан — перекодируем */
-                break;
-            }
-            slots[i].lru = clock_tick;
-            return slots[i].bm;
-        }
+    unsigned h = 2166136261u; /* FNV-1a 32 */
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 16777619u;
     }
+    return h;
+}
 
+static ibitmap *decode_image_data(const char *path, const char *data,
+                                  size_t len, int w, int h)
+{
     /* декодеры прошивки — по одному dlsym на процесс */
     static ibitmap *(*p_load_jpeg)(const char *, int, int, int, int, int) = NULL;
     static ibitmap *(*p_load_png_stretch)(const char *, int, int, int, int) = NULL;
@@ -375,59 +371,89 @@ static ibitmap *image_cache_get(const char *path, int w, int h)
             dlsym(RTLD_DEFAULT, "LoadPNGStretch");
         p_load_bitmap = (ibitmap *(*)(const char *))
             dlsym(RTLD_DEFAULT, "LoadBitmap");
-        logmarkf("draw_image: декодеры %s/%s/%s", p_load_jpeg ? "jpeg" : "-",
-                 p_load_png_stretch ? "png" : "-", p_load_bitmap ? "bmp" : "-");
+        logmarkf("draw_image_data: декодеры %s/%s/%s",
+                 p_load_jpeg ? "jpeg" : "-", p_load_png_stretch ? "png" : "-",
+                 p_load_bitmap ? "bmp" : "-");
     }
 
-    unsigned char magic[8] = {0};
     ibitmap *bm = NULL;
-    FILE *f = fopen(path, "rb");
-    if (f) {
-        size_t n = fread(magic, 1, sizeof(magic), f);
-        fclose(f);
-        if (n >= 3 && magic[0] == 0xFF && magic[1] == 0xD8)
-            bm = p_load_jpeg ? p_load_jpeg(path, w, h, 0, 0, 1) : NULL;
-        else if (n >= 8 && memcmp(magic, "\211PNG\r\n\032\n", 8) == 0)
-            bm = p_load_png_stretch ? p_load_png_stretch(path, w, h, 1, 0) : NULL;
-        else if (n >= 2 && (memcmp(magic, "BM", 2) == 0
-                            || memcmp(magic, "GIF8", 4) == 0))
-            bm = p_load_bitmap ? p_load_bitmap(path) : NULL;
-        /* webp/неизвестное — не декодируем (см. шапку функции) */
-    }
-    if (!bm) {
-        logmarkf("draw_image: не декодировано '%s'", path);
-        return NULL;
-    }
-
-    /* вставка в кеш: свободный слот или самый старый по lru */
-    int victim = 0;
-    for (int i = 0; i < IMAGE_CACHE_SLOTS; i++) {
-        if (!slots[i].bm) { victim = i; break; }
-        if (slots[i].lru < slots[victim].lru) victim = i;
-    }
-    snprintf(slots[victim].path, sizeof(slots[victim].path), "%s", path);
-    slots[victim].mtime = stat(path, &st) == 0 ? st.st_mtime : 0;
-    slots[victim].w = w;
-    slots[victim].h = h;
-    slots[victim].bm = bm;
-    slots[victim].lru = clock_tick;
+    if (len >= 3 && data[0] == (char)0xFF && data[1] == (char)0xD8)
+        bm = p_load_jpeg ? p_load_jpeg(path, w, h, 0, 0, 1) : NULL;
+    else if (len >= 8 && memcmp(data, "\211PNG\r\n\032\n", 8) == 0)
+        bm = p_load_png_stretch ? p_load_png_stretch(path, w, h, 1, 0) : NULL;
+    else if (len >= 2 && (memcmp(data, "BM", 2) == 0
+                          || memcmp(data, "GIF8", 4) == 0))
+        bm = p_load_bitmap ? p_load_bitmap(path) : NULL;
+    /* webp/неизвестное — не декодируем (см. шапку функции) */
+    if (!bm)
+        logmarkf("draw_image_data: не декодировано (%u байт)", (unsigned)len);
     return bm;
 }
 
-static int l_draw_image(lua_State *L)
+static int l_draw_image_data(lua_State *L)
 {
     static void (*p_draw_bitmap)(int, int, const ibitmap *) = NULL;
     static void (*p_stretch_bitmap)(int, int, int, int, const ibitmap *, int) = NULL;
     static int resolved = 0;
-    const char *path = luaL_checkstring(L, 1);
+    size_t len = 0;
+    const char *data = luaL_checklstring(L, 1, &len);
     int x = (int)luaL_checkinteger(L, 2);
     int y = (int)luaL_checkinteger(L, 3);
     int w = (int)luaL_checkinteger(L, 4);
     int h = (int)luaL_checkinteger(L, 5);
+    int gen = (int)luaL_optinteger(L, 6, 0);
 
-    if (w <= 0 || h <= 0) { lua_pushboolean(L, 0); return 1; }
-    ibitmap *bm = image_cache_get(path, w, h);
-    if (!bm) { lua_pushboolean(L, 0); return 1; }
+    if (!data || len < 12 || w <= 0 || h <= 0) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+
+    /* кеш декодированных битмапов; смена поколения — полный сброс */
+    static struct {
+        unsigned hash;
+        int w, h;
+        ibitmap *bm;
+    } slots[IMAGE_CACHE_SLOTS];
+    static int cache_gen = -1;
+    static int next_slot = 0;
+    if (gen != cache_gen) {
+        for (int i = 0; i < IMAGE_CACHE_SLOTS; i++) slots[i].bm = NULL;
+        cache_gen = gen;
+        next_slot = 0;
+    }
+
+    unsigned hash = data_hash(data, len);
+    ibitmap *bm = NULL;
+    for (int i = 0; i < IMAGE_CACHE_SLOTS; i++) {
+        if (slots[i].bm && slots[i].hash == hash
+            && slots[i].w == w && slots[i].h == h) {
+            bm = slots[i].bm; /* уже декодирован для этой страницы */
+            break;
+        }
+    }
+
+    if (!bm) {
+        /* декодирование: байты на мгновение — во временный файл /tmp
+         * (tmpfs, оперативка), сразу после декодера файл удаляется */
+        char tmpl[] = "/tmp/ruslibrary_img_XXXXXX";
+        int fd = mkstemp(tmpl);
+        if (fd < 0) { lua_pushboolean(L, 0); return 1; }
+        FILE *f = fdopen(fd, "wb");
+        if (!f) { close(fd); unlink(tmpl); lua_pushboolean(L, 0); return 1; }
+        size_t written = fwrite(data, 1, len, f);
+        fclose(f);
+        if (written == len) {
+            bm = decode_image_data(tmpl, data, len, w, h);
+        }
+        unlink(tmpl); /* файл больше не нужен — decoded остаётся в RAM */
+        if (!bm) { lua_pushboolean(L, 0); return 1; }
+
+        slots[next_slot].hash = hash;
+        slots[next_slot].w = w;
+        slots[next_slot].h = h;
+        slots[next_slot].bm = bm;
+        next_slot = (next_slot + 1) % IMAGE_CACHE_SLOTS;
+    }
 
     if (!resolved) {
         resolved = 1;
@@ -1120,7 +1146,7 @@ static int handler(int type, int par1, int par2)
                     { "font_height",   l_font_height },
                     { "draw_text",     l_draw_text },
                     { "text_height",   l_text_height },
-                    { "draw_image",    l_draw_image },
+                    { "draw_image_data", l_draw_image_data },
                     { "update",        l_update },
                     { "update_done",   l_update_done },
                     { "hourglass",     l_hourglass },

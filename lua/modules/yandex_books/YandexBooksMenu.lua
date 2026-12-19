@@ -306,6 +306,8 @@ end
 -- opts.back — кнопка «← Назад» в левой трети той же полосы: закрывает
 -- экран (UIM перерисует верх стека). Видна сразу, в отличие от пункта
 -- «← Назад» в хвосте, до которого на длинном списке не долистать.
+-- opts.card_page_pool / opts.card_page_fetch — пул и докачка обложек
+-- вида-карточек (только оперативка; см. koshim/menu.lua).
 local function show_items(title, items, opts)
     opts = opts or {}
     local container
@@ -322,6 +324,8 @@ local function show_items(title, items, opts)
                 if container then UIM:close(container) end
             end,
         } or nil,
+        card_page_pool = opts.card_page_pool,
+        card_page_fetch = opts.card_page_fetch,
     }
     list.close_callback = function()
         UIM:close(container)
@@ -417,13 +421,15 @@ end
 --[[ Единый конструктор списков (v2.4):
   show_list(title, entries, row_of, on_pick, extra_items, opts)
     opts.sorters  — варианты сортировки: строка «Сортировка: …» в начале
-                    списка; выбор — радиосписок; сортируется ТЕКУЩАЯ
+                    списка; выбор — радиосписок; сортируется ТЕКУЩУЮ
                     страница (подгруженные «Ещё…» — при появлении);
     opts.sort_key — ключ запоминания выбора (yb_sort_<key> в settings);
     opts.covers   — списку книг доступен вид-карточки: полоса-переключатель
-                    вида; в карточках обложки докачиваются до отрисовки
-                    (yb_covers.ensure — пропуски считаются до запросов,
-                    повторный показ экрана сеть не дёргает).
+                    вида; обложки карточек — ТОЛЬКО в оперативке: пул
+                    cover_pool одного показа списка, байты недостающих
+                    докачивает меню перед отрисовкой страницы
+                    (koshim Menu: card_page_fetch), при смене страницы
+                    пул чистится — скачали, отрисовали, листнули, выкинули.
   «← Назад» — в полосе под шапкой каждого списка. ]]
 local function show_list(title, entries, row_of, on_pick, extra_items, opts)
     opts = opts or {}
@@ -435,6 +441,19 @@ local function show_list(title, entries, row_of, on_pick, extra_items, opts)
 
     local container, sort_container
     local show_sort_screen
+    -- пул обложек текущего списка: один на все перерисовки списка
+    -- (сортировка/переключение вида), умирает вместе со списком
+    local cover_pool = {}
+
+    -- докачка байтов одной обложки (RAM-only): клиент создаётся лениво и
+    -- только если карточки реально включены; webp fetch не возвращает
+    local cover_client
+    local function cover_fetch(card)
+        if not (card.cover_url and card.cover_id) then return nil end
+        if cover_client == nil then cover_client = open_client(s) end
+        if not cover_client then return nil end
+        return Covers.fetch(cover_client, card.cover_id, card.cover_url)
+    end
 
     show_sort_screen = function()
         local items = {}
@@ -465,18 +484,6 @@ local function show_list(title, entries, row_of, on_pick, extra_items, opts)
             end }
         end
         local as_cards = opts.covers and cards_enabled(s)
-        if as_cards then
-            local client = open_client(s)
-            if client then
-                local covers_stat = Covers.ensure(client, list)
-                if covers_stat.pending > 0 then
-                    show_info(string.format(
-                        "Обложки: %d из %d (нет адреса: %d, ошибки: %d)",
-                        covers_stat.done, covers_stat.pending,
-                        covers_stat.no_url, covers_stat.failed), 4)
-                end
-            end
-        end
         for i, entry in ipairs(list) do
             local row = row_of(entry, i)
             local item
@@ -486,7 +493,8 @@ local function show_list(title, entries, row_of, on_pick, extra_items, opts)
                     item = {
                         text = row.text,
                         card = {
-                            image = uuid and Covers.path(uuid) or nil,
+                            cover_id = uuid,
+                            cover_url = entry.cover_url,
                             lines = { row.subtitle or " ", row.info or " " },
                         },
                     }
@@ -509,6 +517,8 @@ local function show_list(title, entries, row_of, on_pick, extra_items, opts)
                 render(list)
             end) or nil,
             back = true,
+            card_page_pool = cover_pool,
+            card_page_fetch = as_cards and cover_fetch or nil,
         })
     end
 

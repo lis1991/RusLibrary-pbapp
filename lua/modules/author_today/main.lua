@@ -116,22 +116,21 @@ local function inject_server_cover(entry, lib_work)
     local url = (lib_work and lib_work.coverUrl) or entry.cover_url or nil
     if not url then return end -- URL появится при синке полной библиотеки
     if url:find("format=webp", 1, true) then url = url:gsub("%?.*$", "") end
-    -- картинка: хранилище карточек, кеш сборщика, при промахе — сервер
-    local img = ATCovers.read(work_id)
-        or Storage:readFile(Storage:getWorkCacheDir(work_id) .. "/cover.img")
+    -- картинка: кеш сборщика cover.img (заготовка встраивания в файл книги
+    -- — не кеш карточек; пул карточек живёт только в оперативке), при
+    -- промахе — сервер
+    local cache_cover = Storage:getWorkCacheDir(work_id) .. "/cover.img"
+    local img = Storage:readFile(cache_cover)
     local mime = img and image_mime(img) or nil
     if not img or not mime then
-        local download = Client:downloadImage(url)
-        if not download.ok or not download.data then
+        img = ATCovers.fetch(url)
+        if not img then
             -- без флага: попытка повторится при следующей синхронизации
-            host.log("cover: скачать не удалось (повторим при синке):",
-                tostring(download.error))
+            host.log("cover: скачать не удалось (повторим при синке):", url)
             return
         end
-        img = download.data
         mime = image_mime(img) or "image/jpeg"
-        ATCovers.save(work_id, img)
-        Storage:writeFile(Storage:getWorkCacheDir(work_id) .. "/cover.img", img)
+        Storage:writeFile(cache_cover, img)
     end
     local xml = Storage:readFile(entry.path)
     local injected = xml and ATCovers.injectFb2Cover(xml, img, mime) or nil
