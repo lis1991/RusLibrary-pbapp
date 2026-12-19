@@ -203,18 +203,19 @@ on:
 
 jobs:
   build:
-    name: atsync
+    name: ruslibrary
     runs-on: ubuntu-latest
     timeout-minutes: 45
     container:
       image: koreader/kopb:6.0.0-22.04
+      #image: koreader/kopb:latest
       options: --user root
     defaults:
       run:
         shell: bash
     env:
       # Имя приложения (файл applications/<APP>.app и каталог Lua-кода).
-      APP: atsync
+      APP: ruslibrary
       # LuaJIT — тот же коммит, что пиннит koreader-base/thirdparty/luajit.
       LUAJIT_REF: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
       # koreader/pocketbook-inkview: хедер + стаб libinkview.so (SDK 6.12).
