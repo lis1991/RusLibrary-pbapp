@@ -18,6 +18,12 @@ card_page_fetch/card_page_pool) и host.draw_image_data держит тольк�
   fetch(url) — скачать байты через Client:downloadImage (та же
                адаптация URL и конвертация, что у картинок глав);
                webp/неизвестный формат — nil;
+  fetch_card(card) — докачка для пула вида-карточек: сначала ЛОКАЛЬНЫЙ
+               cover.img скачанной книги ({cache}/{workId}/cover.img —
+               обложка уже лежит на диске для встраивания в FB2; чтение
+               мгновенное и без сети), затем сеть по card.cover_url;
+               каждый отказ — одна строка в журнал (пул меню запомнит
+               неудачу до смены страницы);
   injectFb2Cover(xml, data, mime) — ЧИСТАЯ функция: вставить
                <coverpage> в title-info и <binary> перед
                </FictionBook>; вернёт новый xml или nil
@@ -25,6 +31,8 @@ card_page_fetch/card_page_pool) и host.draw_image_data держит тольк�
 ]]
 local ATImageConv = require("ATImageConv")
 local HTML2FB2Lib = require("HTML2FB2Lib")
+local Storage = require("AuthorTodayStorage")
+local host = require("host") -- журнал этапов докачки (at_covers: …)
 
 local ATCovers = {}
 
@@ -37,6 +45,34 @@ function ATCovers.fetch(url)
     local mime = ATImageConv.sniffMime(download.data)
     if not mime or mime == "image/webp" then return nil end
     return download.data
+end
+
+--[[ Докачка обложки карточки. Регрессия 2026-12-19 («картинки пропали
+у модуля AT»): у большинства книг в кеше библиотеки не было cover_url
+(старые записи и книги без ресинка), карточки честно рисовали заглушку —
+на устройстве в журнале страница из 4 карточек докачивала только 2–3
+обложки. Третий источник — локальный: cover.img уже скачанной книги
+(пишется сборкой FB2 при «Обложка: вкл») — покрывает скачанное без сети
+и без обновления списка. ]]
+function ATCovers.fetch_card(card)
+    if type(card) ~= "table" then return nil end
+    if card.cover_path then
+        local data = Storage:readFile(card.cover_path)
+        local mime = data and ATImageConv.sniffMime(data) or nil
+        if mime and mime ~= "image/webp" then return data end
+        host.log("at_covers: локальной обложки нет (",
+            tostring(card.cover_id), ")")
+    end
+    if not card.cover_url or card.cover_url == "" then
+        host.log("at_covers: нет адреса обложки — «Обновить список с сервера»"
+            .. " в меню библиотеки (", tostring(card.cover_id), ")")
+        return nil
+    end
+    local data = ATCovers.fetch(card.cover_url)
+    if not data then
+        host.log("at_covers: скачать не удалось (", tostring(card.cover_id), ")")
+    end
+    return data
 end
 
 --[[ Вставить обложку в FB2-строку. Правила схемы: <coverpage> идёт внутри

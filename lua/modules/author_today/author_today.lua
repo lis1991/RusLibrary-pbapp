@@ -1652,7 +1652,7 @@ function AuthorToday:openLibraryList()
             callback = function() self:toggleLibraryView() end,
         },
           card_page_fetch = function(card)
-              return ATCovers.fetch(card.cover_url)
+              return ATCovers.fetch_card(card)
           end })
 end
 
@@ -1723,10 +1723,14 @@ function AuthorToday:buildLibraryBookCard(view, selected)
         card = {
             -- обложка — только в оперативке: ключ пула и адрес докачки;
             -- адрес — из кеша библиотеки или из манифеста (пишется сборкой
-            -- из details.coverUrl; для старых книг появится при первом синке)
+            -- из details.coverUrl; для старых книг появится при первом
+            -- синке), запасной источник без сети — cover.img скачанной
+            -- книги (cover_path, см. ATCovers.fetch_card)
             cover_id = work_id,
             cover_url = view.coverUrl
                 or (downloaded and downloaded.cover_url) or nil,
+            cover_path = downloaded
+                and Storage:getWorkCacheDir(work_id) .. "/cover.img" or nil,
             author = (view.authorFIO and view.authorFIO ~= "")
                 and view.authorFIO or _("автор не указан"),
             badges = #badges > 0 and table.concat(badges, " • ") or nil,

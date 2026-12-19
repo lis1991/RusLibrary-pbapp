@@ -947,6 +947,35 @@ check("библиотека: подпись переключателя — «В�
     AuthorToday25:new():libraryViewToggleLabel():find("Вид: обложки", 1, true) ~= nil)
 Storage:write("library_view", {})
 end -- do (f2)
+
+-- f3) локальный запасной источник обложки карточки (регрессия
+-- «картинки пропали у модуля AT»: у старых записей кеша библиотеки не
+-- было cover_url — страница из 4 карточек докачивала на устройстве
+-- только 2–3): ATCovers.fetch_card читает cover.img скачанной книги
+-- без сети и пишет каждый отказ в журнал (at_covers: …)
+do
+local jpeg_f3 = "\255\216\255\224\0\16JFIF\0\1\1\1\0\96\0\0\0\0"
+local ATCovers_f3 = require("ATCovers")
+Storage:saveWork({ id = 503, title = "Локальная", author = "Автор Три",
+    path = TMP .. "/503.fb2", chapters = { { id = 1 } } })
+Storage:ensureDir(Storage:getWorkCacheDir("503"))
+Storage:writeFile(Storage:getWorkCacheDir("503") .. "/cover.img", jpeg_f3)
+Storage:write("library_cache", { works = {
+    { id = 503, title = "Локальная", authorFIO = "Автор Три",
+      inLibraryState = "Reading", isFinished = true },
+}, cached_at = os.time() })
+Storage:write("library_view", { view = "cards" })
+local card_f3 = AuthorToday25:new():buildLibraryListItems()[1]
+check("обложки: карточке скачанной книги прокинут cover_path без адреса",
+    card_f3.card and card_f3.card.cover_path ~= nil
+        and card_f3.card.cover_url == nil)
+check("обложки: fetch_card отдаёт локальные байты без сети",
+    ATCovers_f3.fetch_card(card_f3.card) == jpeg_f3)
+check("обложки: fetch_card без адреса и файла — nil (пул рисует заглушку)",
+    ATCovers_f3.fetch_card({ cover_id = "599" }) == nil)
+Storage:removeWork(503)
+Storage:write("library_view", {})
+end -- do (f3)
 local lib_menu25 = AuthorToday25:new():buildLibraryItems()
 local mass_marks25 = false
 for _, it in ipairs(lib_menu25) do
