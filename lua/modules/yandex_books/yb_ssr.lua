@@ -273,6 +273,8 @@ function M.book_brief(item)
             name = b.name or "?",
             authors = table.concat(authors, ", "),
             narrators = #narrators > 0 and table.concat(narrators, ", ") or nil,
+            -- адрес обложки (cover.url из GraphQL/SSR) — для вида-карточек
+            cover_url = (type(b.cover) == "table" and b.cover.url) or nil,
             price = price,
             listeners = listeners,
             in_library = type(item.progress) == "table"
@@ -713,6 +715,8 @@ function M.parse_book(html)
                             init_uuid = item.book.initUuid or item.book.uuid,
                             name = item.book.name,
                             authors = table.concat(authors, ", "),
+                            cover_url = (type(item.book.cover) == "table"
+                                and item.book.cover.url) or nil,
                         }
                     end
                     if brief then r.in_series[#r.in_series + 1] = brief end

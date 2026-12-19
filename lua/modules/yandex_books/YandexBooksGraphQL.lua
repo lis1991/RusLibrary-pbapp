@@ -275,6 +275,8 @@ function M:library(user_login, params)
                 -- progress — доля 0..1; в бейдж переводим только осмысленное
                 percent = (p > 0 and p < 1) and math.floor(p * 100 + 0.5) or nil,
                 in_library = prog.inLibrary ~= false,
+                -- адрес обложки (FBook несёт cover.url) — для вида-карточек
+                cover_url = (type(book.cover) == "table" and book.cover.url) or nil,
             }
         end
     end

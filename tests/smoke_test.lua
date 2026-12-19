@@ -780,6 +780,8 @@ menu25:handle_tap(10, menu25._blocks[1].y0 + 5)
 check("menu: тап по книге вызывает её пункт", tapped25)
 
 -- e2) koshim Menu: вид-карточки (3 книги на страницу) и полоса-переключатель
+-- do..end: регистры локальных освобождаются (лимит LuaJIT — 200 на чанк)
+do
 local MenuCards = require("koshim.menu")
 local card_items25 = {}
 for i = 1, 4 do
@@ -807,6 +809,7 @@ check("menu: полоса-переключатель рисуется и обр�
         and mt25:handle_tap(mt25._toggle_zones[1].x0 + 5,
             mt25._toggle_zones[1].y0 + 5)
         and toggled25 == true)
+end -- do (e2)
 
 -- e) main.lua: книга в списках = поля text/subtitle/info, не «• строка»
 -- (класс плагина — author_today.lua; main.lua — дескриптор загрузки
@@ -834,8 +837,11 @@ check("main: вид библиотеки восстановлен в новом 
     lib2_25.filter_status == "ongoing" and lib2_25.sort == "title")
 
 -- f2) вид-карточки: переключение вида, сохранение, пункты с обложкой
+do
+local plugin_f2 = AuthorToday25:new()
+local lib25 = plugin_f2:ensureLibraryState()
 lib25.view = "cards"
-plugin25:saveLibraryView()
+plugin_f2:saveLibraryView()
 check("main: вид-карточки сохраняется",
     (Storage:read("library_view") or {}).view == "cards")
 Storage:write("library_cache", { works = {
@@ -863,6 +869,7 @@ Storage:write("library_view", { view = "cards" })
 check("библиотека: подпись переключателя — «Вид: обложки» в карточках",
     AuthorToday25:new():libraryViewToggleLabel():find("Вид: обложки", 1, true) ~= nil)
 Storage:write("library_view", {})
+end -- do (f2)
 local lib_menu25 = AuthorToday25:new():buildLibraryItems()
 local mass_marks25 = false
 for _, it in ipairs(lib_menu25) do
@@ -1410,6 +1417,83 @@ check("img: binary обеих картинок на месте",
 check("img: смешанный абзац (текст+картинка) остался абзацем",
     xml15:find("Текст с картинкой", 1, true) ~= nil
         and xml15:find('<image l:href="#image3.jpg"></image>', 1, true) ~= nil)
+
+------------------------------------------------------------------------
+-- 16. Яндекс Книги v2.4: «← Назад» в полосе, сортировки, вид-карточки
+------------------------------------------------------------------------
+
+-- do..end: локальные секции освобождают регистры (лимит LuaJIT — 200
+-- активных локальных на функцию, основной чанк теста уже на пределе)
+do
+local ybcovers25 = require("yb_covers")
+local YBMenu25 = require("YandexBooksMenu")
+check("yb: covers.save — jpeg сохранён и читается, webp — нет",
+    ybcovers25.save("yb_uuid_a", tin_jpeg) == true
+        and ybcovers25.read("yb_uuid_a") == tin_jpeg
+        and ybcovers25.save("yb_uuid_b", "RIFFxxxxWEBPxyz") == false)
+
+-- устойчивая сортировка: имя А→Я, автор без пропусков, прогресс
+local briefs25 = {
+    { name = "Ясно", authors = "Ажа", listeners = 5 },
+    { name = "Берег", authors = nil, listeners = 50 },
+    { name = "Ажур", authors = "Борис", listeners = nil },
+}
+local by_name25 = YBMenu25._test_apply_sort(briefs25,
+    YBMenu25._test_sorters.brief, "name")
+check("yb: сортировка по названию (А→Я)",
+    by_name25[1].name == "Ажур" and by_name25[2].name == "Берег"
+        and by_name25[3].name == "Ясно")
+local by_author25 = YBMenu25._test_apply_sort(briefs25,
+    YBMenu25._test_sorters.brief, "author")
+check("yb: сортировка по автору — без автора в конец",
+    by_author25[1].name == "Ясно" and by_author25[2].name == "Ажур"
+        and by_author25[3].name == "Берег")
+local lib_books25 = {
+    { name = "Начатая", percent = 40 },
+    { name = "Не открытая" },
+    { name = "Дочитанная", finished = true },
+}
+local by_prog25 = YBMenu25._test_apply_sort(lib_books25,
+    YBMenu25._test_sorters.library, "progress")
+check("yb: сортировка по прогрессу — непрочитанные сверху, прочитанная в конец",
+    by_prog25[1].name == "Не открытая" and by_prog25[2].name == "Начатая"
+        and by_prog25[3].name == "Дочитанная")
+check("yb: default — порядок не меняется",
+    YBMenu25._test_apply_sort(briefs25, YBMenu25._test_sorters.brief, "default")[1].name
+        == "Ясно")
+
+-- список «Мои книги» целиком: строка сортировки, полоса (toggle+back),
+-- строки книг; обложки без cover_url не дёргают сеть
+local gql_calls25 = 0
+local UIM_yb25 = require("koshim.uimanager")
+local yb_ctx25 = { gql = {
+    library = function(self, login, params)
+        gql_calls25 = gql_calls25 + 1
+        return { ok = true, items = {
+            { kind = "TextBook", uuid = "yb_uuid_a", name = "Книга А",
+              authors = "Автор А", available = true, in_library = true },
+            { kind = "TextBook", uuid = "yb_uuid_b", name = "Книга Б",
+              authors = "Автор Б", available = true, in_library = true },
+        }, cursor = nil }
+    end,
+} }
+-- library_page не использует self — вызов в стиле модуля
+YBMenu25.library_page(nil, yb_ctx25, "login", "ALL", "", 1)
+local yb_top25 = UIM_yb25._stack[#UIM_yb25._stack]
+local yb_menu25 = yb_top25 and yb_top25[1]
+check("yb: список библиотеки — «Сортировка: …» первой строкой",
+    yb_menu25 and #yb_menu25.item_table >= 3
+        and tostring(yb_menu25.item_table[1].text):find("Сортировка", 1, true) ~= nil)
+check("yb: список библиотеки — полоса с «← Назад» и переключателем вида",
+    yb_menu25 and type(yb_menu25._toggle_zones) == "table"
+        and #yb_menu25._toggle_zones == 2
+        and yb_menu25.back ~= nil)
+check("yb: строки книг на месте (название/автор)",
+    yb_menu25.item_table[2].text == "Книга А"
+        and yb_menu25.item_table[2].subtitle == "Автор А")
+check("yb: сеть при показе списка без cover_url не дёргалась (1 запрос gql)",
+    gql_calls25 == 1)
+end -- do (секция 16)
 
 ------------------------------------------------------------------------
 

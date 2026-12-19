@@ -38,6 +38,21 @@ NetworkMgr.runWhenConnected — есть сеть, выполняется сра
 Раньше соединение поднимал только модуль Author.Today: пока в него не
 зайдёшь, Яндекс Книги отвечали «Сеть недоступна или сервер не ответил».
 
+v2.4 (по пожеланиям с устройства):
+  - «← Назад» в КАЖДОМ списке и карточке — в полосе под шапкой (слева):
+    раньше назад была только последней строкой хвоста списка, на списке
+    в сотни строк её не находили;
+  - сортировки списков книг: строка «Сортировка: …» в начале списка
+    (название/автор/читатели; в «Моих книгах» ещё и прогресс —
+    непрочитанные сверху), выбор запоминается отдельно для каждого
+    типа списка; сортируется текущая страница (подгруженные «Ещё…»
+    страницы сортируются при появлении);
+  - вид-карточки: обложка слева, название и строки справа, ~3 книги на
+    экран — вольная интерпретация вида родной библиотеки; переключение
+    полосой под шапкой («нажал — переключил»), вид запоминается;
+    обложки ({uuid}.img в {data}/cache/yandex_books/covers) докачиваются
+    при показе карточек — повторный показ экрана сеть не дёргает.
+
 Подключение (см. README_YB_EMBED.md): файлы в lua/ приложения; пункт в
 корневом меню Author.Today добавляется патчем app.lua (обёртка
 buildMainMenuItems): require("YandexBooksMenu").show{}
@@ -65,8 +80,9 @@ local CenterContainer = require("koshim.container").centercontainer
 local Client = require("YandexBooksClient")
 local GraphQL = require("YandexBooksGraphQL")
 local Catalog = require("YandexBooksCatalog")
+local Covers = require("yb_covers")
 
-local M = { VERSION = "2.3.2" }
+local M = { VERSION = "2.4.0" }
 
 -- ------------------------------------------------------------------
 -- Настройки и клиенты
@@ -257,11 +273,41 @@ end
 -- Списки результатов: единый конструктор подменю
 -- ------------------------------------------------------------------
 
+-- Вид списка книг: "list" (строки) | "cards" (карточки с обложками,
+-- ~3 на экран). Одно состояние на весь модуль, переключается полосой
+-- под шапкой прямо в списке; выбор переживает перезапуск (settings).
+local function cards_enabled(s)
+    return s:readSetting("view_mode") == "cards"
+end
+
+-- Полоса-переключатель вида: одна строка, тап — переключил; после
+-- переключения on_switch перерисовывает список (старый контейнер списка
+-- закрывает вызывающая сторона — см. show_list).
+local function view_toggle(s, on_switch)
+    return {
+        text = function()
+            return cards_enabled(s)
+                and "Вид: обложки — переключить на список"
+                or "Вид: список — переключить на обложки"
+        end,
+        callback = function()
+            s:saveSetting("view_mode", cards_enabled(s) and "list" or "cards")
+            s:flush()
+            on_switch()
+        end,
+    }
+end
+
 -- Готовый полноэкранный список из собранных пунктов (v2.3): пункт с
 -- callback при выборе закрывается (close_callback → UIM:close),
 -- text_block тапы глотает (см. koshim/menu.lua handle_tap). Вынесено из
 -- show_list для экрана карточки книги, где пункты разнородные.
-local function show_items(title, items)
+-- opts.toggle — полоса-переключатель вида (koshim Menu: toggle);
+-- opts.back — кнопка «← Назад» в левой трети той же полосы: закрывает
+-- экран (UIM перерисует верх стека). Видна сразу, в отличие от пункта
+-- «← Назад» в хвосте, до которого на длинном списке не долистать.
+local function show_items(title, items, opts)
+    opts = opts or {}
     local container
     local list = Menu:new{
         title = title,
@@ -269,6 +315,13 @@ local function show_items(title, items)
         is_enable_shortcut = false,
         is_borderless = true,
         is_popout = false,
+        toggle = opts.toggle,
+        back = opts.back and {
+            text = "← Назад",
+            callback = function()
+                if container then UIM:close(container) end
+            end,
+        } or nil,
     }
     list.close_callback = function()
         UIM:close(container)
@@ -285,32 +338,182 @@ local function show_items(title, items)
     return container
 end
 
--- row_of(entry, i) -> строка ИЛИ { text=, subtitle=, info= }: книга рисуется
--- тремя строками (название/автор/объём) — тот же контракт item_table, что
--- у main.lua плагина (koshim/menu.lua: subtitle/info). on_pick(entry) ->
--- действие по выбору. Выбор пункта закрывает список (результат показывают
--- InfoMessage/ConfirmBox поверх), «← Назад» — просто закрытие.
-local function show_list(title, entries, row_of, on_pick, extra_items)
-    local items = {}
-    for i, entry in ipairs(entries) do
-        local row = row_of(entry, i)
-        local item
-        if type(row) == "table" then
-            item = { text = row.text, subtitle = row.subtitle, info = row.info }
-        else
-            item = { text = tostring(row) }
+-- ------------------------------------------------------------------
+-- Сортировки списков (v2.4)
+-- ------------------------------------------------------------------
+
+local function lower_or(v)
+    return tostring(v or ""):lower()
+end
+
+-- Сравнения nil-безопасны: отсутствующее поле — в конец списка.
+local brief_author_cmp = function(a, b)
+    local fa, fb = lower_or(a.authors), lower_or(b.authors)
+    if fa == "" and fb ~= "" then return false end
+    if fb == "" and fa ~= "" then return true end
+    return fa < fb
+end
+
+-- Поиск/каталог/раздел/серия/автор: книги-брифы с name/authors/listeners.
+local BRIEF_SORTERS = {
+    { id = "default", label = "как на сайте" },
+    { id = "name", label = "по названию (А→Я)",
+      cmp = function(a, b) return lower_or(a.name) < lower_or(b.name) end },
+    { id = "author", label = "по автору (А→Я)", cmp = brief_author_cmp },
+    { id = "listeners", label = "по читателям (популярные сверху)",
+      cmp = function(a, b)
+          return (tonumber(b.listeners) or -1) < (tonumber(a.listeners) or -1)
+      end },
+}
+
+-- «Мои книги»: с прогрессом — непрочитанные сверху, прочитанные в конец.
+local LIBRARY_SORTERS = {
+    { id = "default", label = "как в библиотеке сайта" },
+    { id = "name", label = "по названию (А→Я)",
+      cmp = function(a, b) return lower_or(a.name) < lower_or(b.name) end },
+    { id = "author", label = "по автору (А→Я)", cmp = brief_author_cmp },
+    { id = "progress", label = "по прогрессу (непрочитанные сверху)",
+      cmp = function(a, b)
+          local pa = (a.finished == true) and 101 or (tonumber(a.percent) or 0)
+          local pb = (b.finished == true) and 101 or (tonumber(b.percent) or 0)
+          return pa < pb
+      end },
+}
+
+-- «Мои авторы» (персоны).
+local PERSON_SORTERS = {
+    { id = "default", label = "как на сайте" },
+    { id = "name", label = "по имени (А→Я)",
+      cmp = function(a, b) return lower_or(a.name) < lower_or(b.name) end },
+}
+
+local function sorter_label(sorters, sort_id)
+    for _, e in ipairs(sorters or {}) do
+        if e.id == sort_id then return e.label end
+    end
+    return (sorters and sorters[1] and sorters[1].label) or ""
+end
+
+--[[ Устойчивая сортировка КОПИИ списка (table.sort нестабилен — тай-брейк
+по исходному порядку); сбой сравнения не роняет экран — исходный порядок. ]]
+local function apply_sort(entries, sorters, sort_id)
+    if not (sorters and sort_id) then return entries end
+    for _, e in ipairs(sorters) do
+        if e.id == sort_id then
+            if not e.cmp then return entries end
+            local copy, order = {}, {}
+            for i, v in ipairs(entries) do copy[i] = v order[v] = i end
+            local ok = pcall(table.sort, copy, function(a, b)
+                if e.cmp(a, b) then return true end
+                if e.cmp(b, a) then return false end
+                return (order[a] or 0) < (order[b] or 0)
+            end)
+            return ok and copy or entries
         end
-        item.callback = function() on_pick(entry) end
-        items[#items + 1] = item
     end
-    for _, extra in ipairs(extra_items or {}) do
-        items[#items + 1] = extra
+    return entries
+end
+
+--[[ Единый конструктор списков (v2.4):
+  show_list(title, entries, row_of, on_pick, extra_items, opts)
+    opts.sorters  — варианты сортировки: строка «Сортировка: …» в начале
+                    списка; выбор — радиосписок; сортируется ТЕКУЩАЯ
+                    страница (подгруженные «Ещё…» — при появлении);
+    opts.sort_key — ключ запоминания выбора (yb_sort_<key> в settings);
+    opts.covers   — списку книг доступен вид-карточки: полоса-переключатель
+                    вида; в карточках обложки докачиваются до отрисовки
+                    (yb_covers.ensure — пропуски считаются до запросов,
+                    повторный показ экрана сеть не дёргает).
+  «← Назад» — в полосе под шапкой каждого списка. ]]
+local function show_list(title, entries, row_of, on_pick, extra_items, opts)
+    opts = opts or {}
+    local s = settings()
+    local sorters = opts.sorters
+    local sort_id = sorters
+        and (s:readSetting("yb_sort_" .. tostring(opts.sort_key or "list"))
+             or "default") or nil
+
+    local container, sort_container
+    local show_sort_screen
+
+    show_sort_screen = function()
+        local items = {}
+        for _, e in ipairs(sorters or {}) do
+            items[#items + 1] = {
+                text = (e.id == sort_id and "●  " or "     ") .. e.label,
+                callback = function()
+                    sort_id = e.id
+                    s:saveSetting(
+                        "yb_sort_" .. tostring(opts.sort_key or "list"), e.id)
+                    s:flush()
+                    UIM:close(sort_container)
+                    UIM:close(container)
+                    render(apply_sort(entries, sorters, sort_id))
+                end,
+            }
+        end
+        sort_container = show_items(title .. " — сортировка", items,
+            { back = true })
     end
-    items[#items + 1] = {
-        text = "← Назад",
-        callback = function() end, -- закрытие делает close_callback (контракт onMenuSelect)
-    }
-    return show_items(title, items)
+
+    local function render(list)
+        local items = {}
+        if sorters then
+            items[#items + 1] = { text = "Сортировка: "
+                .. sorter_label(sorters, sort_id), callback = function()
+                show_sort_screen()
+            end }
+        end
+        local as_cards = opts.covers and cards_enabled(s)
+        if as_cards then
+            local client = open_client(s)
+            if client then
+                local covers_stat = Covers.ensure(client, list)
+                if covers_stat.pending > 0 then
+                    show_info(string.format(
+                        "Обложки: %d из %d (нет адреса: %d, ошибки: %d)",
+                        covers_stat.done, covers_stat.pending,
+                        covers_stat.no_url, covers_stat.failed), 4)
+                end
+            end
+        end
+        for i, entry in ipairs(list) do
+            local row = row_of(entry, i)
+            local item
+            if type(row) == "table" then
+                if as_cards then
+                    local uuid = entry.uuid or entry.init_uuid
+                    item = {
+                        text = row.text,
+                        card = {
+                            image = uuid and Covers.path(uuid) or nil,
+                            lines = { row.subtitle or " ", row.info or " " },
+                        },
+                    }
+                else
+                    item = { text = row.text, subtitle = row.subtitle,
+                             info = row.info }
+                end
+            else
+                item = { text = tostring(row) }
+            end
+            item.callback = function() on_pick(entry) end
+            items[#items + 1] = item
+        end
+        for _, extra in ipairs(extra_items or {}) do
+            items[#items + 1] = extra
+        end
+        container = show_items(title, items, {
+            toggle = opts.covers and view_toggle(s, function()
+                UIM:close(container)
+                render(list)
+            end) or nil,
+            back = true,
+        })
+    end
+
+    render(apply_sort(entries, sorters, sort_id))
+    return container
 end
 
 local function kind_badge(brief)
@@ -366,7 +569,8 @@ local function pick_found_item(s, ctx, brief)
         end
         show_list("Книги: " .. (author.name or brief.name or "?"), author.books,
             brief_row,
-            function(book) M.book_card(s, ctx, book) end)
+            function(book) M.book_card(s, ctx, book) end,
+            nil, { sorters = BRIEF_SORTERS, sort_key = "author", covers = true })
     elseif DOWNLOADABLE[brief.kind] and (brief.init_uuid or brief.uuid) then
         -- книги/аудио/комиксы: не качаем сразу — карточка с описанием
         -- (v2.3), скачивание — действие внутри карточки
@@ -561,7 +765,8 @@ function M.book_card(s, ctx, brief)
                 end
                 show_list("Книги: " .. (author.name or info.authors or "?"),
                     author.books, brief_row,
-                    function(book) M.book_card(s, ctx, book) end)
+                    function(book) M.book_card(s, ctx, book) end,
+                    nil, { sorters = BRIEF_SORTERS, sort_key = "author", covers = true })
             end,
         }
     end
@@ -572,7 +777,8 @@ function M.book_card(s, ctx, brief)
                 -- список пришёл на той же странице книги — запроса не нужно
                 show_list("Серия: " .. (info.series or "?"), info.in_series,
                     brief_row,
-                    function(book) M.book_card(s, ctx, book) end)
+                    function(book) M.book_card(s, ctx, book) end,
+                    nil, { sorters = BRIEF_SORTERS, sort_key = "series", covers = true })
             end,
         }
     end
@@ -599,7 +805,7 @@ function M.book_card(s, ctx, brief)
         text = "← Назад",
         callback = function() end, -- закрытие делает close_callback
     }
-    return show_items("О книге — " .. tostring(info.name), items)
+    return show_items("О книге — " .. tostring(info.name), items, { back = true })
 end
 
 -- ------------------------------------------------------------------
@@ -647,17 +853,20 @@ function M.search_flow(s, ctx, seed_query)
                                     show_info("Дальше ничего нет.", 8)
                                     return
                                 end
-                                show_list("Поиск: " .. value .. " (стр. 2)",
-                                    next_resp.items, brief_row,
-                                    function(brief)
-                                        pick_found_item(s, ctx, brief)
-                                    end)
+                            show_list("Поиск: " .. value .. " (стр. 2)",
+                                next_resp.items, brief_row,
+                                function(brief)
+                                    pick_found_item(s, ctx, brief)
+                                end,
+                                nil, { sorters = BRIEF_SORTERS,
+                                       sort_key = "search", covers = true })
                             end,
                         }
                     end
                     show_list("Поиск: " .. value, resp.items, brief_row,
                         function(brief) pick_found_item(s, ctx, brief) end,
-                        extras)
+                        extras, { sorters = BRIEF_SORTERS, sort_key = "search",
+                                  covers = true })
                 end,
             },
         } },
@@ -707,7 +916,8 @@ function M.catalog_flow(s, ctx)
             show_list("Каталог: " .. (showcase.name or cat.name or "?"),
                 entries, brief_row,
                 function(brief) pick_found_item(s, ctx, brief) end,
-                extras)
+                extras, { sorters = BRIEF_SORTERS, sort_key = "catalog",
+                          covers = true })
         end)
 end
 
@@ -731,7 +941,7 @@ function M.section_flow(s, ctx, sec, cursor)
     show_list("Раздел: " .. (list.name or sec.name or "?"), list.books,
         brief_row,
         function(brief) pick_found_item(s, ctx, brief) end,
-        extras)
+        extras, { sorters = BRIEF_SORTERS, sort_key = "section", covers = true })
 end
 
 -- ------------------------------------------------------------------
@@ -773,7 +983,8 @@ function M.my_authors_flow(s, ctx)
                 uuid = person.uuid,
                 name = person.name,
             })
-        end)
+        end,
+        nil, { sorters = PERSON_SORTERS, sort_key = "persons" })
 end
 
 -- ------------------------------------------------------------------
@@ -871,7 +1082,8 @@ function M.library_page(s, ctx, login, state, cursor, page_no)
         -- v2.3: карточка с описанием; недоступные аккаунту книги карточка
         -- пометит и без кнопки скачивания (brief.available главнее SSR)
         M.book_card(s, ctx, book)
-    end, extras)
+    end, extras, { sorters = LIBRARY_SORTERS, sort_key = "library",
+                   covers = true })
 end
 
 function M.library_flow(s, ctx, state)
@@ -1039,6 +1251,9 @@ function M.show(o)
                 .. "«Подробнее о книге» — публичная SSR-страница /books/{uuid}: "
                 .. "авторы, серия, жанры, аннотация, статистика; скачивание — "
                 .. "кнопкой в карточке.\n"
+                .. "Списки: «← Назад» в полосе под шапкой; сортировка "
+                .. "(запоминается для каждого списка); вид-карточки "
+                .. "с обложками — переключение той же полосой.\n"
                 .. "Скачивание: metadata_secret → metadata/v4 → AES-256-CBC "
                 .. "→ contents → ZIP.\n\nРаботает через неофициальные "
                 .. "интерфейсы сервиса: соблюдайте его условия и подписку "
@@ -1081,5 +1296,11 @@ function M.show(o)
     UIM:show(container)
     return container
 end
+
+-- Тест-хуки (smoke_test.lua): сортировки и устойчивая сортировка —
+-- локальные сущности модуля, наружу выставлены только для проверки на ПК.
+M._test_sorters = { brief = BRIEF_SORTERS, library = LIBRARY_SORTERS,
+                    persons = PERSON_SORTERS }
+M._test_apply_sort = apply_sort
 
 return M
