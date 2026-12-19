@@ -22,7 +22,7 @@ host (C) + shim/preload.lua + модули плагина:
 
 local script_dir = arg[0]:match("^(.*)[/\\][^/\\]+$") or "."
 local root = script_dir .. "/.."
-package.path = root .. "/lua/?.lua;" .. root .. "/lua/shim/?.lua;" .. package.path
+package.path = root .. "/lua/?.lua;" .. root .. "/lua/framework/?.lua;" .. root .. "/lua/framework/shim/?.lua;" .. root .. "/lua/framework/koshim/?.lua;" .. root .. "/lua/modules/author_today/?.lua;" .. root .. "/lua/modules/yandex_books/?.lua;" .. package.path
 
 local passed, failed = 0, 0
 local function check(name, cond, extra)
