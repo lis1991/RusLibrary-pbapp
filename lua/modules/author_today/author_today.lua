@@ -274,6 +274,14 @@ local function formatIsoDate(value)
     return day .. "." .. month .. "." .. year
 end
 
+-- Компактная дата карточки (нижняя строка по скетчу): «01.03.25»; nil,
+-- если распознать не удалось.
+local function shortDate(value)
+    local full = formatIsoDate(value)
+    if not full then return nil end
+    return full:sub(1, 6) .. full:sub(9, 10)
+end
+
 -- Карта id жанра → название из кеша каталога /v1/work/genres (Storage
 -- genres_cache; загружается по кнопке в подменю «Жанр»).
 local function genreTitlesById()
@@ -1682,28 +1690,34 @@ function AuthorToday:buildLibraryBookRow(view, selected)
     }
 end
 
--- Карточка книги в виде с обложками: обложка слева (байты докачивает пул
--- меню, только оперативка; нет адреса/сети — инициал названия), название
--- и две строки справа — автор и строка статусов (та же, что у списка).
--- Тап открывает то же меню книги, что и строка списка.
+-- Карточка книги в виде с обложками — по скетчу пользователя («наскальная
+-- живопись» как ТЗ): обложка слева (байты докачивает пул меню, только
+-- оперативка; нет адреса/сети — инициал названия), справа — название,
+-- автор, бейджи полки/онгоинга/₽; нижняя строка — птичка синхронизации и
+-- точка новых глав, дата обновления; под ней — полоса прогресса чтения.
+-- Птичка = скачана и сервер не новее последнего синка; точка = скачана,
+-- но на сервере есть более свежее обновление (метки ISO — сравнение
+-- лексическое); не скачана — слота птички нет вовсе. Тап открывает то же
+-- меню книги, что и строка списка.
 function AuthorToday:buildLibraryBookCard(view, selected)
     local work_id = tostring(view.id)
-    local parts = {}
-    if selected[work_id] then parts[#parts + 1] = "[v]" end
     local downloaded = Storage:getWork(work_id)
-    if downloaded then
-        parts[#parts + 1] = _("скачана")
-        if downloaded.is_paid then parts[#parts + 1] = "₽" end
-    end
+    local badges = {}
     local shelf = shelfShortLabel(view.inLibraryState)
-    if shelf then parts[#parts + 1] = shelf end
-    if view.isFinished == false then parts[#parts + 1] = _("онгоинг") end
-    local server_progress = tonumber(view.lastChapterProgress)
-    if server_progress and server_progress > 0 then
-        parts[#parts + 1] = T(_("сервер: %1%"), math.floor(server_progress))
+    if shelf then badges[#badges + 1] = shelf end
+    if view.isFinished == false then badges[#badges + 1] = _("онгоинг") end
+    if downloaded and downloaded.is_paid then badges[#badges + 1] = "₽" end
+    local synced, new_chapters
+    if downloaded then
+        synced = downloaded.last_sync ~= nil
+        local server_upd = view.lastUpdateTime or view.lastModificationTime
+        local local_upd = downloaded.last_modification_time
+        if synced and local_upd and server_upd
+                and tostring(server_upd) > tostring(local_upd) then
+            synced, new_chapters = false, true
+        end
     end
-    local updated = formatIsoDate(view.lastUpdateTime or view.lastModificationTime)
-    if updated then parts[#parts + 1] = T(_("обн. %1"), updated) end
+    local server_progress = tonumber(view.lastChapterProgress)
     return {
         text = view.title or work_id,
         card = {
@@ -1713,11 +1727,15 @@ function AuthorToday:buildLibraryBookCard(view, selected)
             cover_id = work_id,
             cover_url = view.coverUrl
                 or (downloaded and downloaded.cover_url) or nil,
-            lines = {
-                (view.authorFIO and view.authorFIO ~= "")
-                    and view.authorFIO or _("автор не указан"),
-                #parts > 0 and table.concat(parts, " • ") or " ",
-            },
+            author = (view.authorFIO and view.authorFIO ~= "")
+                and view.authorFIO or _("автор не указан"),
+            badges = #badges > 0 and table.concat(badges, " • ") or nil,
+            synced = synced,
+            new_chapters = new_chapters,
+            date = shortDate(view.lastUpdateTime or view.lastModificationTime),
+            progress = server_progress and server_progress > 0
+                and math.floor(server_progress) or nil,
+            selected = selected[work_id] or nil,
         },
         callback = function()
             self:openSubmenu(authorTitleLabel(view.authorFIO, view.title, work_id),

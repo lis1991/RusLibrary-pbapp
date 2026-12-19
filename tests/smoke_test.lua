@@ -128,7 +128,11 @@ local mock_routes = {
       end },
 }
 
-local mock_state = { font = nil } -- изменяемое состояние мока (шрифт и т.п.)
+local mock_state = { font = nil,       -- шрифт и т.п.
+    -- журналы отрисовки (скетч-тесты карточек): строки draw_text и
+    -- прямоугольники fill_area; поля mock_state — НЕ новые локалы чанка
+    -- (лимит LuaJIT — 200 на главный чанк)
+    draw_text_log = {}, fill_log = {} }
 local update_log = {}             -- журнал host.update(mode): "full" | "partial"
 local timer_armed = {}            -- журнал host.set_timer(ms): таймеры прошивки
 
@@ -167,7 +171,9 @@ mock_host = {
     screen_width = function() return 600 end,
     screen_height = function() return 800 end,
     clear_screen = function() end,
-    fill_area = function() end,
+    fill_area = function(x, y, w, h)
+        mock_state.fill_log[#mock_state.fill_log + 1] = { x = x, y = y, w = w, h = h }
+    end,
     invert_area = function() end,
     set_font = function(name, size) mock_state.font = { name = name, size = size } end,
     -- эмуляция host.set_font_file (main.c): шрифт «открывается», только если
@@ -181,7 +187,9 @@ mock_host = {
         return false
     end,
     font_height = function() return 24 end,
-    draw_text = function() end,
+    draw_text = function(x, y, w, h, text)
+        mock_state.draw_text_log[#mock_state.draw_text_log + 1] = tostring(text)
+    end,
     text_height = function() return 24 end,
     update = function(mode) update_log[#update_log + 1] = mode or "full" end,
     update_done = function() end,
@@ -779,13 +787,14 @@ check("menu: индикатор «N/M, пунктов» в центре футе
 menu25:handle_tap(10, menu25._blocks[1].y0 + 5)
 check("menu: тап по книге вызывает её пункт", tapped25)
 
--- e2) koshim Menu: вид-карточки (3 книги на страницу), полоса-переключатель,
+-- e2) koshim Menu: вид-карточки (4 книги на страницу — скетч),
+-- полоса-переключатель,
 -- пул обложек страницы в RAM (скачали — отрисовали — листнули — выкинули)
 -- do..end: регистры локальных освобождаются (лимит LuaJIT — 200 на чанк)
 do
 local MenuCards = require("koshim.menu")
 local card_items25 = {}
-for i = 1, 4 do
+for i = 1, 5 do
     card_items25[#card_items25 + 1] = {
         text = "Книга " .. i,
         card = { cover_id = "k" .. i, lines = { "автор " .. i } },
@@ -799,21 +808,21 @@ local mc25 = MenuCards:new{ title = "Т", item_table = card_items25,
         return "BYTES-" .. card.cover_id
     end }
 mc25:paint()
-check("menu: карточки — ровно 3 на страницу, четвёртая на следующей",
-    mc25._npages == 2 and #mc25._blocks == 3
+check("menu: карточки — 4 на страницу (скетч), пятая на следующей",
+    mc25._npages == 2 and #mc25._blocks == 4
         and mc25._blocks[1].item.card ~= nil)
 check("menu: пул докачал ровно книги страницы, байты у карточек",
-    #loader_seen25 == 3
+    #loader_seen25 == 4
         and mc25._blocks[1].item.card.image_data == "BYTES-k1"
-        and mc25._blocks[3].item.card.image_data == "BYTES-k3"
-        and mc25._cover_pool.k4 == nil)
+        and mc25._blocks[4].item.card.image_data == "BYTES-k4"
+        and mc25._cover_pool.k5 == nil)
 mc25:handle_tap(ui25.W() - 60, ui25.H() - 10) -- кнопка «вперёд» в футере
 check("menu: карточки — листание на страницу 2",
     mc25._page == 2 and #mc25._blocks == 1)
 check("menu: смена страницы — прошлый пул выкинут, новая докачана",
-    #loader_seen25 == 4 and loader_seen25[4] == "k4"
-        and mc25._cover_pool.k1 == nil and mc25._cover_pool.k4 == "BYTES-k4"
-        and mc25._blocks[1].item.card.image_data == "BYTES-k4")
+    #loader_seen25 == 5 and loader_seen25[5] == "k5"
+        and mc25._cover_pool.k1 == nil and mc25._cover_pool.k5 == "BYTES-k5"
+        and mc25._blocks[1].item.card.image_data == "BYTES-k5")
 local repaint25 = #loader_seen25
 mc25:paint()
 check("menu: повторная отрисовка страницы сеть не дёргает (пул помнит)",
@@ -839,6 +848,43 @@ ms25:paint()
 check("menu: card_page_pool — байты складываются в переданный пул",
     shared25.s1 == "S1" and ms25._blocks[1].item.card.image_data == "S1")
 end -- do (e2)
+
+-- e3) скетч пользователя в нижней строке карточки: птичка синхронизации
+-- («✓» / «·» / слота нет), точка «есть новые главы» (7×7), дата,
+-- полоса прогресса (подложка 3px + заливка 42%)
+do
+local MenuSketch = require("koshim.menu")
+for i = 1, #mock_state.draw_text_log do mock_state.draw_text_log[i] = nil end
+for i = 1, #mock_state.fill_log do mock_state.fill_log[i] = nil end
+local msk25 = MenuSketch:new{ title = "Т", item_table = {
+    { text = "Название", callback = function() end, card = {
+        author = "Автор", badges = "читаю • онгоинг", date = "05.03.26",
+        synced = true, new_chapters = true, progress = 42 } },
+    { text = "Не синк", callback = function() end, card = {
+        author = "Другой", date = "01.01.25", synced = false } },
+    { text = "Нет слота", callback = function() end, card = {
+        author = "Третий", date = "02.02.25" } },
+} }
+msk25:paint()
+local marks25, mids25, dots25, bars25 = 0, 0, 0, 0
+local seen_date25, seen_badge25, seen_author25 = false, false, false
+for _, v in ipairs(mock_state.draw_text_log) do
+    if v == "✓" then marks25 = marks25 + 1 elseif v == "·" then mids25 = mids25 + 1 end
+    if v == "05.03.26" then seen_date25 = true end
+    if v == "читаю • онгоинг" then seen_badge25 = true end
+    if v == "Автор" then seen_author25 = true end
+end
+for _, r in ipairs(mock_state.fill_log) do
+    if r.w == 7 and r.h == 7 then dots25 = dots25 + 1 end
+    if r.h == 3 then bars25 = bars25 + 1 end
+end
+check("cards: скетч — птичка/«·»/автор/бейджи/дата/точка/полоса",
+    marks25 == 1 and mids25 == 1 and dots25 == 1 and bars25 == 2
+        and seen_date25 and seen_badge25 and seen_author25,
+    marks25 .. "/" .. mids25 .. "/" .. dots25 .. "/" .. bars25 .. "/"
+        .. tostring(seen_date25) .. "/" .. tostring(seen_badge25)
+        .. "/" .. tostring(seen_author25))
+end -- do (e3)
 
 -- e) main.lua: книга в списках = поля text/subtitle/info, не «• строка»
 -- (класс плагина — author_today.lua; main.lua — дескриптор загрузки
@@ -889,7 +935,8 @@ check("библиотека: вид «карточки» — поле card (кл
     #card_rows25 == 2 and type(card_rows25[1].card) == "table"
         and card_rows25[1].card.cover_id == "501"
         and card_rows25[1].card.cover_url == nil -- адрес появится после синка
-        and #card_rows25[1].card.lines == 2
+        and card_rows25[1].card.author == "Автор"
+        and tostring(card_rows25[1].card.badges):find("читаю", 1, true) ~= nil
         and card_rows25[1].text == "Онгоинг"
         and type(card_rows25[1].callback) == "function")
 Storage:write("library_view", {})
@@ -1001,6 +1048,42 @@ check("main: библиотека — фрагмент помечен ₽ пос
         and tostring(lib_row25.info):find("скачана • ₽", 1, true) ~= nil,
     tostring(lib_row25.info))
 Storage:removeWork(888)
+
+-- l) карточка библиотеки по скетчу: птичка синхронизации (last_sync),
+-- точка новых глав (сервер новее синка), компактная дата, прогресс,
+-- бейджи полки/онгоинга, выделение
+do
+local view_card25 = { id = 889, title = "Онгоинг", authorFIO = "Автор О",
+    inLibraryState = "Reading", isFinished = false,
+    lastUpdateTime = "2026-03-05T10:00:00", lastChapterProgress = 42.7 }
+Storage:saveWork({ id = 889, title = "Онгоинг", path = "/tmp/o.fb2",
+    last_sync = os.time(),
+    last_modification_time = "2026-03-01T09:00:00" })
+local card_a25 = plugin25:buildLibraryBookCard(view_card25, {})
+check("cards: сервер новее синка — без птички, точка новых глав",
+    card_a25.card.synced == false and card_a25.card.new_chapters == true
+        and card_a25.card.date == "05.03.26" and card_a25.card.progress == 42
+        and card_a25.card.author == "Автор О"
+        and tostring(card_a25.card.badges):find("читаю", 1, true) ~= nil
+        and tostring(card_a25.card.badges):find("онгоинг", 1, true) ~= nil,
+    tostring(card_a25.card.synced) .. "/"
+        .. tostring(card_a25.card.new_chapters) .. "/"
+        .. tostring(card_a25.card.date) .. "/"
+        .. tostring(card_a25.card.badges))
+view_card25.lastUpdateTime = "2026-03-01T09:00:00"
+local card_b25 = plugin25:buildLibraryBookCard(view_card25, {})
+check("cards: синк не старее сервера — птичка без точки",
+    card_b25.card.synced == true and card_b25.card.new_chapters == nil
+        and card_b25.card.date == "01.03.26")
+Storage:removeWork(889)
+local card_c25 = plugin25:buildLibraryBookCard(view_card25, {})
+check("cards: не скачана — слота птички нет, дата/прогресс остаются",
+    card_c25.card.synced == nil and card_c25.card.new_chapters == nil
+        and card_c25.card.date == "01.03.26" and card_c25.card.progress == 42)
+local card_d25 = plugin25:buildLibraryBookCard(view_card25, { ["889"] = true })
+check("cards: отметка выделения прокидывается в карточку (рамка)",
+    card_d25.card.selected == true)
+end
 
 -- k) масштабирование позиции после довоза глав (требование пользователя):
 --    100% старого файла + 20% нового объёма → ~83%, а не вечные 100%
@@ -1524,6 +1607,22 @@ check("yb: строки книг на месте (название/автор)",
         and yb_menu25.item_table[2].subtitle == "Автор А")
 check("yb: сеть при показе списка без cover_url не дёргалась (1 запрос gql)",
     gql_calls25 == 1)
+-- карточки скетча: маппинг строки в card (птичка/точка/дата/прогресс —
+-- что row_of не дал, слота нет) и процент lib_row в полосу
+local yb_card25 = YBMenu25._test_brief_to_card(
+    { text = "Книга А", subtitle = "Автор А", info = "в библиотеке",
+      progress = 30 }, "http://cover", "yb_uuid_a")
+check("yb: строка → карточка скетча (автор/бейджи/прогресс, слоты nil)",
+    yb_card25.card.author == "Автор А"
+        and yb_card25.card.badges == "в библиотеке"
+        and yb_card25.card.progress == 30
+        and yb_card25.card.cover_id == "yb_uuid_a"
+        and yb_card25.card.cover_url == "http://cover"
+        and yb_card25.card.synced == nil and yb_card25.card.date == nil)
+check("yb: lib_row — процент в полосу, у дочитанной полосы нет",
+    YBMenu25._test_lib_row({ name = "Н", percent = 40 }).progress == 40
+        and YBMenu25._test_lib_row(
+            { name = "Д", finished = true, percent = 100 }).progress == nil)
 end -- do (секция 16)
 
 ------------------------------------------------------------------------

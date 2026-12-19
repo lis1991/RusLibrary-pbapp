@@ -14,15 +14,30 @@
 
 v1.2 (вид-карточки): пункт с полем card = { cover_id = «ключ обложки»,
 cover_url = «откуда докачать», lines = {...}, badge = «строка статусов» }
-рисуется КАРТОЧКОЙ — обложка слева, название и строки справа; высота
-карточки — треть body, на экране 3 книги (пожелание пользователя, вид как
-в родной библиотеке Яндекс Книг). Обложки живут ТОЛЬКО в оперативке:
+рисуется КАРТОЧКОЙ — обложка слева, название и строки справа.
+Обложки живут ТОЛЬКО в оперативке:
 menu.card_page_fetch = function(card) return байты|nil end вызывается
 перед отрисовкой страницы для карточек без данных, байты складываются в
 пул (menu.card_page_pool — общий для списка, иначе у виджета свой), пул
 чистится от карточек прошлой страницы; host.draw_image_data декодирует
 байты и хранит битмапы по поколению (экран×страница) — ушли со страницы,
-из памяти выкинуто. Полоса-переключатель вида под шапкой:
+из памяти выкинуто.
+
+v1.3 (скетч пользователя — «наскальная живопись» принята как ТЗ):
+карточка — компактная строка, на экране 4 книги. Структура: название
+(до 2 строк), автор, строка бейджей («читаю • онгоинг»), нижняя строка —
+птичка синхронизации, точка «есть новые главы», дата обновления, под ней
+полоса прогресса чтения. Поля card:
+  author       = «автор» (строка);
+  badges       = «читаю • онгоинг» (строка, рисуется если влезает);
+  synced       = true — «✓» (скачана и актуальна), false — «·» (скачана,
+                 но на сервере новее), nil — слота нет вовсе (не скачана);
+  new_chapters = true — точка перед датой;
+  date         = «дд.мм.гг» — дата обновления;
+  progress     = 0..100 — полоса чтения (3 px у нижней кромки);
+  selected     = true — рамка выделения («синхронизировать отмеченные»).
+Прежние lines = {...} поддерживаются как прежде (поле badge снято — его
+никто не задавал). Полоса-переключатель вида под шапкой:
 menu.toggle = { text = «Вид: …», callback } — одна строка, тап переключил;
 menu.back = { text = «← Назад», callback } — кнопка возврата в левой трети
 той же строки (списки Яндекс Книг: назад + переключатель на одной полосе).
@@ -162,37 +177,83 @@ local function paint_cover(card, title, x, y, w, h, gen)
     end
 end
 
--- Карточка книги: обложка слева (пропорции ~3:4), текст справа — название
--- (до 2 строк), строки авторов/статусов и нижняя строка-бейдж.
+-- Карточка книги — по скетчу пользователя: слева компактная обложка,
+-- справа сверху вниз — название (до 2 строк), автор, строка бейджей
+-- («читаю • онгоинг»); нижняя строка — птичка синхронизации (✓ — скачана
+-- и актуальна, «·» — скачана, но сервер новее; nil — слота нет), точка
+-- «есть новые главы», дата обновления; под ней — полоса прогресса.
+-- Прежние lines = {...} рисуются как раньше (совместимость).
 local function paint_card(item, b, line_h, gen)
     local w = ui.W()
     local card_h = b.y1 - b.y0
+    local card = item.card or {}
     host.fill_area(0, b.y0, w, card_h, ui.PAPER)
-    local cover_h = card_h - 10
-    local cover_w = math.min(math.floor(cover_h * 0.72),
-                             math.floor(w / 3) - 2 * ui.MARGIN)
-    paint_cover(item.card, item.text, ui.MARGIN, b.y0 + 5, cover_w, cover_h, gen)
-    local tx = ui.MARGIN + cover_w + 12
+    local cover_h = card_h - 8
+    local cover_w = math.min(math.floor(cover_h * 0.6),
+                             math.floor(w / 4) - 2 * ui.MARGIN)
+    paint_cover(card, item.text, ui.MARGIN, b.y0 + 4, cover_w, cover_h, gen)
+    local tx = ui.MARGIN + cover_w + 10
     local tw = w - tx - ui.MARGIN
-    local ly = b.y0 + 5
+    local bottom_y = b.y1 - line_h - 8 -- нижняя строка (птичка/точка/дата)
+    local ly = b.y0 + 4
     host.draw_text(tx, ly, tw, line_h * 2, tostring(item.text or ""),
         ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.BLACK)
-    ly = ly + line_h * 2 + 2
-    for _, text in ipairs(item.card.lines or {}) do
+    ly = ly + line_h * 2 + 1
+    if card.author and card.author ~= "" then
+        host.draw_text(tx, ly, tw, line_h, tostring(card.author),
+            ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.DARK)
+        ly = ly + line_h + 1
+    end
+    if card.badges and card.badges ~= "" and ly + line_h <= bottom_y then
+        host.draw_text(tx, ly, tw, line_h, tostring(card.badges),
+            ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.GRAY)
+    end
+    for _, text in ipairs(card.lines or {}) do
+        if ly + line_h > bottom_y then break end
         host.draw_text(tx, ly, tw, line_h, tostring(text),
             ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.DARK)
-        ly = ly + line_h
+        ly = ly + line_h + 1
     end
-    if item.card.badge then
-        host.draw_text(tx, b.y1 - line_h - 6, tw, line_h,
-            tostring(item.card.badge), ui.ALIGN_LEFT + ui.VALIGN_BOTTOM, ui.GRAY)
+    -- нижняя строка: птичка синхронизации, точка «новые главы», дата
+    local mx = tx
+    if card.synced ~= nil then
+        host.draw_text(mx, bottom_y, line_h, line_h,
+            card.synced and "✓" or "·",
+            ui.ALIGN_LEFT + ui.VALIGN_BOTTOM,
+            card.synced and ui.DARK or ui.GRAY)
+        mx = mx + line_h + 4
+    end
+    if card.new_chapters then
+        host.fill_area(mx, bottom_y + line_h - 7, 7, 7, ui.DARK)
+        mx = mx + 15
+    end
+    if card.date and card.date ~= "" then
+        host.draw_text(mx, bottom_y, tx + tw - mx, line_h,
+            tostring(card.date), ui.ALIGN_LEFT + ui.VALIGN_BOTTOM, ui.GRAY)
+    end
+    -- полоса прогресса чтения — 3 px у нижней кромки карточки
+    if card.progress then
+        local pct = tonumber(card.progress) or 0
+        if pct < 0 then pct = 0 elseif pct > 100 then pct = 100 end
+        host.fill_area(tx, b.y1 - 5, tw, 3, ui.LIGHT)
+        if pct > 0 then
+            host.fill_area(tx, b.y1 - 5,
+                math.max(3, math.floor(tw * pct / 100 + 0.5)), 3, ui.DARK)
+        end
+    end
+    -- выделение («синхронизировать отмеченные») — рамка карточки
+    if card.selected then
+        host.fill_area(0, b.y0, w, 2, ui.DARK)
+        host.fill_area(0, b.y1 - 2, w, 2, ui.DARK)
+        host.fill_area(0, b.y0, 2, card_h, ui.DARK)
+        host.fill_area(w - 2, b.y0, 2, card_h, ui.DARK)
     end
 end
 
 --[[ Разметка страниц: возвращает blocks текущей страницы
 { { item=, idx=, y0=, y1=, lines={} } } и число страниц. Книга — блок
 высотой (1 + #lines) строк шрифта + отбивка; текстовый блок — по метрике
-inkview (TextRectHeight); карточка — треть body (3 книги на экран);
+inkview (TextRectHeight); карточка — четверть body (4 книги на экран);
 обычный пункт — ui.row_h. Полоса-переключателя сдвигает body вниз.
 Нижняя граница body: блок, не влезающий целиком, уходит на следующую
 страницу (разрыв книги посередине выглядит как глюк). ]]
@@ -200,7 +261,9 @@ function Menu:layout()
     local body_top = ui.HEADER_H + 8 + body_top_offset(self)
     local body_bottom = ui.H() - ui.FOOTER_H
     local line_h = host.font_height()
-    local card_h = math.max(line_h * 3, math.floor((body_bottom - body_top) / 3))
+    -- карточка — четверть body (скетч: 4 книги на экран); минимум — 4
+    -- строки шрифта (название×2 + низ), чтобы карточка не схлопнулась
+    local card_h = math.max(line_h * 4, math.floor((body_bottom - body_top) / 4))
     local body_width = ui.W() - 2 * ui.MARGIN
     local n = self.item_table and #self.item_table or 0
     local blocks, page = {}, 1

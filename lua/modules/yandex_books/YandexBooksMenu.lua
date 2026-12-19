@@ -418,6 +418,27 @@ local function apply_sort(entries, sorters, sort_id)
     return entries
 end
 
+-- Строка row_of → пункт вида-карточек (скетч пользователя): автор и
+-- бейджи — из полей строки; структурные поля нижней строки карточки —
+-- птичка синхронизации, точка новых глав, дата, прогресс — row_of отдаёт
+-- как row.synced / row.new_chapters / row.date / row.progress. Что не
+-- задано — слот в карточке не рисуется (nil = «нет данных», не «нет»).
+local function brief_to_card_item(row, cover_url, uuid)
+    return {
+        text = row.text,
+        card = {
+            cover_id = uuid,
+            cover_url = cover_url,
+            author = row.subtitle,
+            badges = row.info,
+            synced = row.synced,
+            new_chapters = row.new_chapters,
+            date = row.date,
+            progress = row.progress,
+        },
+    }
+end
+
 --[[ Единый конструктор списков (v2.4):
   show_list(title, entries, row_of, on_pick, extra_items, opts)
     opts.sorters  — варианты сортировки: строка «Сортировка: …» в начале
@@ -489,15 +510,8 @@ local function show_list(title, entries, row_of, on_pick, extra_items, opts)
             local item
             if type(row) == "table" then
                 if as_cards then
-                    local uuid = entry.uuid or entry.init_uuid
-                    item = {
-                        text = row.text,
-                        card = {
-                            cover_id = uuid,
-                            cover_url = entry.cover_url,
-                            lines = { row.subtitle or " ", row.info or " " },
-                        },
-                    }
+                    item = brief_to_card_item(row, entry.cover_url,
+                        entry.uuid or entry.init_uuid)
                 else
                     item = { text = row.text, subtitle = row.subtitle,
                              info = row.info }
@@ -1051,6 +1065,9 @@ local function lib_row(book)
         text = book.name or "?",
         subtitle = book.authors,
         info = #info > 0 and table.concat(info, " · ") or nil,
+        -- процент чтения — в полосу прогресса карточки (скетч); в виде
+        -- списка остаётся текстом в info
+        progress = (not book.finished and tonumber(book.percent)) or nil,
     }
 end
 
@@ -1312,5 +1329,8 @@ end
 M._test_sorters = { brief = BRIEF_SORTERS, library = LIBRARY_SORTERS,
                     persons = PERSON_SORTERS }
 M._test_apply_sort = apply_sort
+-- тест-хуки скетча карточек: маппинг строки в card и процент lib_row
+M._test_brief_to_card = brief_to_card_item
+M._test_lib_row = lib_row
 
 return M
