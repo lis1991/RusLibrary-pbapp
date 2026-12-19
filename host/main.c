@@ -80,7 +80,7 @@ void logmarkf(const char *fmt, ...);
 #endif
 /* Каталог приложения (файл icon.bmp ищется здесь); задаёт -DAT_APP_DIR=... */
 #ifndef AT_APP_DIR
-#define AT_APP_DIR "/mnt/ext1/applications/atsync"
+#define AT_APP_DIR "/mnt/ext1/applications/ruslibrary"
 #endif
 
 static lua_State *G_L = NULL;

@@ -1,11 +1,11 @@
-# Makefile — сборка Author.Today Sync для PocketBook и проверка на ПК.
+# Makefile — сборка Rus.Library для PocketBook и проверка на ПК.
 #
 # Плагинные Lua-модули НЕ собираются (чистый Lua) — только C-хост и пакет.
 #
 #   make desktop-check                          # gcc -fsyntax-only на ПК (без SDK)
 #   make luajit PBSDK=<путь к SDK-B288>         # LuaJIT 2.1 для ARM из исходников
 #   PBSDK=<путь к SDK-B288> make pb             # кросс-компиляция хоста
-#   make package PBSDK=<путь к SDK-B288>        # упаковка author_today_sync.zip
+#   make package PBSDK=<путь к SDK-B288>        # упаковка ruslibrary.zip
 #
 # Компилятор: arm-obreey-linux-gnueabi-gcc из PocketBook SDK (B288).
 # Docker-образ с готовым SDK есть у форка pocketbook-coolreader — SDK можно
@@ -25,7 +25,7 @@ CC        := $(CROSS)gcc
 SDK_INCS  := -I$(PBSDK)/usr/arm-obreey-linux-gnueabi/sysroot/usr/local/include
 SDK_LIBS  := -L$(PBSDK)/usr/arm-obreey-linux-gnueabi/sysroot/usr/local/lib
 
-APP_NAME  := author_today_sync
+APP_NAME  := ruslibrary
 APP_DIR   := applications/$(APP_NAME)
 DATA_DIR  := /mnt/ext1/author_today_sync
 
