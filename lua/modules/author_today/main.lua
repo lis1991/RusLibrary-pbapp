@@ -27,7 +27,7 @@ local AuthorToday = require("author_today")
 local Client = require("AuthorTodayClient")
 local Storage = require("AuthorTodayStorage")
 local PBProgress = require("pb_progress")
-local FB2Lib = require("HTML2FB2Lib")
+local ATCovers = require("ATCovers")
 
 local plugin = nil
 
@@ -81,14 +81,18 @@ end
 --[[ Обложка для серверных FB2 (фикс «обложки нет у всех книг»). Сервер
 /v1/work/{id}/download отдаёт файл БЕЗ coverpage и без binary обложки —
 а ветка сборки из глав (author_today.lua) обложку кладёт только для книг,
-скачанных через расшифровку глав. Поэтому большинство книг (всё, что
-скачано с сервера) приходит без обложки.
+скачанных через расшифровку глав. Начиная с вида-карточек сборка тоже
+вставляет обложку сама (author_today.lua, через ATCovers.injectFb2Cover —
+прямо при записи файла, URL берётся из details.coverUrl); этот мост
+добивает книги, скачанные РАНЬШЕ, при следующих синхронизациях.
 
 После syncOneWork: если книга собрана сервером (server_built) и в её FB2
-нет <coverpage>, качаем картинку (coverUrl из записи библиотеки; кеш
-cover.img — тот же файл, что использует сборщик из глав) и строковой
-вставкой добавляем <coverpage> в title-info и <binary> в конец FB2.
-Повтор не нужен: entry.cover_injected пишется в манифест книги. ]]
+нет <coverpage>, качаем картинку (coverUrl из записи библиотеки или
+cover_url из манифеста; кеш — хранилище карточек ATCovers и cover.img
+сборщика) и строковой вставкой добавляем <coverpage> в title-info и
+<binary> в конец FB2 — саму вставку делает ATCovers.injectFb2Cover
+(единая реализация с тестами). Повтор не нужен: entry.cover_injected
+пишется в манифест книги. ]]
 local function image_mime(data)
     local sniffed = require("ATImageConv").sniffMime(data)
     if sniffed == "image/bmp" then return sniffed end
@@ -107,19 +111,15 @@ local function inject_server_cover(entry, lib_work)
         entry.cover_injected = true -- осознанно без обложки (настройка)
         return
     end
-    local url = lib_work and lib_work.coverUrl or nil
+    -- URL: из записи библиотеки, запасной — cover_url манифеста (пишется
+    -- сборкой из details.coverUrl и не зависит от кеша библиотеки)
+    local url = (lib_work and lib_work.coverUrl) or entry.cover_url or nil
     if not url then return end -- URL появится при синке полной библиотеки
     if url:find("format=webp", 1, true) then url = url:gsub("%?.*$", "") end
-    local data = Storage:readFile(entry.path)
-    if not data or not data:find("<FictionBook", 1, true)
-        or data:find("<coverpage", 1, true) then
-        entry.cover_injected = true -- файл не FB2 или обложка уже есть
-        return
-    end
-    -- картинка: сначала кеш книги, при промахе — сервер
-    local cache_path = Storage:getWorkCacheDir(work_id) .. "/cover.img"
-    local img, mime = Storage:readFile(cache_path), nil
-    if img then mime = image_mime(img) end
+    -- картинка: хранилище карточек, кеш сборщика, при промахе — сервер
+    local img = ATCovers.read(work_id)
+        or Storage:readFile(Storage:getWorkCacheDir(work_id) .. "/cover.img")
+    local mime = img and image_mime(img) or nil
     if not img or not mime then
         local download = Client:downloadImage(url)
         if not download.ok or not download.data then
@@ -129,37 +129,19 @@ local function inject_server_cover(entry, lib_work)
             return
         end
         img = download.data
-        mime = download.mime or image_mime(img) or "image/jpeg"
-        Storage:writeFile(cache_path, img)
+        mime = image_mime(img) or "image/jpeg"
+        ATCovers.save(work_id, img)
+        Storage:writeFile(Storage:getWorkCacheDir(work_id) .. "/cover.img", img)
     end
-    local suffix = mime == "image/png" and ".png" or mime == "image/gif" and ".gif" or ".jpg"
-    local id = "cover" .. suffix
-    local binary = string.format('<binary id="%s" content-type="%s">', id, mime)
-        .. FB2Lib.base64(img) .. "</binary>"
-    local coverpage = string.format('<coverpage><image l:href="#%s"/></coverpage>', id)
-    -- coverpage — внутрь title-info до <sequence>/<lang> (порядок схемы FB2:
-    -- ... coverpage?, sequence*, lang?), binary — перед </FictionBook>
-    local ti = data:find("<title-info>", 1, true)
-    local ti_close = data:find("</title-info>", 1, true)
-    local at = nil
-    if ti and ti_close then
-        local seq = data:find("<sequence", ti, true)
-        local lang = data:find("<lang", ti, true)
-        if seq and seq < ti_close then at = seq
-        elseif lang and lang < ti_close then at = lang
-        else at = ti_close end
-    end
-    if not at then
+    local xml = Storage:readFile(entry.path)
+    local injected = xml and ATCovers.injectFb2Cover(xml, img, mime) or nil
+    if not injected then
+        -- файл не FB2, <coverpage> уже есть (вставила сборка) или в файле
+        -- нет title-info — вставлять нечего, помечаем «обработано»
         entry.cover_injected = true
-        host.log("cover: в файле нет title-info, вставка пропущена:", entry.path)
         return
     end
-    data = data:sub(1, at - 1) .. coverpage .. data:sub(at)
-    local fb_end = data:find("</FictionBook>", 1, true)
-    if fb_end then
-        data = data:sub(1, fb_end - 1) .. binary .. data:sub(fb_end)
-    end
-    if Storage:writeFile(entry.path, data) then
+    if Storage:writeFile(entry.path, injected) then
         entry.cover_injected = true
         Storage:saveWork(entry)
         host.log("cover: обложка добавлена в серверный FB2:", entry.path)
@@ -209,5 +191,9 @@ local M = {
         plugin:onOpenAuthorTodayMenu()
     end,
 }
+
+-- Тест-хук (smoke_test.lua): вставка обложки — локальная функция модуля,
+-- наружу выставляется только для проверки на ПК.
+M._inject_server_cover = inject_server_cover
 
 return M

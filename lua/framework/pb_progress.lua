@@ -52,15 +52,19 @@ local DEFAULT_NPAGE = 1000     -- npage для INSERT: строку ещё ни�
 пересчитанную В МОМЕНТ ПОЛУЧЕНИЯ глав («100% старого файла + 20% нового
 объёма → ~83%»). Если в базе устройства доля БОЛЬШЕ пересчитанной и её
 запись СТАРШЕ базы (читали до пересчёта, файл потом вырос) — устройство
-держит долю старого файла; на сервер ушли бы вечные 100%.
+держит долю старого файла; читалка после переразбивки открывает по ней
+конец нового файла («прыжок в новые главы»).
 
 Условия (все обязательны):
   - база валидна (total > 0, percent — число);
   - в базе устройства была реальная позиция (fraction > 0);
-  - доля базы больше пересчитанной на ≥ CHANGED_DELTA;
   - запись базы устройства СТАРШЕ момента пересчёта (db_time < base.at):
-    чтение ПОСЛЕ синхронизации даёт db_time > base.at и не трогается.
-Возвращает исправленную долю (base.percent) или nil.
+    чтение ПОСЛЕ синхронизации даёт db_time > base.at и не трогается;
+  - с prev_total (файл вырос): пересчитанная доля fraction * prev_total /
+    total меньше устройства на ≥ CHANGED_DELTA (иначе шум);
+  - без prev_total (старый контракт): доля базы больше пересчитанной на
+    ≥ CHANGED_DELTA, возвращаем base.percent.
+Возвращает исправленную долю (0..1) или nil.
 ]]
 function PB.staleDeviceFraction(db_time, db_fraction, base)
     if type(base) ~= "table" then return nil end
@@ -72,10 +76,45 @@ function PB.staleDeviceFraction(db_time, db_fraction, base)
     local fraction = tonumber(db_fraction)
     local time = tonumber(db_time)
     if not fraction or fraction <= 0 or not time then return nil end
+    -- ПЕРЕСЧЁТ ПОСЛЕ ДОВОЗА ГЛАВ (base.prev_total пишет
+    -- rescaleProgressAfterBuild, файл ВЫРОС): доля устройства относится к
+    -- старому файлу целиком; честная позиция в новом = fraction *
+    -- prev_total / total (мера длины одна и та же). Запись должна быть
+    -- старше пересчёта (time < base.at): чтение ПОСЛЕ синхронизации
+    -- значит, что читалка уже открыла новый файл и её доля честная.
+    -- Раньше пересчёт фактически не работал: guard «time >= base.at»
+    -- отсекал любое чтение между синками, и старая доля 100% уезжала в
+    -- конец выросшего файла — курсор «прыгал» в новые главы (жалоба
+    -- 2026-12: после выхода двух глав курсор — «в середине 2-й новой»).
+    local prev_total = tonumber(base.prev_total)
+    if prev_total and prev_total > 0 and prev_total < total then
+        if time >= base_at then return nil end -- новый файл уже читан
+        local rescaled = math.min(fraction * prev_total / total, 1)
+        -- файл вырос на пару абзацев — не трогаем базу ради шума
+        if fraction - rescaled <= CHANGED_DELTA then return nil end
+        return rescaled
+    end
     if fraction <= base_percent + CHANGED_DELTA then return nil end
     if time >= base_at then return nil end
     if base_percent < 0 or base_percent > 1 then return nil end
     return base_percent
+end
+
+--[[ Оценка пагинации нового файла: npage в books_settings принадлежит
+СТАРОЙ разбивке (её писала читалка по прежнему файлу), а cpage без
+пропорционального npage даёт смещённую позицию у читалок, восстанавливающих
+абсолютную страницу. Масштаб — отношение мер длины из progress_base.
+nil — пересчёта не было или npage устройства неизвестен. ]]
+function PB.npageEstimate(db, base)
+    local prev_total = base and tonumber(base.prev_total)
+    local total = base and tonumber(base.total)
+    if not prev_total or prev_total <= 0 or not total or total <= 0 then
+        return nil
+    end
+    if not db or not db.npage or db.npage <= 0 then return nil end
+    local est = math.floor(db.npage * total / prev_total + 0.5)
+    if est <= 0 then return nil end
+    return est
 end
 
 -- ------------------------------------------------------------------
@@ -186,17 +225,23 @@ function PB.readProgress(conn, path)
 end
 
 --[[
-Записать позицию (доля 0..1) в books_settings. npage существующей строки
-НЕ переписывается (сохраняем пагинацию чужого рендера, меняем только
-cpage/opentime/completed); если строки нет (SELECT не нашёл) — INSERT
-с DEFAULT_NPAGE. opentime — штамп источника позиции (серверное время при
-усыновлении), не «сейчас»: по нему арбитрируют все три писателя базы.
+Записать позицию (доля 0..1) в books_settings. npage_override (число) —
+оценка пагинации НОВОГО файла (PB.npageEstimate): пишется и в npage
+(UPDATE), чтобы позиция была согласована у любых читалок — и считающих
+долю cpage/npage, и восстанавливающих абсолютную страницу. Без override
+npage существующей строки НЕ переписывается (сохраняем пагинацию чужого
+рендера, меняем только cpage/opentime/completed); если строки нет
+(SELECT не нашёл) — INSERT, npage = override или DEFAULT_NPAGE.
+opentime — штамп источника позиции (серверное время при усыновлении),
+не «сейчас»: по нему арбитрируют все три писателя базы.
 Возвращает true | nil, errmsg.
 ]]
-function PB.writeProgress(conn, path, fraction, opentime)
+function PB.writeProgress(conn, path, fraction, opentime, npage_override)
     fraction = tonumber(fraction)
     if not fraction or fraction < 0 or fraction > 1 then return nil, "bad fraction" end
     opentime = tonumber(opentime) or os.time()
+    local override = tonumber(npage_override)
+    override = override and override > 0 and math.floor(override) or nil
 
     local bookid = bookId(conn, path)
     if not bookid then return nil, "книга не найдена в базе PocketBook" end
@@ -206,6 +251,7 @@ function PB.writeProgress(conn, path, fraction, opentime)
         "SELECT npage FROM books_settings WHERE bookid = ? AND profileid = ? LIMIT 1",
         bookid, pid)
     local npage = (existing and existing[1] and tonumber(existing[1][1])) or 0
+    if override then npage = override end
     if npage <= 0 then npage = DEFAULT_NPAGE end
 
     local cpage = math.floor(fraction * npage + 0.5)
@@ -214,10 +260,19 @@ function PB.writeProgress(conn, path, fraction, opentime)
     local completed = fraction >= FINISHED_FRACTION and 1 or 0
 
     if existing and existing[1] then
-        local changes = host.db_exec(conn,
-            "UPDATE books_settings SET cpage = ?, completed = ?, opentime = ?"
-            .. " WHERE bookid = ? AND profileid = ?",
-            cpage, completed, opentime, bookid, pid)
+        local changes
+        if override then
+            changes = host.db_exec(conn,
+                "UPDATE books_settings SET cpage = ?, npage = ?,"
+                .. " completed = ?, opentime = ?"
+                .. " WHERE bookid = ? AND profileid = ?",
+                cpage, npage, completed, opentime, bookid, pid)
+        else
+            changes = host.db_exec(conn,
+                "UPDATE books_settings SET cpage = ?, completed = ?, opentime = ?"
+                .. " WHERE bookid = ? AND profileid = ?",
+                cpage, completed, opentime, bookid, pid)
+        end
         if not changes then return nil, "UPDATE books_settings failed" end
         return true
     end
@@ -303,7 +358,12 @@ function PB.syncBook(ctx)
         corrected = PB.staleDeviceFraction(db.time, db.fraction,
             manifest and manifest.progress_base or nil)
         if corrected ~= nil then
-            local ok, err = PB.writeProgress(conn, path, corrected, os.time())
+            -- npage масштабируем пропорционально росту файла: у читалок с
+            -- абсолютной страницей несоответствие cpage/npage = смещение
+            local npage_est = PB.npageEstimate(db,
+                manifest and manifest.progress_base or nil)
+            local ok, err = PB.writeProgress(conn, path, corrected, os.time(),
+                npage_est)
             if ok then
                 db = PB.readProgress(conn, path) or db
                 result.rescaled = corrected
@@ -390,7 +450,9 @@ function PB.syncBook(ctx)
         if not device_newer then
             local same = db and math.abs(server_fraction - db.fraction) < CHANGED_DELTA
             if not same then
-                local ok, err = PB.writeProgress(conn, path, server_fraction, server_read_time)
+                local ok, err = PB.writeProgress(conn, path, server_fraction,
+                    server_read_time,
+                    PB.npageEstimate(db, manifest and manifest.progress_base or nil))
                 if ok then
                     result.adopted = true
                     -- сервер уже знает эту позицию: помечаем «отправленной»,

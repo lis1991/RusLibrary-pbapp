@@ -318,6 +318,138 @@ static int l_text_height(lua_State *L)
     lua_pushinteger(L, TextRectHeight(w, s, flags));
     return 1;
 }
+
+/* host.draw_image(path, x, y, w, h) -> boolean — обложки в виде-карточках.
+ *
+ * Загружает картинку средствами ПРОШИВКИ (те же декодеры, что у читалки)
+ * и рисует её в ячейку x,y,w,h: по центру, пропорционально (_LOADJPEG/
+ * LoadPNGStretch умеют масштабировать сами); если декодер вернул кадр
+ * крупнее ячейки — дожимаем StretchBitmap в прямоугольник ячейки.
+ * Формат — по магическим байтам, не по расширению (cover.img, .epub-стиль
+ * хранения без суффиксов): JPEG (FFD8), PNG (89 50 4E 47), BMP/GIF —
+ * LoadBitmap (он у прошивки понимает и gif); webp НЕ декодируем — модуль
+ * ATCovers такой файл не сохраняет вовсе (просит у CDN format=jpeg).
+ *
+ * Все функции берём через dlsym (как iv_sleep/OpenBook): на прошивке без
+ * символа (или при неудаче декодера) — честный false, Lua рисует заглушку.
+ * Готовые ibitmap кешируются по пути (LRU, 16 слотов) со сверкой mtime:
+ * перерисовка страниц карточек (тапы «вперёд/назад») не перекодирует jpeg
+ * заново. Память под битмапы выделяет прошивка — free() чужого буфера
+ * делать нельзя, поэтому кеш конечен, а выгрузка — конец процесса. */
+#define IMAGE_CACHE_SLOTS 16
+
+static ibitmap *image_cache_get(const char *path, int w, int h)
+{
+    static struct {
+        char path[1024];
+        time_t mtime;
+        int w, h;
+        ibitmap *bm;
+        unsigned lru;
+    } slots[IMAGE_CACHE_SLOTS];
+    static unsigned clock_tick = 0;
+    struct stat st;
+
+    clock_tick++;
+    for (int i = 0; i < IMAGE_CACHE_SLOTS; i++) {
+        if (slots[i].bm && strcmp(slots[i].path, path) == 0) {
+            if (stat(path, &st) == 0 && st.st_mtime != slots[i].mtime) {
+                slots[i].bm = NULL; /* файл перезаписан — перекодируем */
+                break;
+            }
+            slots[i].lru = clock_tick;
+            return slots[i].bm;
+        }
+    }
+
+    /* декодеры прошивки — по одному dlsym на процесс */
+    static ibitmap *(*p_load_jpeg)(const char *, int, int, int, int, int) = NULL;
+    static ibitmap *(*p_load_png_stretch)(const char *, int, int, int, int) = NULL;
+    static ibitmap *(*p_load_bitmap)(const char *) = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        resolved = 1;
+        p_load_jpeg = (ibitmap *(*)(const char *, int, int, int, int, int))
+            dlsym(RTLD_DEFAULT, "LoadJPEG");
+        p_load_png_stretch = (ibitmap *(*)(const char *, int, int, int, int))
+            dlsym(RTLD_DEFAULT, "LoadPNGStretch");
+        p_load_bitmap = (ibitmap *(*)(const char *))
+            dlsym(RTLD_DEFAULT, "LoadBitmap");
+        logmarkf("draw_image: декодеры %s/%s/%s", p_load_jpeg ? "jpeg" : "-",
+                 p_load_png_stretch ? "png" : "-", p_load_bitmap ? "bmp" : "-");
+    }
+
+    unsigned char magic[8] = {0};
+    ibitmap *bm = NULL;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        size_t n = fread(magic, 1, sizeof(magic), f);
+        fclose(f);
+        if (n >= 3 && magic[0] == 0xFF && magic[1] == 0xD8)
+            bm = p_load_jpeg ? p_load_jpeg(path, w, h, 0, 0, 1) : NULL;
+        else if (n >= 8 && memcmp(magic, "\211PNG\r\n\032\n", 8) == 0)
+            bm = p_load_png_stretch ? p_load_png_stretch(path, w, h, 1, 0) : NULL;
+        else if (n >= 2 && (memcmp(magic, "BM", 2) == 0
+                            || memcmp(magic, "GIF8", 4) == 0))
+            bm = p_load_bitmap ? p_load_bitmap(path) : NULL;
+        /* webp/неизвестное — не декодируем (см. шапку функции) */
+    }
+    if (!bm) {
+        logmarkf("draw_image: не декодировано '%s'", path);
+        return NULL;
+    }
+
+    /* вставка в кеш: свободный слот или самый старый по lru */
+    int victim = 0;
+    for (int i = 0; i < IMAGE_CACHE_SLOTS; i++) {
+        if (!slots[i].bm) { victim = i; break; }
+        if (slots[i].lru < slots[victim].lru) victim = i;
+    }
+    snprintf(slots[victim].path, sizeof(slots[victim].path), "%s", path);
+    slots[victim].mtime = stat(path, &st) == 0 ? st.st_mtime : 0;
+    slots[victim].w = w;
+    slots[victim].h = h;
+    slots[victim].bm = bm;
+    slots[victim].lru = clock_tick;
+    return bm;
+}
+
+static int l_draw_image(lua_State *L)
+{
+    static void (*p_draw_bitmap)(int, int, const ibitmap *) = NULL;
+    static void (*p_stretch_bitmap)(int, int, int, int, const ibitmap *, int) = NULL;
+    static int resolved = 0;
+    const char *path = luaL_checkstring(L, 1);
+    int x = (int)luaL_checkinteger(L, 2);
+    int y = (int)luaL_checkinteger(L, 3);
+    int w = (int)luaL_checkinteger(L, 4);
+    int h = (int)luaL_checkinteger(L, 5);
+
+    if (w <= 0 || h <= 0) { lua_pushboolean(L, 0); return 1; }
+    ibitmap *bm = image_cache_get(path, w, h);
+    if (!bm) { lua_pushboolean(L, 0); return 1; }
+
+    if (!resolved) {
+        resolved = 1;
+        p_draw_bitmap = (void (*)(int, int, const ibitmap *))
+            dlsym(RTLD_DEFAULT, "DrawBitmap");
+        p_stretch_bitmap = (void (*)(int, int, int, int, const ibitmap *, int))
+            dlsym(RTLD_DEFAULT, "StretchBitmap");
+    }
+    if (!p_draw_bitmap) { lua_pushboolean(L, 0); return 1; }
+
+    if (bm->width <= w && bm->height <= h) {
+        /* по центру ячейки (декодер с proportional=1 мог отдать меньше) */
+        p_draw_bitmap(x + (w - bm->width) / 2, y + (h - bm->height) / 2, bm);
+    } else if (p_stretch_bitmap) {
+        p_stretch_bitmap(x, y, w, h, bm, 0);
+    } else {
+        /* кадр крупнее ячейки, а StretchBitmap нет: вписываем угол crop'ом */
+        p_draw_bitmap(x, y, bm);
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
 /* host.update(mode) — mode: "full" | "partial" | "hq" */
 static int l_update(lua_State *L)
 {
@@ -988,6 +1120,7 @@ static int handler(int type, int par1, int par2)
                     { "font_height",   l_font_height },
                     { "draw_text",     l_draw_text },
                     { "text_height",   l_text_height },
+                    { "draw_image",    l_draw_image },
                     { "update",        l_update },
                     { "update_done",   l_update_done },
                     { "hourglass",     l_hourglass },

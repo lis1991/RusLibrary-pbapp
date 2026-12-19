@@ -779,8 +779,39 @@ check("menu: индикатор «N/M, пунктов» в центре футе
 menu25:handle_tap(10, menu25._blocks[1].y0 + 5)
 check("menu: тап по книге вызывает её пункт", tapped25)
 
+-- e2) koshim Menu: вид-карточки (3 книги на страницу) и полоса-переключатель
+local MenuCards = require("koshim.menu")
+local card_items25 = {}
+for i = 1, 4 do
+    card_items25[#card_items25 + 1] = {
+        text = "Книга " .. i,
+        card = { image = nil, lines = { "автор " .. i } },
+        callback = function() end,
+    }
+end
+local mc25 = MenuCards:new{ title = "Т", item_table = card_items25 }
+mc25:paint()
+check("menu: карточки — ровно 3 на страницу, четвёртая на следующей",
+    mc25._npages == 2 and #mc25._blocks == 3
+        and mc25._blocks[1].item.card ~= nil)
+mc25:handle_tap(ui25.W() - 60, ui25.H() - 10) -- кнопка «вперёд» в футере
+check("menu: карточки — листание на страницу 2",
+    mc25._page == 2 and #mc25._blocks == 1)
+local toggled25 = nil
+local mt25 = MenuCards:new{ title = "Т", item_table = {
+        { text = "К", card = { image = nil }, callback = function() end } },
+    toggle = { text = "Вид: список", callback = function() toggled25 = true end } }
+mt25:paint()
+check("menu: полоса-переключатель рисуется и обрабатывает тап",
+    type(mt25._toggle_zones) == "table" and #mt25._toggle_zones == 1
+        and mt25:handle_tap(mt25._toggle_zones[1].x0 + 5,
+            mt25._toggle_zones[1].y0 + 5)
+        and toggled25 == true)
+
 -- e) main.lua: книга в списках = поля text/subtitle/info, не «• строка»
-local AuthorToday25 = require("main")
+-- (класс плагина — author_today.lua; main.lua — дескриптор загрузки
+-- { name, title, init, show } без методов меню)
+local AuthorToday25 = require("author_today")
 local plugin25 = AuthorToday25:new()
 local row25 = plugin25:workRowMenuItem(
     { id = 1, title = "Книга", author = "Автор", size = 100000 }, nil)
@@ -801,6 +832,47 @@ check("main: вид библиотеки записан",
 local lib2_25 = AuthorToday25:new():ensureLibraryState()
 check("main: вид библиотеки восстановлен в новом экземпляре",
     lib2_25.filter_status == "ongoing" and lib2_25.sort == "title")
+
+-- f2) вид-карточки: переключение вида, сохранение, пункты с обложкой
+lib25.view = "cards"
+plugin25:saveLibraryView()
+check("main: вид-карточки сохраняется",
+    (Storage:read("library_view") or {}).view == "cards")
+Storage:write("library_cache", { works = {
+    { id = 501, title = "Онгоинг", authorFIO = "Автор", inLibraryState = "Reading" },
+    { id = 502, title = "Прочитано", authorFIO = "Другой автор",
+      inLibraryState = "Finished" },
+}, cached_at = os.time() })
+Storage:write("library_view", { view = "list" })
+local list_items25 = AuthorToday25:new():buildLibraryListItems()
+check("библиотека: вид «список» — строки без card",
+    #list_items25 == 2 and list_items25[1].card == nil
+        and list_items25[1].subtitle == "Автор")
+Storage:write("library_view", { view = "cards" })
+local card_rows25 = AuthorToday25:new():buildLibraryListItems()
+check("библиотека: вид «карточки» — поле card (обложка/строки) у каждой",
+    #card_rows25 == 2 and type(card_rows25[1].card) == "table"
+        and tostring(card_rows25[1].card.image):find("501", 1, true) ~= nil
+        and #card_rows25[1].card.lines == 2
+        and card_rows25[1].text == "Онгоинг"
+        and type(card_rows25[1].callback) == "function")
+Storage:write("library_view", {})
+check("библиотека: подпись переключателя вида — «Вид: список» в списке",
+    AuthorToday25:new():libraryViewToggleLabel():find("Вид: список", 1, true) ~= nil)
+Storage:write("library_view", { view = "cards" })
+check("библиотека: подпись переключателя — «Вид: обложки» в карточках",
+    AuthorToday25:new():libraryViewToggleLabel():find("Вид: обложки", 1, true) ~= nil)
+Storage:write("library_view", {})
+local lib_menu25 = AuthorToday25:new():buildLibraryItems()
+local mass_marks25 = false
+for _, it in ipairs(lib_menu25) do
+    local t = tostring(it.text or "")
+    if t:find("Отметить показанные", 1, true) or t:find("Снять все отметки", 1, true) then
+        mass_marks25 = true
+    end
+end
+check("библиотека: массовые отметки («Отметить показанные», «Снять все отметки») убраны",
+    mass_marks25 == false)
 
 -- g) скачанные книги — тот же вид в 3 строки
 Storage:saveWork({ id = 777, title = "Скачанная", author = "Писатель",
@@ -961,6 +1033,48 @@ check("pb: доля в пределах дельты — не трогать",
         { total = 1200, percent = 0.833, read = 1000, at = 200 }) == nil)
 check("pb: нет базы (книга не в манифесте) — не трогать",
     PBProgress.staleDeviceFraction(100, 1.0, nil) == nil)
+
+-- l2) пересчёт после довоза глав с prev_total: доля устройства относится
+--     к СТАРОМУ файлу, чтение между синками больше не блокирует исправление
+--     (старый guard «time >= base.at» оставлял долю 100% — курсор «прыгал»
+--     в конец выросшего файла при открытии книги)
+local base25 = { total = 1200, percent = 0.833, read = 1000, at = 200,
+    prev_total = 1000 }
+check("pb: prev_total — 100% старого файла → 1000/1200 в новом",
+    math.abs(PBProgress.staleDeviceFraction(100, 1.0, base25)
+        - 1000 / 1200) < 0.001,
+    tostring(PBProgress.staleDeviceFraction(100, 1.0, base25)))
+check("pb: prev_total — 50% старого → пропорционально",
+    math.abs(PBProgress.staleDeviceFraction(100, 0.5, base25)
+        - 0.5 * 1000 / 1200) < 0.001)
+check("pb: prev_total — читалка уже писала в новый файл (time >= at) — не трогать",
+    PBProgress.staleDeviceFraction(300, 1.0, base25) == nil)
+check("pb: prev_total — позиция у начала, сдвиг меньше дельты — не трогать",
+    PBProgress.staleDeviceFraction(100, 0.02, base25) == nil)
+check("pb: npageEstimate — npage масштабируется отношением мер длины",
+    PBProgress.npageEstimate({ npage = 1000 }, base25) == 1200
+        and PBProgress.npageEstimate(nil, base25) == nil
+        and PBProgress.npageEstimate({ npage = 0 }, base25) == nil)
+
+-- l3) ATCovers.injectFb2Cover — чистая вставка обложки в серверный FB2
+local ATCovers25 = require("ATCovers")
+local fb2_no_cover25 = "<FictionBook><description><title-info>"
+    .. "<book-title>Тест</book-title><sequence name=\"Цикл\"/>"
+    .. "<lang>ru</lang></title-info></description><body/></FictionBook>"
+local injected25 = ATCovers25.injectFb2Cover(fb2_no_cover25, "JPEGDATA", "image/jpeg")
+check("covers: вставка — coverpage до sequence, binary перед </FictionBook>",
+    injected25 ~= nil
+        and injected25:find("<coverpage><image l:href=\"#cover.jpg\"/>", 1, true) ~= nil
+        and injected25:find("<coverpage>", 1, true)
+            < injected25:find("<sequence", 1, true)
+        and injected25:find("<binary id=\"cover.jpg\" content-type=\"image/jpeg\">", 1, true) ~= nil
+        and injected25:find("</binary></FictionBook>", 1, true) ~= nil)
+check("covers: обложка уже есть — вставки нет",
+    ATCovers25.injectFb2Cover(injected25, "JPEGDATA", "image/jpeg") == nil)
+check("covers: не FB2 / без title-info — вставки нет",
+    ATCovers25.injectFb2Cover("<html><body>x</body></html>", "D", "image/jpeg") == nil)
+check("covers: webp не встраивается (читалки прошивки его не показывают)",
+    ATCovers25.injectFb2Cover(fb2_no_cover25, "RIFFxxxxWEBP", "image/webp") == nil)
 
 -- n) уведомления сайта: разбор элементов ленты (реальная схема проверена
 --    живым аккаунтом, патч 0031), счётчики, лента, отметка, окно чтения поста
@@ -1246,7 +1360,9 @@ local fb2_15 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     .. "<body><section><p>Текст.</p></section></body></FictionBook>"
 local cover_entry = { id = "888", server_built = true, path = TMP .. "/cover_test.fb2" }
 Storage:writeFile(cover_entry.path, fb2_15)
-app.inject_server_cover(cover_entry,
+-- (inject_server_cover — локальная функция main.lua; тест-хук _inject_server_cover)
+local main_mod15 = require("main")
+main_mod15._inject_server_cover(cover_entry,
     { id = 888, coverUrl = "https://images.author.today/cover-test.jpg?format=webp" })
 local data15 = Storage:readFile(cover_entry.path)
 local cp_at = data15 and data15:find('<coverpage><image l:href="#cover.jpg"/></coverpage>', 1, true)
@@ -1265,7 +1381,7 @@ check("cover: binary обложки перед </FictionBook>",
 check("cover: манифест помечен cover_injected", cover_entry.cover_injected == true)
 local size15 = #data15
 local entry15b = { id = "888", server_built = true, path = cover_entry.path }
-app.inject_server_cover(entry15b, { id = 888,
+main_mod15._inject_server_cover(entry15b, { id = 888,
     coverUrl = "https://images.author.today/cover-test.jpg" })
 check("cover: повторная вставка пропущена (файл не тронут)",
     entry15b.cover_injected == true and #Storage:readFile(cover_entry.path) == size15)

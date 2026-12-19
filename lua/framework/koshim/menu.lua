@@ -12,6 +12,15 @@
 с отступом. subtitle/info из KOReader-семантики не приходят — их ставит
 только наш main.lua (workRowMenuItem/buildLibraryBookRow).
 
+v1.2 (вид-карточки): пункт с полем card = { image = путь|nil, lines = {...},
+badge = «строка статусов» } рисуется КАРТОЧКОЙ — обложка слева (host.draw_image,
+заглушка с инициалами, если файла нет), название и строки справа; высота
+карточки — треть body, на экране 3 книги (пожелание пользователя, вид как
+в родной библиотеке Яндекс Книг). Полоса-переключатель вида под шапкой:
+menu.toggle = { text = «Вид: …», callback } — одна строка, тап переключил;
+menu.back = { text = «← Назад», callback } — кнопка возврата в левой трети
+той же строки (списки Яндекс Книг: назад + переключатель на одной полосе).
+
 Контракт Menu:onMenuSelect из KOReader, на который опирается renderMenu():
 после выбора пункта БЕЗ sub_item_table вызывается close_callback, и меню
 ОСТАЁТСЯ на экране (перерисовку делает сам колбэк через refreshMenu).
@@ -58,15 +67,122 @@ local function is_block(item)
     return type(item.text_block) == "string" and item.text_block ~= ""
 end
 
+-- Карточка книги (вид с обложками): item.card = { image, lines, badge }.
+local function is_card(item)
+    return type(item.card) == "table"
+end
+
+-- Полоса под шапкой (переключатель вида + кнопка «← Назад»): высота и
+-- верхний отступ body для layout/paint — один источник метрик.
+local function toggle_h()
+    return host.font_height() + 14
+end
+
+local function body_top_offset(self)
+    return (self.toggle or self.back) and (toggle_h() + 4) or 0
+end
+
+--[[ Отрисовка полосы-переключателя. Зоны: id=4 — «← Назад» (левая треть,
+если задан menu.back), id=5 — переключатель вида (вся полоса или правые
+две трети). Возвращает хит-зоны для handle_tap. ]]
+local function paint_toggle(self)
+    local w = ui.W()
+    local y0 = ui.HEADER_H + 2
+    local h = toggle_h()
+    host.fill_area(0, y0, w, h, ui.LIGHT)
+    local zones = {}
+    local x_toggle = ui.MARGIN
+    local w_toggle = w - 2 * ui.MARGIN
+    if self.back then
+        local bw = math.floor(w / 3)
+        host.fill_area(ui.MARGIN, y0 + 3, bw - ui.MARGIN - 4, h - 6, ui.PAPER)
+        host.draw_text(ui.MARGIN, y0 + 3, bw - ui.MARGIN - 4, h - 6,
+            self.back.text or "← Назад",
+            ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.BLACK)
+        zones[#zones + 1] = { x0 = 0, x1 = bw, y0 = y0, y1 = y0 + h, id = 4 }
+        x_toggle = bw + 4
+        w_toggle = w - x_toggle - ui.MARGIN
+    end
+    host.fill_area(x_toggle, y0 + 3, w_toggle, h - 6, ui.PAPER)
+    -- текст может быть функцией: подпись перечитывается на каждой
+    -- перерисовке (переключатель вида «список ⟷ карточки»)
+    local toggle_text = self.toggle and self.toggle.text or ""
+    if type(toggle_text) == "function" then toggle_text = toggle_text() end
+    host.draw_text(x_toggle, y0 + 3, w_toggle, h - 6,
+        tostring(toggle_text),
+        ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.DARK)
+    zones[#zones + 1] = { x0 = x_toggle, x1 = x_toggle + w_toggle,
+        y0 = y0, y1 = y0 + h, id = 5 }
+    host.fill_area(0, y0 + h, w, 1, ui.LIGHT)
+    return zones
+end
+
+-- Первый UTF-8 символ строки (заглушка карточки: инициал названия);
+-- %a в Lua-паттернах не берёт кириллицу, поэтому читаем байты вручную.
+local function first_char(s)
+    s = tostring(s or ""):gsub("^%s+", "")
+    if s == "" then return nil end
+    local c = s:byte(1)
+    local len = 1
+    if c >= 0xF0 then len = 4 elseif c >= 0xE0 then len = 3
+    elseif c >= 0xC0 then len = 2 end
+    return s:sub(1, len)
+end
+
+-- Обложка карточки: рамка, картинка (host.draw_image) или заглушка
+-- с инициалом названия (файла нет / прошивка не декодирует).
+local function paint_cover(path, title, x, y, w, h)
+    host.fill_area(x, y, w, h, ui.DARK) -- рамка 1px
+    local ok_image = false
+    if path and host.draw_image then
+        ok_image = host.draw_image(path, x + 1, y + 1, w - 2, h - 2)
+    end
+    if not ok_image then
+        host.fill_area(x + 1, y + 1, w - 2, h - 2, ui.LIGHT)
+        host.draw_text(x + 1, y + 1, w - 2, h - 2, first_char(title) or "··",
+            ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.GRAY)
+    end
+end
+
+-- Карточка книги: обложка слева (пропорции ~3:4), текст справа — название
+-- (до 2 строк), строки авторов/статусов и нижняя строка-бейдж.
+local function paint_card(item, b, line_h)
+    local w = ui.W()
+    local card_h = b.y1 - b.y0
+    host.fill_area(0, b.y0, w, card_h, ui.PAPER)
+    local cover_h = card_h - 10
+    local cover_w = math.min(math.floor(cover_h * 0.72),
+                             math.floor(w / 3) - 2 * ui.MARGIN)
+    paint_cover(item.card.image, item.text, ui.MARGIN, b.y0 + 5, cover_w, cover_h)
+    local tx = ui.MARGIN + cover_w + 12
+    local tw = w - tx - ui.MARGIN
+    local ly = b.y0 + 5
+    host.draw_text(tx, ly, tw, line_h * 2, tostring(item.text or ""),
+        ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.BLACK)
+    ly = ly + line_h * 2 + 2
+    for _, text in ipairs(item.card.lines or {}) do
+        host.draw_text(tx, ly, tw, line_h, tostring(text),
+            ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.DARK)
+        ly = ly + line_h
+    end
+    if item.card.badge then
+        host.draw_text(tx, b.y1 - line_h - 6, tw, line_h,
+            tostring(item.card.badge), ui.ALIGN_LEFT + ui.VALIGN_BOTTOM, ui.GRAY)
+    end
+end
+
 --[[ Разметка страниц: возвращает blocks текущей страницы
 { { item=, idx=, y0=, y1=, lines={} } } и число страниц. Книга — блок
 высотой (1 + #lines) строк шрифта + отбивка; текстовый блок — по метрике
-inkview (TextRectHeight); обычный пункт — ui.row_h.
+inkview (TextRectHeight); карточка — треть body (3 книги на экран);
+обычный пункт — ui.row_h. Полоса-переключателя сдвигает body вниз.
 Нижняя граница body: блок, не влезающий целиком, уходит на следующую
 страницу (разрыв книги посередине выглядит как глюк). ]]
 function Menu:layout()
-    local body_top, body_bottom = ui.HEADER_H + 8, ui.H() - ui.FOOTER_H
+    local body_top = ui.HEADER_H + 8 + body_top_offset(self)
+    local body_bottom = ui.H() - ui.FOOTER_H
     local line_h = host.font_height()
+    local card_h = math.max(line_h * 3, math.floor((body_bottom - body_top) / 3))
     local body_width = ui.W() - 2 * ui.MARGIN
     local n = self.item_table and #self.item_table or 0
     local blocks, page = {}, 1
@@ -84,6 +200,8 @@ function Menu:layout()
                 th = math.ceil(#item.text_block / chars) * line_h
             end
             h = th + 8 -- отбивка до следующего пункта
+        elseif is_card(item) then
+            h = card_h
         elseif is_book(item) then
             h = (#lines + 1) * line_h + 6 -- книга: строки + отбивка
         else
@@ -111,15 +229,22 @@ function Menu:paint()
         ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.BLACK)
     host.draw_text(CLOSE_ZONE, 0, w - CLOSE_ZONE - ui.MARGIN, ui.HEADER_H,
         tostring(self.title or ""), ui.ALIGN_LEFT + ui.VALIGN_MIDDLE, ui.BLACK)
+    -- полоса-переключатель вида / «← Назад» (если заданы)
+    self._toggle_zones = nil
+    local top_extra = body_top_offset(self)
+    if top_extra > 0 then
+        self._toggle_zones = paint_toggle(self)
+    end
     -- разметка и срез текущей страницы
     local blocks, npages = self:layout()
     if (self._page or 1) > npages then self._page = npages end
     if (self._page or 1) < 1 then self._page = 1 end
-    local body_bottom = h - ui.FOOTER_H
+    local body_top = ui.HEADER_H + 8 + top_extra
+    local line_h = host.font_height()
     local shown, y = {}, 0
     for _, b in ipairs(blocks) do
         if b.page == self._page then
-            b.y0 = ui.HEADER_H + 8 + y
+            b.y0 = body_top + y
             b.y1 = b.y0 + b.h
             shown[#shown + 1] = b
             y = y + b.h
@@ -127,14 +252,19 @@ function Menu:paint()
     end
     self._blocks = shown
     -- отрисовка блоков: текстовый блок — абзац с переносом по словам;
-    -- книга — название/автор/объём на отдельных строках, между книгами
-    -- тонкая линия; обычный пункт — строка ui.row_h
-    local line_h = host.font_height()
+    -- карточка — обложка слева, текст справа; книга — название/автор/объём
+    -- на отдельных строках, между книгами тонкая линия; обычный пункт —
+    -- строка ui.row_h
     for i, b in ipairs(shown) do
         local item = b.item
         if is_block(item) then
             host.draw_text(ui.MARGIN, b.y0, w - 2 * ui.MARGIN, b.h - 8,
                 item.text_block, ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.BLACK)
+        elseif is_card(item) then
+            paint_card(item, b, line_h)
+            if i < #shown then
+                host.fill_area(0, b.y1 - 1, w, 1, ui.LIGHT)
+            end
         elseif is_book(item) then
             host.fill_area(0, b.y0, w, b.h, ui.PAPER)
             local ly = b.y0
@@ -176,6 +306,17 @@ function Menu:paint()
 end
 
 function Menu:handle_tap(x, y)
+    -- полоса-переключатель: «← Назад» (id=4) и сам переключатель (id=5)
+    for _, z in ipairs(self._toggle_zones or {}) do
+        if x >= z.x0 and x <= z.x1 and y >= z.y0 and y <= z.y1 then
+            if z.id == 4 and self.back and self.back.callback then
+                self.back.callback()
+            elseif z.id == 5 and self.toggle and self.toggle.callback then
+                self.toggle.callback()
+            end
+            return true
+        end
+    end
     local zone = ui.hit_footer(self._foot, x, y)
     if zone == 1 and (self._page or 1) > 1 then
         self._page = self._page - 1

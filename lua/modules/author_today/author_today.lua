@@ -70,6 +70,8 @@ local Storage = require("AuthorTodayStorage")
 local FB2 = require("AuthorTodayFB2")
 local ATUtils = require("ATUtils")
 local ATWebParse = require("ATWebParse")
+local ATCovers = require("ATCovers")
+local ATImageConv = require("ATImageConv")
 
 local AuthorToday = WidgetContainer:extend{
     name = "author_today",
@@ -549,6 +551,9 @@ function AuthorToday:renderMenu()
         is_borderless = true,
         is_popout = false,
         show_parent = menu_container,
+        -- полоса-переключатель вида под шапкой (список/карточки библиотеки;
+        -- text может быть функцией — перечитывается на каждой перерисовке)
+        toggle = entry.toggle,
     }
     -- close_callback вызывается Menu: (а) после выбора пункта — см. выше;
     -- (б) при настоящем закрытии окна. Разбираем стек только в случае (б).
@@ -576,17 +581,19 @@ function AuthorToday:closeMenuWidget()
 end
 
 -- Корневое меню плагина: очищает стек и рисует новый уровень.
-function AuthorToday:showMenu(title, build)
-    self._menu_stack = { { title = title, build = build } }
+function AuthorToday:showMenu(title, build, opts)
+    self._menu_stack = { { title = title, build = build,
+        toggle = opts and opts.toggle } }
     self:renderMenu()
 end
 
 -- Подменю: добавляет уровень поверх текущего (появляется «← Назад»).
-function AuthorToday:openSubmenu(title, build)
+function AuthorToday:openSubmenu(title, build, opts)
     if not self._menu_stack or #self._menu_stack == 0 then
-        return self:showMenu(title, build)
+        return self:showMenu(title, build, opts)
     end
-    self._menu_stack[#self._menu_stack + 1] = { title = title, build = build }
+    self._menu_stack[#self._menu_stack + 1] = { title = title, build = build,
+        toggle = opts and opts.toggle }
     self:renderMenu()
 end
 
@@ -1154,7 +1161,7 @@ end
 function AuthorToday:syncMarked()
     local selected_list = self:getSelectedWorksList()
     if #selected_list == 0 then
-        showInfo(_("Отмеченных книг нет.\nОтметьте их в «Моя библиотека»: тап по книге → «Отметить для синхронизации», или кнопками «Отметить показанные»."), 8)
+        showInfo(_("Отмеченных книг нет.\nОтметьте их в «Моя библиотека»: тап по книге → «Отметить для синхронизации»."), 8)
         return
     end
     self:confirmSyncJob(T(_("Отмечено книг: %1.\n\nБудут скачаны новые книги и догружены новые главы у уже скачанных.\n\nЗапустить синхронизацию?"), #selected_list),
@@ -1182,6 +1189,7 @@ function AuthorToday:ensureLibraryState()
             filter_genre = nil,     -- id жанра из /v1/work/genres (nil = все; API-режим)
             filter_status = nil,    -- finished | ongoing (nil = все)
             query = nil,            -- единый поиск по названию/автору/циклу
+            view = "list",          -- вид списка: "list" | "cards" (карточки с обложками)
         }
         -- Библиотека запоминает последний вид (по требованию пользователя):
         -- полка, сортировка, фильтры и поиск переживают перезапуск приложения.
@@ -1196,14 +1204,15 @@ function AuthorToday:ensureLibraryState()
             self._lib.filter_genre = saved.filter_genre
             self._lib.filter_status = saved.filter_status
             self._lib.query = saved.query
+            self._lib.view = saved.view
         end
     end
     return self._lib
 end
 
--- Снимок вида библиотеки (полка/сортировка/фильтры/поиск) в настройки.
--- Вызывается из каждого колбэка, меняющего lib.*, — восстанавливается
--- в ensureLibraryState при следующем запуске.
+-- Снимок вида библиотеки (полка/сортировка/фильтры/поиск/вид списка) в
+-- настройки. Вызывается из каждого колбэка, меняющего lib.*, —
+-- восстанавливается в ensureLibraryState при следующем запуске.
 function AuthorToday:saveLibraryView()
     local lib = self._lib
     if not lib then return end
@@ -1215,6 +1224,7 @@ function AuthorToday:saveLibraryView()
         filter_genre = lib.filter_genre,
         filter_status = lib.filter_status,
         query = lib.query,
+        view = lib.view,
     })
 end
 
@@ -1549,24 +1559,10 @@ function AuthorToday:buildLibraryItems()
             self:refreshLibraryList()
         end,
     }
-    items[#items + 1] = {
-        text = T(_("Отметить показанные (%1)"), shown_count),
-        callback = function()
-            local sel = selectedWorks()
-            for _, work in ipairs(self:filteredLibraryWorks()) do
-                sel[tostring(work.id)] = true
-            end
-            Storage:write("selected_works", sel)
-            self:refreshMenu()
-        end,
-    }
-    items[#items + 1] = {
-        text = _("Снять все отметки"),
-        callback = function()
-            Storage:write("selected_works", {})
-            self:refreshMenu()
-        end,
-    }
+    -- Действия «Отметить показанные» и «Снять все отметки» убраны (по
+    -- требованию пользователя — решение по массовому отмечанию ещё
+    -- обдумывается). Одиночная отметка осталась в меню каждой книги:
+    -- «Отметить для синхронизации» / «Снять отметку».
 
     -- внизу — переход к чистому списку книг
     items[#items + 1] = {
@@ -1600,11 +1596,62 @@ function AuthorToday:libraryViewLabel()
         dir == "desc" and _("по убыванию") or _("по возрастанию"))
 end
 
+-- Подпись полосы-переключателя вида списка (функция: перечитывается при
+-- каждой перерисовке, поэтому после переключения строка обновляется сама).
+function AuthorToday:libraryViewToggleLabel()
+    local lib = self:ensureLibraryState()
+    if lib.view == "cards" then
+        return _("Вид: обложки. Нажмите, чтобы переключить на список")
+    end
+    return _("Вид: список. Нажмите, чтобы переключить на обложки")
+end
+
+-- Переключить вид списка (список ⟷ карточки с обложками). Вид одного
+-- переключателя в списке книг — по требованию пользователя: «нажал —
+-- переключил». Сохраняется в library_view (переживает перезапуск).
+function AuthorToday:toggleLibraryView()
+    local lib = self:ensureLibraryState()
+    lib.view = lib.view == "cards" and "list" or "cards"
+    self:saveLibraryView()
+    if lib.view == "cards" then
+        -- карточкам нужны файлы обложек: докачиваем отсутствующие сразу
+        -- (без сети карточки остаются с инициалами вместо обложки)
+        self:prepareLibraryCovers()
+    end
+    self:refreshMenu()
+end
+
+-- Докачка обложек текущего вида списка (Trapper-задача с прогрессом).
+function AuthorToday:prepareLibraryCovers()
+    networkJob(function()
+        Trapper:info(_("Author.Today: докачка обложек для карточек"))
+        local result = ATCovers.ensure(self:filteredLibraryWorks())
+        Trapper:reset()
+        local notes = {}
+        if result.done > 0 then notes[#notes + 1] = T(_("загружено: %1"), result.done) end
+        if result.failed > 0 then
+            notes[#notes + 1] = T(_("не удалось: %1 (повтор — снова переключить вид или синхронизация)"), result.failed)
+        end
+        if result.no_url > 0 then
+            notes[#notes + 1] = T(_("без адреса: %1 (выполните «Обновить список с сервера»)"), result.no_url)
+        end
+        if #notes > 0 then
+            showInfo(T(_("Обложки: %1."), table.concat(notes, ", ")), 6)
+        end
+        self:refreshMenu()
+    end)
+end
+
 -- Открыть чистый список книг (из меню библиотеки): сразу уровень списка,
--- без промежуточных окон; сводка вида — в заголовке.
+-- без промежуточных окон; сводка вида — в заголовке. Полоса-переключатель
+-- вида — под шапкой (koshim Menu: toggle), одной строкой.
 function AuthorToday:openLibraryList()
     local shown = self:filteredLibraryWorks()
-    self:openSubmenu(T(_("Список книг (%1)"), #shown), self.buildLibraryListItems)
+    self:openSubmenu(T(_("Список книг (%1)"), #shown), self.buildLibraryListItems,
+        { toggle = {
+            text = function() return self:libraryViewToggleLabel() end,
+            callback = function() self:toggleLibraryView() end,
+        } })
 end
 
 -- Строка одной книги в списке библиотеки: отметка, «скачана», полка,
@@ -1641,10 +1688,53 @@ function AuthorToday:buildLibraryBookRow(view, selected)
     }
 end
 
+-- Карточка книги в виде с обложками: обложка слева (файл из хранилища
+-- ATCovers; нет файла — инициал названия), название и две строки справа —
+-- автор и строка статусов (та же, что у списка). Тап открывает то же меню
+-- книги, что и строка списка.
+function AuthorToday:buildLibraryBookCard(view, selected)
+    local work_id = tostring(view.id)
+    local parts = {}
+    if selected[work_id] then parts[#parts + 1] = "[v]" end
+    local downloaded = Storage:getWork(work_id)
+    if downloaded then
+        parts[#parts + 1] = _("скачана")
+        if downloaded.is_paid then parts[#parts + 1] = "₽" end
+    end
+    local shelf = shelfShortLabel(view.inLibraryState)
+    if shelf then parts[#parts + 1] = shelf end
+    if view.isFinished == false then parts[#parts + 1] = _("онгоинг") end
+    local server_progress = tonumber(view.lastChapterProgress)
+    if server_progress and server_progress > 0 then
+        parts[#parts + 1] = T(_("сервер: %1%"), math.floor(server_progress))
+    end
+    local updated = formatIsoDate(view.lastUpdateTime or view.lastModificationTime)
+    if updated then parts[#parts + 1] = T(_("обн. %1"), updated) end
+    return {
+        text = view.title or work_id,
+        card = {
+            image = ATCovers.path(work_id),
+            lines = {
+                (view.authorFIO and view.authorFIO ~= "")
+                    and view.authorFIO or _("автор не указан"),
+                #parts > 0 and table.concat(parts, " • ") or " ",
+            },
+        },
+        callback = function()
+            self:openSubmenu(authorTitleLabel(view.authorFIO, view.title, work_id),
+                function()
+                    return self:buildLibraryWorkItems(view)
+                end)
+        end,
+    }
+end
+
 --[[
 Чистый список книг (по требованию пользователя — без меню управления):
 информационная строка и книги текущего вида. Управление видом — в меню
-библиотеки уровнем выше («← Назад»).
+библиотеки уровнем выше («← Назад»). Вид списка переключается полосой под
+шапкой (openLibraryList): строки — как раньше, карточки — обложка и ~3
+книги на экран.
 ]]
 function AuthorToday:buildLibraryListItems()
     local lib = self:ensureLibraryState()
@@ -1659,8 +1749,13 @@ function AuthorToday:buildLibraryListItems()
             or _("Список пуст. В меню библиотеки нажмите «Обновить список с сервера» (нужна сеть)."))
         return items
     end
+    local as_cards = lib.view == "cards"
     for _, view in ipairs(shown) do
-        items[#items + 1] = self:buildLibraryBookRow(view, selected)
+        if as_cards then
+            items[#items + 1] = self:buildLibraryBookCard(view, selected)
+        else
+            items[#items + 1] = self:buildLibraryBookRow(view, selected)
+        end
     end
     return items
 end
@@ -4053,6 +4148,15 @@ function AuthorToday:rescaleProgressAfterBuild(work_id, path, prev_entry, chapte
         percent = fraction_new or 0,
         read = read_old or 0,
         at = os.time(),
+        -- Файл вырос: доля УСТРОЙСТВА (books_settings) относится к старому
+        -- файлу и подлежит пересчёту в pb_progress.staleDeviceFraction —
+        -- честная позиция = db_fraction * prev_total / total. prev_* пишутся
+        -- только когда пересчёт возможен (есть старая мера и файл вырос);
+        -- для книг, скачанных базой без progress_base, пересчёта нет.
+        prev_total = (total_old and total_old > 0 and total_old < total_new)
+            and total_old or nil,
+        prev_percent = (total_old and total_old > 0 and total_old < total_new)
+            and fraction_old or nil,
     }
 end
 
@@ -4294,6 +4398,26 @@ function AuthorToday:syncOneWork(lib_work, stats)
             details.title or lib_work.title or work_id))
         local server_fb2 = Client:downloadWorkFB2(work_id, without_images)
         if server_fb2.ok then
+            -- Обложка для серверного FB2: сервер отдаёт файл БЕЗ coverpage
+            -- и binary (причина «ни одной обложки не видно»). Качаем по
+            -- details.coverUrl — надёжный источник, не зависящий от полей
+            -- кеша библиотеки — и вставляем в строку ДО записи файла. Файл
+            -- попутно кладётся в хранилище карточек (ATCovers.save внутри
+            -- download). webp не встраиваем (прошивка не декодирует).
+            local fb2_data = server_fb2.data
+            if add_cover and details.coverUrl and details.coverUrl ~= "" then
+                local cover_data = ATCovers.read(work_id)
+                    or (ATCovers.download(work_id, details.coverUrl)
+                        and ATCovers.read(work_id) or nil)
+                if cover_data then
+                    local cover_mime = ATImageConv.sniffMime(cover_data)
+                    if cover_mime and cover_mime ~= "image/webp" then
+                        local injected = ATCovers.injectFb2Cover(
+                            fb2_data, cover_data, cover_mime)
+                        if injected then fb2_data = injected end
+                    end
+                end
+            end
             local meta = {
                 id = work_id,
                 title = details.title or lib_work.title or ("Книга " .. work_id),
@@ -4306,7 +4430,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
             if prev_entry and prev_entry.path and prev_entry.path ~= path then
                 pcall(os.remove, prev_entry.path)
             end
-            if Storage:writeFile(path, server_fb2.data) then
+            if Storage:writeFile(path, fb2_data) then
                 -- книга стала серверной: локальный кеш глав (если был) больше
                 -- не используется — удаляем, иначе он лежит мёртвым грузом в
                 -- {data}/cache/author_today/{id} до явного удаления книги
@@ -4317,6 +4441,14 @@ function AuthorToday:syncOneWork(lib_work, stats)
                 -- объём ДО синхронизации статуса (арбитраж увидит её)
                 local progress_base = self:rescaleProgressAfterBuild(
                     work_id, path, prev_entry, nil)
+                -- база должна быть видна арбитражу (pb_progress.syncBook читает
+                -- манифест ДО saveWork новой записи ниже): сохраняем сразу,
+                -- финальная запись перезапишет тем же значением
+                if progress_base then
+                    prev_entry = prev_entry or { id = work_id }
+                    prev_entry.progress_base = progress_base
+                    Storage:saveWork(prev_entry, true)
+                end
                 local current_state = lib_work.inLibraryState
                     or (prev_entry and prev_entry.in_library_state)
                 local pushed = self:syncReadingStatus(work_id, details, path,
@@ -4339,6 +4471,8 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     locked_at = (prev_entry and prev_entry.locked_at) or nil,
                     -- база расчёта позиции: прочитано read знаков из total
                     progress_base = progress_base,
+                    -- адрес обложки (докачка для карточек без полной сборки)
+                    cover_url = details.coverUrl,
                     -- для пропуска неизменённых книг: параметр запроса и дата
                     -- изменения книги (lastUpdateTime меняется от активности
                     -- вокруг книги, для решения «качать ли» не годится)
@@ -4393,7 +4527,11 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     Storage:writeFile(cover_path, data)
                 end
             end
-            if data then cover = { data = data, mime = mime } end
+            if data then
+                cover = { data = data, mime = mime }
+                -- хранилище карточек: тот же файл байтов, что внедрён в FB2
+                ATCovers.save(work_id, data)
+            end
         end
     end
 
@@ -4613,6 +4751,14 @@ function AuthorToday:syncOneWork(lib_work, stats)
     -- отправка на сервер увидят уже пересчитанную долю (см. метод)
     local progress_base = self:rescaleProgressAfterBuild(
         work_id, path, prev_entry, chapters_for_fb2)
+    -- база должна быть видна арбитражу (pb_progress.syncBook читает манифест
+    -- ДО saveWork новой записи ниже): сохраняем сразу, финальная запись
+    -- перезапишет тем же значением
+    if progress_base then
+        prev_entry = prev_entry or { id = work_id }
+        prev_entry.progress_base = progress_base
+        Storage:saveWork(prev_entry, true)
+    end
 
     local current_state = lib_work.inLibraryState
         or (prev_entry and prev_entry.in_library_state)
@@ -4639,6 +4785,8 @@ function AuthorToday:syncOneWork(lib_work, stats)
         pushed_at = pushed and pushed.at or (prev_entry and prev_entry.pushed_at),
         -- база расчёта позиции: прочитано read знаков из total
         progress_base = progress_base,
+        -- адрес обложки (докачка для карточек без полной сборки)
+        cover_url = details.coverUrl,
         -- для пропуска неизменённых книг: дата изменения книги и настройки,
         -- с которыми файл собран (смена настроек требует пересборки)
         built_add_cover = add_cover,
