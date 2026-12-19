@@ -15,8 +15,10 @@ app.lua — точка входа Rus.Library: ЗАГРУЗЧИК МОДУЛЕЙ
 Здесь осталось только платформенное: чтение settings.lua и поиск main.lua
 модулей, стартовые init-хуки (каждый — под pcall: один сломанный модуль
 не роняет приложение), корневое меню, разбор событий inkview, полоса
-прогресса HTTP (0006). BACK в корневом меню закрывает приложение (как
-раньше — BACK в корне меню Author.Today).
+прогресса HTTP (0006). ЕДИНОЕ ПРАВИЛО ЗАКРЫТИЯ: в любом модуле крестик
+шапки, строка «Закрыть <модуль>» и BACK возвращают в корневое меню
+(UIManager.paint_home — см. ниже); из корневого меню крестик, BACK и
+«Выход» закрывают приложение, HOME — из любого места.
 ]]
 local host = require("host")
 
@@ -123,6 +125,17 @@ end
 -- Корневое меню Rus.Library
 -- ------------------------------------------------------------------
 
+--[[ Выход из приложения — ОДНА точка: сюда сходятся «Выход» и закрытие
+корневого меню (крестик шапки, BACK). Guard от повторного host.quit:
+BACK в корневом меню доходит сюда дважды — из close_callback меню и из
+handle_key, который после закрытия видит пустой стек. ]]
+local quitting = false
+local function quit_app()
+    if quitting then return end
+    quitting = true
+    host.quit()
+end
+
 --[[ Пункт модуля: show() под pcall — ошибка модуля не уносит приложение
 (контракт onMenuSelect: callback выполняется, затем экран закрывается —
 поверх остаётся сообщение об ошибке). ]]
@@ -151,7 +164,7 @@ local function show_root_menu()
     end
     items[#items + 1] = {
         text = "Выход",
-        callback = function() host.quit() end,
+        callback = function() quit_app() end,
     }
     local list = Menu:new{
         title = (settings.app and settings.app.name or "Rus.Library")
@@ -166,11 +179,39 @@ local function show_root_menu()
         dimen = Screen:getSize(),
         covers_fullscreen = true,
     }
+    -- Контракт Menu:onMenuSelect: после КАЖДОГО пункта без sub_item_table
+    -- вызывается close_callback — в том числе после открытия модуля.
+    -- Отделяем настоящее закрытие окна (крестик шапки, BACK): только оно
+    -- завершает приложение; после выбора модуля корень просто снимается
+    -- со стека, и пользователь работает внутри модуля (тот же приём
+    -- _menu_item_busy, что и в меню модулей).
+    local item_busy = false
+    for _, item in ipairs(items) do
+        local callback = item.callback
+        item.callback = function()
+            item_busy = true
+            callback()
+        end
+    end
     list.close_callback = function()
+        local busy = item_busy
+        item_busy = false
         UIM:close(container)
+        if not busy then quit_app() end
     end
     table.insert(container, list)
     UIM:show(container)
+end
+
+--[[ Унифицированное закрытие (framework-поведение UIManager.paint_home):
+когда стек окон опустел — «Закрыть Author.Today», «Закрыть Яндекс Книги»,
+крестик шапки или BACK внутри модуля — корневое меню рисуется заново.
+Раньше после опустошения стека не перерисовывалось ничего: экран
+оставался с картинкой закрытого меню, ввод не обрабатывался — «программа
+виснет». Выход отсюда один: крестик/BACK/«Выход» корневого меню
+(quit_app) или клавиша HOME из любого места. ]]
+UIM.paint_home = function()
+    if not quitting then show_root_menu() end
 end
 
 -- ------------------------------------------------------------------
@@ -211,7 +252,8 @@ local function handle_tap(x, y)
         UIM:flush() -- отложенный кадр close(): один в конце события
         return
     end
-    -- стек пуст (все меню закрыты) — приложение уже завершено в handle_key
+    -- стек пуст: закрытие корневого меню уже вызвало quit_app (см.
+    -- close_callback) — рисовать нечего, приложение завершается
 end
 
 --[[ Тик таймера прошивки (host.set_timer -> timer_trampoline в main.c):
@@ -227,17 +269,18 @@ local KEY_BACK, KEY_HOME = 0x1b, 0x1a
 local function handle_key(code)
     if not UIM:empty() then
         if code == KEY_HOME then
-            UIM:close_all() -- HOME всегда закрывает все меню приложения
-        else
-            UIM:on_key(code)
+            UIM:close_all() -- HOME всегда закрывает приложение из любого места
+            quit_app()
+            return
         end
+        UIM:on_key(code)
         UIM:flush()
-        -- BACK в корневом меню Rus.Library (или HOME) опустошает стек —
-        -- приложение закрыто
-        if UIM:empty() then host.quit() end
+        -- BACK в корневом меню опустошает стек (close_callback уже вызвал
+        -- quit_app); BACK в модуле возвращает в корень через paint_home
+        if UIM:empty() then quit_app() end
         return
     end
-    if code == KEY_BACK or code == KEY_HOME then host.quit() end
+    if code == KEY_BACK or code == KEY_HOME then quit_app() end
 end
 
 -- Таблица модуля. ОБЯЗАТЕЛЬНО до первого «function app.*» (0011): без неё

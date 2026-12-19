@@ -31,6 +31,13 @@ v2.3.1: карточка не закрывается по тапу на некл
 главное меню. Теперь весь некликабельный контент карточки — text_block
 (тапы глотает handle_tap), закрывают карточку только действия и «← Назад».
 
+v2.3.2: сеть включает framework (koshim/networkmgr), а не модуль и не
+Author.Today: каждый сетевой поток идёт через run_online →
+NetworkMgr.runWhenConnected — есть сеть, выполняется сразу; нет — прошивка
+показывает свой диалог Wi-Fi, не вышло — сообщение «Wi-Fi недоступен».
+Раньше соединение поднимал только модуль Author.Today: пока в него не
+зайдёшь, Яндекс Книги отвечали «Сеть недоступна или сервер не ответил».
+
 Подключение (см. README_YB_EMBED.md): файлы в lua/ приложения; пункт в
 корневом меню Author.Today добавляется патчем app.lua (обёртка
 buildMainMenuItems): require("YandexBooksMenu").show{}
@@ -47,6 +54,7 @@ local InputDialog = require("koshim.inputdialog")
 local InfoMessage = require("koshim.infomessage")
 local ConfirmBox = require("koshim.confirmbox")
 local ReaderUI = require("koshim.readerui")
+local NetworkMgr = require("koshim.networkmgr")
 local LuaSettings = require("luasettings")
 local DataStorage = require("datastorage")
 -- device/container — как в main.lua плагина: Screen:getSize() для
@@ -58,7 +66,7 @@ local Client = require("YandexBooksClient")
 local GraphQL = require("YandexBooksGraphQL")
 local Catalog = require("YandexBooksCatalog")
 
-local M = { VERSION = "2.3.1" }
+local M = { VERSION = "2.3.2" }
 
 -- ------------------------------------------------------------------
 -- Настройки и клиенты
@@ -123,11 +131,43 @@ local function pop_transients()
     end
 end
 
+--[[ Сеть — задача framework (koshim/networkmgr), модуль сам соединение не
+трогает: runWhenConnected при живой сети выполняет поток сразу, при
+выключенном Wi-Fi вызывает host.net_connect() (на 6.x это блокирующий
+модальный вызов — системный диалог Wi-Fi показывает сама прошивка), при
+неудаче показывает сообщение «Wi-Fi недоступен» и поток не запускает.
+Все сетевые пункты меню и скачивание идут через эти обёртки. ]]
+local function run_online(fn)
+    NetworkMgr.runWhenConnected(fn)
+end
+
+-- Сетевой поток с клиентом: сеть (framework) → клиент/контекст → действие.
+local function online_flow(s, fn)
+    run_online(function()
+        local client, ctx, cerr = open_all(s)
+        if not client then
+            show_info("Клиент не создан:\n" .. cerr, 10)
+            return
+        end
+        fn(ctx)
+    end)
+end
+
 -- ------------------------------------------------------------------
 -- Скачивание (поток v1 без изменений)
 -- ------------------------------------------------------------------
 
+-- Скачивание: сеть поднимает framework. Точка вызывается из двух мест —
+-- карточки книги и «Скачать по ссылке…» (карточка открывается только из
+-- онлайн-списков, но runWhenConnected в обоих случаях безопасен: при живой
+-- сети callback выполняется сразу).
 function M.download_book(s, uuid)
+    run_online(function()
+        M.download_book_online(s, uuid)
+    end)
+end
+
+function M.download_book_online(s, uuid)
     local client, cerr = open_client(s)
     if not client then
         show_info("Клиент не создан:\n" .. cerr, 10)
@@ -870,56 +910,31 @@ function M.show(o)
     items[#items + 1] = {
         text = "Поиск книг…",
         callback = function()
-            local client, ctx, cerr = open_all(s)
-            if not client then
-                show_info("Клиент не создан:\n" .. cerr, 10)
-                return
-            end
-            M.search_flow(s, ctx)
+            online_flow(s, function(ctx) M.search_flow(s, ctx) end)
         end,
     }
     items[#items + 1] = {
         text = "Каталог…",
         callback = function()
-            local client, ctx, cerr = open_all(s)
-            if not client then
-                show_info("Клиент не создан:\n" .. cerr, 10)
-                return
-            end
-            M.catalog_flow(s, ctx)
+            online_flow(s, function(ctx) M.catalog_flow(s, ctx) end)
         end,
     }
     items[#items + 1] = {
         text = "Мои авторы…",
         callback = function()
-            local client, ctx, cerr = open_all(s)
-            if not client then
-                show_info("Клиент не создан:\n" .. cerr, 10)
-                return
-            end
-            M.my_authors_flow(s, ctx)
+            online_flow(s, function(ctx) M.my_authors_flow(s, ctx) end)
         end,
     }
     items[#items + 1] = {
         text = "Мои книги…",
         callback = function()
-            local client, ctx, cerr = open_all(s)
-            if not client then
-                show_info("Клиент не создан:\n" .. cerr, 10)
-                return
-            end
-            M.library_flow(s, ctx, "ALL")
+            online_flow(s, function(ctx) M.library_flow(s, ctx, "ALL") end)
         end,
     }
     items[#items + 1] = {
         text = "Читаю…",
         callback = function()
-            local client, ctx, cerr = open_all(s)
-            if not client then
-                show_info("Клиент не создан:\n" .. cerr, 10)
-                return
-            end
-            M.library_flow(s, ctx, "OPENED")
+            online_flow(s, function(ctx) M.library_flow(s, ctx, "OPENED") end)
         end,
     }
     items[#items + 1] = {
@@ -944,7 +959,9 @@ function M.show(o)
 
     items[#items + 1] = {
         text = "Проверить доступ и cookies",
-        callback = function() check_access(s) end,
+        callback = function()
+            run_online(function() check_access(s) end)
+        end,
     }
 
     local folder = s:readSetting("download_folder") or default_download_folder()
@@ -1014,6 +1031,7 @@ function M.show(o)
         text = "О модуле",
         callback = function()
             show_info("Яндекс Книги v" .. M.VERSION
+                .. "\n\nСеть включается сама при первом сетевом действии."
                 .. "\n\nПоиск и «Мои книги» — GraphQL "
                 .. "(тексты операций как у сайта, сервер держит белый список).\n"
                 .. "Каталог и «Мои авторы» — разбор SSR-страниц "
