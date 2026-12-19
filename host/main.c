@@ -328,15 +328,30 @@ static int l_text_height(lua_State *L)
  *          декодированных битмапов очищается целиком, старые страницы
  *          в оперативке не остаются.
  *
- * Декодируют средства ПРОШИВКИ (те же, что у читалки): LoadJPEG/
- * LoadPNGStretch/LoadBitmap через dlsym (как iv_sleep/OpenBook) — они
- * умеют читать только файл, поэтому байты на мгновение пишутся во
- * временный файл /tmp (tmpfs, оперативка; файл удаляется сразу после
- * декодирования — ничего не остаётся). Масштабирование в ячейку w×h —
- * пропорционально (proportional=1), кадр крупнее ячейки дожимает
- * StretchBitmap. Формат — по магическим байтам, не по расширению:
- * JPEG (FFD8), PNG (89 50 4E 47), BMP/GIF — LoadBitmap (он понимает и
- * gif); webp НЕ декодируем — модули обложек такой файл не отдают.
+ * Декодируют средства ПРОШИВКИ (те же, что у читалки): LoadImageToFormat
+ * через dlsym (как iv_sleep/OpenBook) — декод сразу в 8-бит градации серого
+ * БЕЗ коррекций яркости/контраста. Умеет читать только файл, поэтому байты
+ * на мгновение пишутся во временный файл /tmp (tmpfs, оперативка; файл
+ * удаляется сразу после декодирования — ничего не остаётся). Формат прошивка
+ * определяет сама по содержимому (jpeg/png/gif/bmp/tiff); webp отсекаем по
+ * магическим байтам заранее — прошивка его не берёт.
+ *
+ * ВАЖНО, почему НЕ LoadJPEG(path, w, h, br, co, proportional) как основного
+ * декодера: её br и co — это ЯРКОСТЬ и КОНТРАСТ (inkview.h SDK 6.12,
+ * строка 2236). Вызов с (0, 0, 1) передаёт contrast=0 — все пиксели
+ * схлопываются в серый, и обложки выглядели «заливкой серого» при
+ * полностью успешном декоде (в логе ни одной ошибки — декодер честно вернул
+ * серый битмап). LoadJPEG оставлен запасным путём для прошивок без
+ * LoadImageToFormat — с br/co = 64/128, как у прошивочного pbframework
+ * (djviewer/pbframework11/controls/pbimage.cpp:110; шкала не
+ * документирована, но именно с этими значениями родная читалка
+ * показывает картинки корректно).
+ *
+ * Масштабирование в ячейку w×h — ПРОПОРЦИОНАЛЬНО, с центровкой (у
+ * StretchBitmap нет документированного флага пропорциональности — считаем
+ * вписывание сами, флаги 0). Кадр меньше ячейки — просто по центру.
+ * Каждый отказ пишется в журнал (mkstemp/запись/декод/DrawBitmap) — тишина
+ * в логе означает «картинка нарисована».
  *
  * Кеш готовых ibitmap — по FNV-1a-хешу данных (+ w/h), 8 слотов, хватит
  * на страницу карточек с запасом; повторная отрисовка того же экрана
@@ -358,35 +373,70 @@ static unsigned data_hash(const char *s, size_t n)
 static ibitmap *decode_image_data(const char *path, const char *data,
                                   size_t len, int w, int h)
 {
-    /* декодеры прошивки — по одному dlsym на процесс */
+    /* декодеры прошивки — по одному dlsym на процесс; LoadImageToFormat
+     * появился в SDK 6.x (U632 есть), старые декодеры — запасной путь */
+    static ibitmap *(*p_load_to_format)(const char *, int) = NULL;
     static ibitmap *(*p_load_jpeg)(const char *, int, int, int, int, int) = NULL;
     static ibitmap *(*p_load_png_stretch)(const char *, int, int, int, int) = NULL;
     static ibitmap *(*p_load_bitmap)(const char *) = NULL;
     static int resolved = 0;
+    static int logged_one = 0;
     if (!resolved) {
         resolved = 1;
+        p_load_to_format = (ibitmap *(*)(const char *, int))
+            dlsym(RTLD_DEFAULT, "LoadImageToFormat");
         p_load_jpeg = (ibitmap *(*)(const char *, int, int, int, int, int))
             dlsym(RTLD_DEFAULT, "LoadJPEG");
         p_load_png_stretch = (ibitmap *(*)(const char *, int, int, int, int))
             dlsym(RTLD_DEFAULT, "LoadPNGStretch");
         p_load_bitmap = (ibitmap *(*)(const char *))
             dlsym(RTLD_DEFAULT, "LoadBitmap");
-        logmarkf("draw_image_data: декодеры %s/%s/%s",
+        logmarkf("draw_image_data: декодеры to_format=%s jpeg=%s png=%s bmp=%s",
+                 p_load_to_format ? "yes" : "-",
                  p_load_jpeg ? "jpeg" : "-", p_load_png_stretch ? "png" : "-",
                  p_load_bitmap ? "bmp" : "-");
     }
 
-    ibitmap *bm = NULL;
-    if (len >= 3 && data[0] == (char)0xFF && data[1] == (char)0xD8)
-        bm = p_load_jpeg ? p_load_jpeg(path, w, h, 0, 0, 1) : NULL;
-    else if (len >= 8 && memcmp(data, "\211PNG\r\n\032\n", 8) == 0)
-        bm = p_load_png_stretch ? p_load_png_stretch(path, w, h, 1, 0) : NULL;
+    /* формат — по магическим байтам; webp/неизвестное не декодируем:
+     * прошивка webp не берёт (см. шапку) */
+    int known = 0;
+    if (len >= 3 && data[0] == (char)0xFF && data[1] == (char)0xD8) known = 1;
+    else if (len >= 8 && memcmp(data, "\211PNG\r\n\032\n", 8) == 0) known = 1;
     else if (len >= 2 && (memcmp(data, "BM", 2) == 0
-                          || memcmp(data, "GIF8", 4) == 0))
-        bm = p_load_bitmap ? p_load_bitmap(path) : NULL;
-    /* webp/неизвестное — не декодируем (см. шапку функции) */
-    if (!bm)
+                          || memcmp(data, "GIF8", 4) == 0)) known = 1;
+    if (!known) {
+        logmarkf("draw_image_data: формат не для карточек (webp?), %u байт",
+                 (unsigned)len);
+        return NULL;
+    }
+
+    /* основной путь: декод в 8-бит градации серого без коррекций
+     * (kFmtGrayscale8 == 0 в PixelFormat SDK 6.12 — литерал, чтобы
+     * desktop-check собирался и со старой заглушкой inkview_stub.h) */
+    ibitmap *bm = NULL;
+    if (p_load_to_format) {
+        bm = p_load_to_format(path, 0);
+    } else {
+        /* запасной путь для прошивок без LoadImageToFormat: br/co = 64/128 —
+         * настройки прошивочного pbframework (см. шапку); 0/0 давать НЕЛЬЗЯ —
+         * это и был источник серых обложек */
+        if (data[0] == (char)0xFF && data[1] == (char)0xD8)
+            bm = p_load_jpeg ? p_load_jpeg(path, w, h, 64, 128, 1) : NULL;
+        else if (len >= 8 && memcmp(data, "\211PNG\r\n\032\n", 8) == 0)
+            /* dither=1 — к уровням серого панели, как LoadPNG(path,1) */
+            bm = p_load_png_stretch ? p_load_png_stretch(path, w, h, 1, 1) : NULL;
+        else
+            bm = p_load_bitmap ? p_load_bitmap(path) : NULL;
+    }
+    if (!bm) {
         logmarkf("draw_image_data: не декодировано (%u байт)", (unsigned)len);
+        return NULL;
+    }
+    if (!logged_one) {
+        logged_one = 1;
+        logmarkf("draw_image_data: декод %ux%u depth=%u scanline=%u",
+                 bm->width, bm->height, bm->depth, bm->scanline);
+    }
     return bm;
 }
 
@@ -437,14 +487,26 @@ static int l_draw_image_data(lua_State *L)
          * (tmpfs, оперативка), сразу после декодера файл удаляется */
         char tmpl[] = "/tmp/ruslibrary_img_XXXXXX";
         int fd = mkstemp(tmpl);
-        if (fd < 0) { lua_pushboolean(L, 0); return 1; }
+        if (fd < 0) {
+            logmarkf("draw_image_data: mkstemp не удался, errno=%d", errno);
+            lua_pushboolean(L, 0);
+            return 1;
+        }
         FILE *f = fdopen(fd, "wb");
-        if (!f) { close(fd); unlink(tmpl); lua_pushboolean(L, 0); return 1; }
+        if (!f) {
+            logmarkf("draw_image_data: fdopen не удался, errno=%d", errno);
+            close(fd);
+            unlink(tmpl);
+            lua_pushboolean(L, 0);
+            return 1;
+        }
         size_t written = fwrite(data, 1, len, f);
         fclose(f);
-        if (written == len) {
-            bm = decode_image_data(tmpl, data, len, w, h);
+        if (written != len) {
+            logmarkf("draw_image_data: записано %u из %u байт",
+                     (unsigned)written, (unsigned)len);
         }
+        bm = decode_image_data(tmpl, data, len, w, h);
         unlink(tmpl); /* файл больше не нужен — decoded остаётся в RAM */
         if (!bm) { lua_pushboolean(L, 0); return 1; }
 
@@ -462,13 +524,29 @@ static int l_draw_image_data(lua_State *L)
         p_stretch_bitmap = (void (*)(int, int, int, int, const ibitmap *, int))
             dlsym(RTLD_DEFAULT, "StretchBitmap");
     }
-    if (!p_draw_bitmap) { lua_pushboolean(L, 0); return 1; }
+    if (!p_draw_bitmap) {
+        logmarkf("draw_image_data: DrawBitmap не разрешился — заглушки в Lua");
+        lua_pushboolean(L, 0);
+        return 1;
+    }
 
     if (bm->width <= w && bm->height <= h) {
-        /* по центру ячейки (декодер с proportional=1 мог отдать меньше) */
+        /* по центру ячейки (запасной декодер с proportional=1 мог отдать
+         * меньше; LoadImageToFormat отдаёт натуральную величину) */
         p_draw_bitmap(x + (w - bm->width) / 2, y + (h - bm->height) / 2, bm);
     } else if (p_stretch_bitmap) {
-        p_stretch_bitmap(x, y, w, h, bm, 0);
+        /* пропорциональное вписывание в ячейку с центровкой: у StretchBitmap
+         * нет документированного флага пропорциональности — считаем сами */
+        int tw = w;
+        long th = (long)bm->height * w / bm->width;
+        if (th > h) {
+            th = h;
+            tw = (int)((long)bm->width * h / bm->height);
+        }
+        if (tw < 1) tw = 1;
+        if (th < 1) th = 1;
+        p_stretch_bitmap(x + (w - tw) / 2, y + (h - (int)th) / 2,
+                         tw, (int)th, bm, 0);
     } else {
         /* кадр крупнее ячейки, а StretchBitmap нет: вписываем угол crop'ом */
         p_draw_bitmap(x, y, bm);
