@@ -233,6 +233,29 @@ check("e2e: локальная книга нарисовалась БЕЗ сет
     tostring(image_log[#image_log]) .. " downloads: "
         .. tostring(#downloads_seen))
 
+-- удачная сетевая докачка для скачанной книги БЕЗ cover.img: байты
+-- рисуются И сохраняются в cover.img (следующая сессия — без сети,
+-- как в первой итерации обложек)
+Storage:saveWork({ id = 503, title = "Из сети", author = "Автор Три",
+    path = TMP .. "/503.fb2", chapters = { { id = 1 } } })
+Storage:write("library_cache", { works = {
+    { id = 503, title = "Из сети", authorFIO = "Автор Три",
+      inLibraryState = "Reading", isFinished = true, coverUrl = COVER_URL },
+}, cached_at = os.time() })
+local plugin4 = AuthorToday:new()
+local downloads_before_503 = #downloads_seen
+plugin4:openLibraryList()
+local menu4 = plugin4._menu_widget
+check("e2e: сетевая обложка скачанной книги дошла до карточки",
+    menu4._cover_pool["503"] == jpeg_bytes
+        and image_log[#image_log].len == 27706)
+check("e2e: байты сохранены в cover.img для следующей сессии",
+    Storage:readFile(Storage:getWorkCacheDir("503") .. "/cover.img")
+        == jpeg_bytes)
+check("e2e: сохранение не дёргает лишнюю сеть",
+    #downloads_seen == downloads_before_503 + 1)
+Storage:removeWork(503)
+
 print("")
 if failed == 0 then
     print("AT E2E: все проверки пройдены")

@@ -976,6 +976,39 @@ check("обложки: fetch_card без адреса и файла — nil (п�
 Storage:removeWork(503)
 Storage:write("library_view", {})
 end -- do (f3)
+
+-- f4) удачная сетевая докачка для скачанной книги БЕЗ cover.img —
+-- fetch_card сохраняет байты в cover.img (следующая сессия рисует
+-- обложку без сети; журнал 2026-12-20 00:05: DNS не разрешает
+-- cm.author.today, локальные обложки — единственный живой источник)
+do
+local ATCovers_f4 = require("ATCovers")
+local ATClient_f4 = require("AuthorTodayClient")
+local jpeg_f4 = "\255\216\255\224\0\16JFIF\0\1\1\1\0\96\0\0\0\0"
+Storage:saveWork({ id = 504, title = "Из сети", author = "Автор Четыре",
+    path = TMP .. "/504.fb2", chapters = { { id = 1 } } })
+Storage:write("library_cache", { works = {
+    { id = 504, title = "Из сети", authorFIO = "Автор Четыре",
+      inLibraryState = "Reading", isFinished = true,
+      coverUrl = "https://cm.author.today/x.jpg" },
+}, cached_at = os.time() })
+Storage:write("library_view", { view = "cards" })
+local real_download_f4 = ATClient_f4.downloadImage
+ATClient_f4.downloadImage = function(self, url)
+    return { ok = true, data = jpeg_f4, mime = "image/jpeg", converted = false }
+end
+local card_f4 = AuthorToday25:new():buildLibraryListItems()[1]
+check("обложки: cover_path у скачанной книги без cover.img",
+    card_f4.card and card_f4.card.cover_path ~= nil
+        and card_f4.card.cover_url ~= nil)
+check("обложки: fetch_card вернул сетевые байты",
+    ATCovers_f4.fetch_card(card_f4.card) == jpeg_f4)
+check("обложки: сетевые байты сохранены в cover.img",
+    Storage:readFile(card_f4.card.cover_path) == jpeg_f4)
+ATClient_f4.downloadImage = real_download_f4
+Storage:removeWork(504)
+Storage:write("library_view", {})
+end -- do (f4)
 local lib_menu25 = AuthorToday25:new():buildLibraryItems()
 local mass_marks25 = false
 for _, it in ipairs(lib_menu25) do

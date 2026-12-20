@@ -22,7 +22,9 @@ card_page_fetch/card_page_pool) и host.draw_image_data держит тольк�
                cover.img скачанной книги ({cache}/{workId}/cover.img —
                обложка уже лежит на диске для встраивания в FB2; чтение
                мгновенное и без сети), затем сеть по card.cover_url;
-               каждый отказ — одна строка в журнал (пул меню запомнит
+               удачные сетевые байты скачанной книги пишутся в её
+               cover.img (следующая сессия рисует без сети); каждый
+               отказ — одна строка в журнал (пул меню запомнит
                неудачу до смены страницы);
   injectFb2Cover(xml, data, mime) — ЧИСТАЯ функция: вставить
                <coverpage> в title-info и <binary> перед
@@ -69,6 +71,14 @@ function ATCovers.fetch_card(card)
         return nil
     end
     local data = ATCovers.fetch(card.cover_url)
+    if data and card.cover_path then
+        -- Сетевые байты ушли в пул (умрут со страницей), но cover.img
+        -- скачанной книги — уже санкционированный диском файл (исходник
+        -- обложки для FB2; решение о дисковом кеше карточек это не
+        -- меняет): заполняем его, чтобы следующая сессия показывала
+        -- обложку БЕЗ сети — как в первой итерации обложек.
+        Storage:writeFile(card.cover_path, data)
+    end
     if not data then
         host.log("at_covers: скачать не удалось (", tostring(card.cover_id), ")")
     end

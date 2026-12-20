@@ -135,6 +135,11 @@ opts: { url, method, headers, body (строка), sink (ltn12), binary }
 ]]
 function AuthorTodayClient:performRequest(opts, attempt)
     attempt = attempt or 1
+    -- opts.retries — потолок попыток для конкретного запроса: обложки
+    -- карточек ходят ОДНОЙ попыткой (пул меню запоминает провал, а три
+    -- повтора с паузами замораживали экран ~10 с на страницу, журнал
+    -- 2026-12-20 00:05). По умолчанию — как раньше.
+    local retries = tonumber(opts.retries) or self.REQUEST_RETRIES
     self:_sleepBeforeRequest()
 
     local headers = {}
@@ -193,7 +198,7 @@ function AuthorTodayClient:performRequest(opts, attempt)
         if location:sub(1, 1) == "/" then
             location = domainOf(opts.url) .. location
         end
-        if attempt < self.REQUEST_RETRIES then
+        if attempt < retries then
             opts.url = location
             return self:performRequest(opts, attempt + 1)
         end
@@ -203,7 +208,7 @@ function AuthorTodayClient:performRequest(opts, attempt)
     -- токена по веб-сессии (/account/bearer-token), токен-режим — refresh.
     -- Повторяем запрос один раз, только если токен реально поменялся.
     if status == 401 and opts.url and opts.url:find(self.API, 1, true)
-        and not opts.auth_retried and attempt <= self.REQUEST_RETRIES then
+        and not opts.auth_retried and attempt <= retries then
         local prepared = self:ensureApiToken()
         if prepared.ok and prepared.changed then
             opts.auth_retried = true
@@ -215,7 +220,7 @@ function AuthorTodayClient:performRequest(opts, attempt)
         return { ok = status >= 200 and status < 300, status = status, headers = response_headers }
     end
 
-    if attempt < self.REQUEST_RETRIES then
+    if attempt < retries then
         ffiutil.sleep(1)
         return self:performRequest(opts, attempt + 1)
     end
@@ -1007,6 +1012,7 @@ function AuthorTodayClient:downloadImage(url)
         url = url,
         headers = { ["Accept"] = ATImageConv.IMAGE_ACCEPT },
         binary = true,
+        retries = 1, -- одна попытка: DNS-фолбэк делает host.http, пул запоминает провал
     })
     if not result.ok then
         return { ok = false, error = "Не удалось скачать изображение (HTTP " .. tostring(result.status) .. ")" }

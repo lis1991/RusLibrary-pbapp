@@ -32,6 +32,9 @@
 #include <time.h>
 #include <sys/stat.h>
 #include <curl/curl.h>
+#include <netdb.h>       /* getaddrinfo — DNS-фолбэк (см. DNS_FALLBACKS) */
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <lua.h>
 #include <lauxlib.h>
 
@@ -226,6 +229,85 @@ static void ensure_curl_global(void)
     }
 }
 
+/* ------------------------------------------------------------------
+ * DNS-фолбэк: DNS-сервер устройства может «терять» отдельный хост CDN
+ * при живых соседях того же сервера. Журнал 2026-12-19/20 (сессии
+ * 22:28, 23:21, 00:04): 177 запросов подряд «Could not resolve host:
+ * cm.author.today» (rc=6), при этом author.today, api.author.today и
+ * api.bookmate.ru на том же Wi-Fi разрешаются; cm.author.today и
+ * author.today — ОДИН сервер (95.129.233.200). После фактического
+ * rc=6 для хоста из карты ниже пробуем разрешить соседа и подставляем
+ * его IP через CURLOPT_RESOLVE: имя хоста в URL, SNI и проверка
+ * сертификата остаются настоящими — меняется только транспорт.
+ * Обычные запросы фолбэк не касается: он включается только после
+ * реального отказа DNS.
+ * ------------------------------------------------------------------ */
+typedef struct { const char *host; const char *via; } dns_fallback_t;
+static const dns_fallback_t DNS_FALLBACKS[] = {
+    { "cm.author.today", "author.today" },
+};
+
+/* url начинается со схемы и host (граница — ':', '/', '?' или конец)?
+ * Да — вернуть указатель на символ ПОСЛЕ хоста, иначе NULL. */
+static const char *url_host_tail(const char *url, const char *host)
+{
+    const char *p = strstr(url, "://");
+    size_t n = strlen(host);
+    if (!p) return NULL;
+    p += 3;
+    if (strncmp(p, host, n) != 0) return NULL;
+    p += n;
+    if (*p != '\0' && *p != ':' && *p != '/' && *p != '?') return NULL;
+    return p;
+}
+
+/* Первый IPv4 соседа из карты. 1 — успех, ip заполнен. */
+static int resolve_via_ip(const char *via, char *ip, size_t ip_len)
+{
+    struct addrinfo hints, *res = NULL;
+    struct sockaddr_in *sin;
+    int ok = 0;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET; /* прошивка ходит по IPv4 */
+    if (getaddrinfo(via, NULL, &hints, &res) == 0 && res) {
+        sin = (struct sockaddr_in *)(void *)res->ai_addr;
+        ok = inet_ntop(AF_INET, &sin->sin_addr, ip, (socklen_t)ip_len) != NULL;
+        freeaddrinfo(res);
+    }
+    return ok;
+}
+
+/* CURLOPT_RESOLVE-запись «host:port:ip» для url из карты; note — строка
+ * для журнала. NULL, если url не из карты или сосед не разрешается. */
+static struct curl_slist *dns_fallback_slist(const char *url,
+                                             char *note, size_t note_len)
+{
+    size_t i;
+    for (i = 0; i < sizeof(DNS_FALLBACKS) / sizeof(DNS_FALLBACKS[0]); i++) {
+        const char *tail = url_host_tail(url, DNS_FALLBACKS[i].host);
+        char ip[64], portbuf[16], entry[160];
+        const char *port;
+        if (!tail) continue;
+        if (*tail == ':') { /* порт в URL, до '/' */
+            size_t k = 0;
+            const char *q = tail + 1;
+            while (isdigit((unsigned char)*q) && k + 1 < sizeof(portbuf))
+                portbuf[k++] = *q++;
+            portbuf[k] = '\0';
+            port = portbuf;
+        } else {
+            port = strncmp(url, "https", 5) == 0 ? "443" : "80";
+        }
+        if (!resolve_via_ip(DNS_FALLBACKS[i].via, ip, sizeof(ip))) continue;
+        snprintf(entry, sizeof(entry), "%s:%s:%s",
+                 DNS_FALLBACKS[i].host, port, ip);
+        snprintf(note, note_len, "DNS fallback: %s via %s (%s)",
+                 DNS_FALLBACKS[i].host, DNS_FALLBACKS[i].via, entry);
+        return curl_slist_append(NULL, entry);
+    }
+    return NULL;
+}
+
 int l_http_request(lua_State *L)
 {
     const char *url = luaL_checkstring(L, 1);
@@ -308,6 +390,18 @@ int l_http_request(lua_State *L)
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hctx);
 
     rc = curl_easy_perform(curl);
+    if (rc == CURLE_COULDNT_RESOLVE_HOST) {
+        /* DNS-фолбэк (см. DNS_FALLBACKS): разрешаем соседа и повторяем
+         * с CURLOPT_RESOLVE; обе попытки видны в журнале. */
+        char fb_note[192] = {0};
+        struct curl_slist *resolve = dns_fallback_slist(url, fb_note, sizeof(fb_note));
+        if (resolve) {
+            http_journal(url, rc, fb_note);
+            curl_easy_setopt(curl, CURLOPT_RESOLVE, resolve);
+            rc = curl_easy_perform(curl);
+            curl_slist_free_all(resolve);
+        }
+    }
     if (rc != CURLE_OK) {
         char msg[512];
         snprintf(msg, sizeof(msg), "curl: %s%s", errbuf[0] ? errbuf : curl_easy_strerror(rc),
