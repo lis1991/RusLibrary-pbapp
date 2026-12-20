@@ -1,0 +1,109 @@
+# Rus.Library — для разработчиков
+
+Этот файл — про сборку, архитектуру и тесты. Если вы просто хотите поставить приложение на читалку — смотрите [README.md](README.md).
+
+## Как устроено приложение
+
+Приложение состоит из двух слоёв:
+
+**C-хост (`host/`)** — небольшой бинарь для PocketBook, который запускается прошивкой и исполняет весь интерфейс:
+
+- `main.c` — цикл событий InkView, рисование, декодирование картинок через декодеры прошивки (`LoadImageToFormat`/`LoadJPEG`/`LoadPNGStretch`);
+- `http.c` — вся сеть на libcurl (статическая, с mbedTLS и zlib);
+- `pbdb.c` — доступ к системной базе PocketBook (SQLite, `explorer-3.db`) для двустороннего моста прогресса чтения;
+- `crashlog.c` — общий журнал приложения;
+- иконка задачи встроена в бинарь (`icon_bitmap.h`).
+
+**Lua-код (`lua/`)** — всё остальное: интерфейс, модули библиотек, синхронизация.
+
+- `app.lua` — загрузчик: читает реестр модулей, расставляет пути `package.path`, строит корневое меню;
+- `settings.lua` — реестр модулей (единственное место, где они перечислены);
+- `framework/ui.lua` — рисование и события inkview, шрифты;
+- `framework/pb_progress.lua` — мост прогресса чтения с системной базой PocketBook (позиция устройство ↔ сервер, правила арбитража — в [SYNC_SPEC.md](SYNC_SPEC.md));
+- `framework/koshim/` — UI-слой KOReader, приспособленный к inkview-хосту (Menu, UIManager, диалоги, NetworkMgr). Сеть включается только здесь: модули вызывают `NetworkMgr:runWhenConnected`;
+- `framework/shim/` — заменители KOReader-модулей, которых в standalone-приложении нет (datastorage, DocSettings и т.д.);
+- `modules/<имя>/` — модули: Author.Today и Яндекс Книги.
+
+Каждый модуль — папка со стартовым файлом `main.lua`, который возвращает дескриптор:
+
+```lua
+return {
+    name  = "my_module",          -- совпадает с записью в settings.lua
+    title = "Мой модуль",         -- пункт корневого меню
+    init  = function() end,       -- необязательно: при старте приложения
+    show  = function() end,       -- открытие из корневого меню
+}
+```
+
+Новый модуль = папка с `main.lua` и одна строка в `modules` в `lua/settings.lua`. Остальной код приложения при этом не меняется.
+
+## Сборка
+
+### Через CI (основной путь)
+
+Сборка идёт вручную: вкладка **Actions → «PocketBook build (manual)» → Run workflow**.
+
+- `target` — одна цель за прогон: `softfp` (по умолчанию — большинство устройств) или `hardfloat` (совсем новые прошивки). Цели несовместимы: приложение динамически линкуется с `libinkview.so` прошивки, у softfp- и hardfloat-библиотек разный float-ABI. За один прогон собирается только выбранная цель.
+- Результат — ZIP: артефакт на странице прогона и релиз на вкладке Releases (rolling-релиз, тег `continuous_N`, ассеты перезаписываются).
+
+Внутри workflow: docker-образ `koreader/kopb`, тулчейны koxtoolchain, LuaJIT 2.1 (тот же коммит, что пиннит koreader-base), заголовок и стаб inkview из `koreader/pocketbook-inkview` (SDK 6.12, каталог `612`), статические zlib 1.3.1 + mbedTLS 3.5.2 + curl 8.6.0 и SQLite-амальгамация. Подробности и история фиксов — в шапке `.github/workflows/pocketbook-build.yml`.
+
+### Локально
+
+```sh
+make luajit  PBSDK=<путь к SDK-B288>   # LuaJIT 2.1 для ARM (клон + кросс-сборка)
+make sqlite                            # SQLite-амальгамация (скачивает)
+PBSDK=<путь к SDK-B288> make pb        # кросс-компиляция C-хоста
+PBSDK=<путь к SDK-B288> make package   # ruslibrary.zip
+```
+
+- Компилятор — `arm-obreey-linux-gnueabi-gcc` из PocketBook SDK (B288). Docker-образ с готовым SDK есть у форка pocketbook-coolreader — SDK можно не ставить вовсе.
+- curl линкуется статически: готовый под PocketBook curl вендорится форком pocketbook-coolreader (в его репозитории это `tools/docker/inputs.json`), положите его в `CURL_DIR` (`include/` + `lib/libcurl.a`).
+- `make package` собирает `applications/ruslibrary/` (бинарь + весь `lua/`, включая поставляемые шрифты) и лаунчер `system/bin/ruslibrary.app`; ZIP распаковывается в корень `/mnt/ext1`.
+- `ca-cert.pem` — опционально: положите в корень репозитория, и он попадёт в пакет рядом с приложением (его ищет `host/http.c`). Без него HTTPS работает без проверки цепочки.
+- Проверка синтаксиса C на ПК без SDK: `make desktop-check LUAJIT_INC=<src LuaJIT> CURL_INC=<include curl> [SQLITE_DIR=<амальгамация>]`.
+
+## Тесты
+
+- **Смоук** (на ПК, LuaJIT): `luajit tests/smoke_test.lua` — проверки клиента Author.Today, мостов к C-хосту, тулбара и карточек;
+- **E2E обложек**: `luajit tests/at_covers_e2e.lua` — сквозная проверка на настоящих байтах обложки (`fixtures/at_cover_real.jpeg`);
+- `make desktop-check` — синтаксис C-хоста.
+
+## Обновление Lua-кода на устройстве без пересборки
+
+Lua-код не требует пересборки: скопируйте содержимое папки `lua` репозитория в `/mnt/ext1/applications/ruslibrary/lua/` — C-хост ищет код и рядом с бинарем, и в `lua/`.
+
+## Каталоги на устройстве
+
+- Приложение: `/mnt/ext1/applications/ruslibrary` (макросы `AT_APP_DIR`, `AT_DEFAULT_DATA_DIR` — в Makefile и workflow).
+- Данные: `/mnt/ext1/ruslibrary` — книги, кеш, настройки, журнал `ruslibrary.log` (обрезается при превышении 1 МБ). Перекрывается переменной окружения `AT_DATA_DIR`.
+- Старые каталоги прежних имён (`/mnt/ext1/atsync`, `/mnt/ext1/author_today_sync`) не удаляются автоматически: содержимое живой папки переносится в `/mnt/ext1/ruslibrary` один раз вручную.
+
+Файлы данных (см. также таблицу в README):
+
+| Файл | Что это |
+|---|---|
+| `<data>/author.today/` | скачанные FB2 (по умолчанию; меняется настройкой `download_folder`) |
+| `<data>/yandex_books/` | скачанные EPUB (настройка `download_folder` в `settings/yandex_books.lua`) |
+| `<data>/cookies.txt` → `cookies.imported` | вход Author.Today по cookie-файлу |
+| `<data>/yandex_books_cookies.txt` | вход Яндекс Книг |
+| `<data>/settings/author_today.lua` | настройки модуля AT и шрифт (`font_name`, `font_size`) |
+| `<data>/settings/yandex_books.lua` | `cookies_path`, `download_folder`, `last_book`, `request_delay` |
+| `<data>/ruslibrary.log` | общий журнал (C + Lua) |
+
+## Структура репозитория
+
+```
+host/                     C-хост: main.c, http.c, pbdb.c, crashlog.c
+lua/                      app.lua, settings.lua, framework/, modules/
+pocketbook_sync2sided.koplugin   плагин двустороннего синка прогресса для KOReader
+tests/                    smoke_test.lua, at_covers_e2e.lua, fixtures/
+tools/                    вспомогательные скрипты
+SYNC_SPEC.md              спецификация синхронизации прогресса чтения
+```
+
+## Заметки о совместимости
+
+- LuaJIT — ванильный, без патчей KOReader; Lua-код совместим с LuaJIT 5.1.
+- Заголовок SDK 6.12: используйте только функции, доступные в целевой прошивке. При проблемах на старых устройствах смените `INKVIEW_VER` на 610/611 (каталоги есть в pocketbook-inkview).
+- Сборки softfp и hardfloat взаимно несовместимы (см. «Сборка»).
