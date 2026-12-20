@@ -162,5 +162,11 @@ sqlite-файле `{settings}/cookies_vault.db`; исходные cookies.txt п
 ## Заметки о совместимости
 
 - LuaJIT — ванильный, без патчей KOReader; Lua-код совместим с LuaJIT 5.1.
+- `RTLD_DEFAULT` в тулчейне PocketBook (glibc 2.9) объявлен только под
+  `__USE_GNU`: в КАЖДОМ host/*.c, где используется `dlsym`, `#define
+  _GNU_SOURCE` должен стоять ДО первого системного include (main.c,
+  pbdb.c, webp_conv.c). Настольная glibc 2.34+ декларирует его всегда —
+  `make desktop-check` этот пропуск НЕ ловит (0017: webp_conv.c упал в CI
+  на ARM именно поэтому).
 - Заголовок SDK 6.12: используйте только функции, доступные в целевой прошивке. При проблемах на старых устройствах смените `INKVIEW_VER` на 610/611 (каталоги есть в pocketbook-inkview).
 - Сборки softfp и hardfloat взаимно несовместимы (см. «Сборка»).

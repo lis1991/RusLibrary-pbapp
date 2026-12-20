@@ -36,6 +36,14 @@
  * __has_include — без заголовков API объявлен вручную и декод всегда
  * возвращает NULL с разовым логом (сборка требует шага make webp).
  */
+
+/* RTLD_DEFAULT в dlfcn.h объявлен безусловно только в свежих glibc (2.34+);
+ * в тулчейне PocketBook (glibc 2.9) он спрятан под __USE_GNU, поэтому
+ * _GNU_SOURCE должен быть определён ДО первого системного #include —
+ * как в pbdb.c/main.c. Упустили в 0015: настольная glibc декларирует
+ * RTLD_DEFAULT всегда, ARM CI упал на dlsym(NewBitmapWithFormat). */
+#define _GNU_SOURCE
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
