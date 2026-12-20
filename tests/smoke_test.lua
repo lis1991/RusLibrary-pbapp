@@ -2368,6 +2368,182 @@ end -- do (лимит локалов main-чанка)
 
 ------------------------------------------------------------------------
 
+-- тело секции — в функции: у главного чанка лимит LuaJIT — 200 локалов
+local function smoke_section19()
+print("-- wb books: ридер-контур (HAR сессии чтения 2026-12-20)")
+os.execute("mkdir -p " .. TMP)
+local AT19 = require("ATUtils")
+local json19 = AT19.json
+local b64_19 = require("yb_base64")
+local WBContent19 = require("WBBooksContent")
+local WBClient19 = require("WBBooksClient")
+
+-- 19.1 Пути публикации из карточки: files.parsed (SSR-форма),
+-- meta.files, вывод полной книги из sample-пути (short-карточки
+-- files не отдают — проверено HAR-ом site-API)
+check("wb_reader: files.parsed (SSR-форма)",
+    WBContent19.content_path_from_card{
+        files = { parsed = "vol5/book/A1/content.json" } }
+        == "vol5/book/A1/content.json")
+check("wb_reader: meta.files.parsed",
+    WBContent19.content_path_from_card{
+        meta = { files = { parsed = "vol1/book/B2/content.json" } } }
+        == "vol1/book/B2/content.json")
+check("wb_reader: полная книга выводится из sample-пути",
+    WBContent19.content_path_from_card{
+        meta = { sample = { path = "vol9/book/C3/sample/content.json" } } }
+        == "vol9/book/C3/content.json")
+check("wb_reader: карточка без путей → nil",
+    WBContent19.content_path_from_card{ id = "D4" } == nil)
+check("wb_reader: sample_path — SSR и meta формы",
+    WBContent19.sample_path_from_card{
+        sample = { path = "vol1/book/E5/sample/content.json" } }
+            == "vol1/book/E5/sample/content.json"
+        and WBContent19.sample_path_from_card{
+            meta = { sample = { path = "vol1/book/F6/sample/content.json" } } }
+            == "vol1/book/F6/sample/content.json")
+
+-- 19.2 id из ссылки/id и из пути публикации; имя файла
+check("wb_reader: parse_book_id",
+    WBContent19.parse_book_id(
+        "https://books.wildberries.ru/ebook/QZIlhwx4xp/gore-ot-uma")
+            == "QZIlhwx4xp"
+    and WBContent19.parse_book_id(
+        "books.wildberries.ru/book/AbCdEf1234") == "AbCdEf1234"
+    and WBContent19.parse_book_id("QZIlhwx4xp") == "QZIlhwx4xp"
+    and WBContent19.parse_book_id("абв") == nil
+    and WBContent19.parse_book_id("") == nil)
+check("wb_reader: book_id_from_path (в т.ч. sample)",
+    WBContent19.book_id_from_path(
+        "vol5/book/QZIlhwx4xp/sample/content.json") == "QZIlhwx4xp"
+    and WBContent19.book_id_from_path("мусор") == nil)
+check("wb_reader: safe_filename",
+    WBContent19.safe_filename('А: "Б"/В?') == "А_ _Б__В_"
+    and WBContent19.safe_filename("") == "book")
+
+-- 19.3 Манифест: разбор, отсечение не-OPF (страница антибота)
+check("wb_reader: манифест без base_path — ошибка",
+    WBContent19.parse_manifest('{"toc":"","content":""}', json19) == nil)
+local bad_ok19, bad_err19 = WBContent19.parse_manifest(
+    '{"toc":"' .. b64_19.encode("<ncx><navMap></navMap></ncx>") .. '",'
+    .. '"content":"' .. b64_19.encode("<html>антибот</html>") .. '",'
+    .. '"base_path":"vol1/book/X/content"}', json19)
+check("wb_reader: content без <package> отсекается", not bad_ok19
+    and tostring(bad_err19):find("OPF", 1, true) ~= nil,
+    tostring(bad_err19))
+
+-- 19.4 Сквозное скачивание: мок контент-эндпоинта отдаёт манифест,
+-- главу и PNG (все посты на один URL — адресация в теле {"path": …})
+local ncx19 = '<ncx xmlns="http://www.daisy.org/z3986/ncx/" version="2005-1">'
+    .. '<docTitle><text>Иное название</text></docTitle><navMap>'
+    .. '<navPoint id="n1" playOrder="1"><navLabel><text>Глава раз</text>'
+    .. '</navLabel><content src="ch1.html"></content></navPoint>'
+    .. '</navMap></ncx>'
+local opf19 = '<package version="2.0" unique-identifier="bookid" '
+    .. 'xmlns="http://www.idpf.org/2007/opf"><metadata '
+    .. 'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+    .. '<dc:identifier>WBid99</dc:identifier>'
+    .. '<dc:title>Тестовая книга</dc:title><dc:creator>Автор Тест</dc:creator>'
+    .. '<dc:language>ru-RU</dc:language></metadata>'
+    .. '<manifest><item id="ch1" href="ch1.html" media-type="text/html">'
+    .. '</item><item id="pic1" href="img/pic1.png" media-type="image/png">'
+    .. '</item></manifest><spine><itemref idref="ch1"></itemref></spine>'
+    .. '</package>'
+local man19 = json19.encode({
+    toc = b64_19.encode(ncx19),
+    content = b64_19.encode(opf19),
+    size = b64_19.encode('{"ch1.html": 100}'),
+    base_path = "vol5/book/WBid99/content",
+})
+local png19 = string.char(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
+    .. string.char(0, 0, 0, 13) .. "IHDR"
+local bs19_fail_png = false
+local bs19_fail_manifest = false
+local bs19_paths = {}
+mock_routes[#mock_routes + 1] = {
+    pattern = "books%.wildberries%.ru/api/v2/content/book",
+    response = function(url, method, headers, body)
+        local req = json19.decode(body or "")
+        local p = type(req) == "table" and tostring(req.path or "") or ""
+        bs19_paths[#bs19_paths + 1] = p
+        if bs19_fail_manifest then return 498, {}, "antibot challenge" end
+        if p:find("content%.json$") then
+            return 200, {}, man19
+        elseif p:find("ch1%.html$") then
+            return 200, {}, "<html><body><p>Текст главы.</p></body></html>"
+        elseif p:find("pic1%.png$") then
+            if bs19_fail_png then return 404, {}, "no such file" end
+            return 200, {}, png19
+        end
+        return 404, {}, "not found"
+    end,
+}
+local wb19 = WBClient19:new{ json = json19,
+    cookies_text = ".wildberries.ru\tTRUE\t/\tTRUE\t0\tx_wbaas_token\ttok\n" }
+local pc19 = wb19:postContent("vol5/book/WBid99/content.json")
+check("wb_reader: postContent — сырое тело манифеста", pc19.ok
+    and pc19.body == man19, tostring(pc19.error))
+
+local st19_n = 0
+bs19_paths = {} -- manual postContent has already made its way into the log
+local ok19, info19 = WBContent19.download_book(wb19,
+    "vol5/book/WBid99/content.json", {
+        out_path = TMP .. "/wb_reader_test.epub",
+        on_status = function(_, _) st19_n = st19_n + 1 end,
+    })
+check("wb_reader: скачивание ok (главы/иллюстрации/title/id)",
+    ok19 and info19.chapters == 1 and info19.images == 1
+    and info19.title == "Тестовая книга"
+    and info19.book_id == "WBid99"
+    and info19.base_path == "vol5/book/WBid99/content"
+    and st19_n > 0, tostring(not ok19 and info19 or "steps=" .. st19_n))
+check("wb_reader: адресация ресурсов base_path/href",
+    bs19_paths[1] == "vol5/book/WBid99/content.json"
+    and bs19_paths[2] == "vol5/book/WBid99/content/ch1.html"
+    and bs19_paths[3] == "vol5/book/WBid99/content/img/pic1.png",
+    table.concat(bs19_paths, " | "))
+local ep19 = readFile(TMP .. "/wb_reader_test.epub")
+check("wb_reader: EPUB — PK, mimetype первый и STORE",
+    ep19 and ep19:sub(1, 2) == "PK"
+    and ep19:sub(31, 38) == "mimetype"
+    and ep19:sub(9, 10) == "\x00\x00"
+    and ep19:sub(39, 58) == "application/epub+zip",
+    ep19 and ("len=" .. #ep19) or "нет файла")
+check("wb_reader: в архиве контейнер/OPF/NCX/глава/PNG",
+    ep19 ~= nil
+    and ep19:find("META-INF/container.xml", 1, true) ~= nil
+    and ep19:find("OEBPS/content.opf", 1, true) ~= nil
+    and ep19:find("OEBPS/toc.ncx", 1, true) ~= nil
+    and ep19:find("OEBPS/ch1.html", 1, true) ~= nil
+    and ep19:find("OEBPS/img/pic1.png", 1, true) ~= nil
+    and ep19:find("Текст главы.", 1, true) ~= nil
+    and ep19:find(png19, 1, true) ~= nil)
+check("wb_reader: docTitle NCX заменён названием книги",
+    ep19 ~= nil and ep19:find("Тестовая книга</text>", 1, true) ~= nil
+    and ep19:find("Иное название", 1, true) == nil)
+
+-- 19.5 Пропуск картинки не фатален, 498 манифеста — человеческий текст
+bs19_fail_png = true
+local ok20, info20 = WBContent19.download_book(wb19,
+    "vol5/book/WBid99/content.json",
+    { out_path = TMP .. "/wb_reader_miss.epub" })
+check("wb_reader: пропуск иллюстрации — skipped, images=0", ok20
+    and info20 ~= nil and #(info20.skipped or {}) == 1
+    and info20.skipped[1] == "img/pic1.png" and info20.images == 0,
+    tostring(ok20 and table.concat(info20.skipped or {}, ",") or info20))
+bs19_fail_png = false
+bs19_fail_manifest = true
+local ok21, err21 = WBContent19.download_book(wb19,
+    "vol5/book/WBid99/content.json", {})
+check("wb_reader: 498 манифеста — «переэкспортируйте»", not ok21
+    and tostring(err21):find("переэкспортируйте", 1, true) ~= nil,
+    tostring(err21))
+bs19_fail_manifest = false
+end
+smoke_section19()
+
+------------------------------------------------------------------------
+
 print(string.format("\nИтого: %d ok, %d fail", passed, failed))
 -- вывод идёт в пайп (CI): os.exit() терял бы ещё не сброшенный буфер —
 -- хвост отчёта пропадал вместе с FAIL-строками

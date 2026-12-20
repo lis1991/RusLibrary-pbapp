@@ -1,6 +1,7 @@
 --[[
 WBBooksMenu.lua — модуль «WB Книги» Rus.Library: поиск, витрины каталога,
-«Мои книги» (wb-api шлюз, см. WBBooksClient.lua и BOOK_SERVICES_API.md).
+«Мои книги», скачивание книг в EPUB (wb-api шлюз + ридер-контур,
+см. WBBooksClient.lua / WBBooksContent.lua и BOOK_SERVICES_API.md).
 
 Особенности сервиса, отражённые в экранах:
   - каталог требует cookies-файл из браузера (антибот WBaaS); при 498
@@ -10,12 +11,17 @@ WBBooksMenu.lua — модуль «WB Книги» Rus.Library: поиск, ви
     от левого поля — тот же принцип, что в остальных модулях);
   - листинга книг по жанру в исследовании нет — жанровое дерево не
     подключено, навигация: поиск и страницы каталога (витрины);
-  - скачивание не реализовано: ридер-контур WB исследованием не покрывался.
+  - скачивание (HAR сессии чтения 2026-12-20): публикация собирается
+    в EPUB из файлов контент-эндпоинта (WBBooksContent.download_book);
+    путь публикации — из карточки (files.parsed, иначе из sample-пути);
+    фрагмент (проба) скачивается отдельно.
 ]]
 local UIM = require("koshim.uimanager")
 local Menu = require("koshim.menu")
 local InputDialog = require("koshim.inputdialog")
 local InfoMessage = require("koshim.infomessage")
+local ConfirmBox = require("koshim.confirmbox")
+local ReaderUI = require("koshim.readerui")
 local NetworkMgr = require("koshim.networkmgr")
 local LuaSettings = require("luasettings")
 local DataStorage = require("datastorage")
@@ -23,12 +29,13 @@ local Screen = require("device").screen
 local CenterContainer = require("koshim.container").centercontainer
 
 local WBBooksClient = require("WBBooksClient")
+local WBBooksContent = require("WBBooksContent")
 local Vault = require("cookievault")
 local CookieImport = require("cookieimport")
 
 local ATUtils_ok, ATUtils = pcall(require, "ATUtils")
 
-local M = { VERSION = "1.0.0" }
+local M = { VERSION = "1.1.0" }
 
 -- ------------------------------------------------------------------
 -- Настройки и клиент
@@ -80,6 +87,164 @@ local function online_flow(s, fn)
         local client = open_client(s)
         fn(client)
     end)
+end
+
+-- ------------------------------------------------------------------
+-- Скачивание (EPUB из ридер-контура)
+-- ------------------------------------------------------------------
+
+local function default_download_folder()
+    return DataStorage.getDataDir() .. "/wb_books"
+end
+
+local function ensure_dir(path)
+    local ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if ok and lfs and lfs.mkdir then
+        -- mkdir(2) создаёт один уровень — идём по сегментам, как datastorage-шим
+        local acc = ""
+        for seg in path:gmatch("[^/]+") do
+            acc = acc .. "/" .. seg
+            pcall(lfs.mkdir, acc)
+        end
+    end
+end
+
+-- Путь публикации по id книги: короткая карточка → files.parsed /
+-- вывод из sample-пути (WBBooksContent.content_path_from_card).
+local function resolve_content_path(client, book_id)
+    local resp = client:books_short(book_id, 1, 5, 0)
+    if not resp.ok then
+        return nil, "карточка не получена: " .. tostring(resp.error)
+    end
+    for _, short in ipairs(resp.data or {}) do
+        if tostring(short.id or "") == tostring(book_id) then
+            local path = WBBooksContent.content_path_from_card(short)
+            if path then return path end
+            break
+        end
+    end
+    return nil, "в карточке нет пути публикации (files.parsed/sample) — "
+        .. "книга, возможно, не в доступе аккаунта"
+end
+
+function M.download_book_online(s, client, content_path)
+    local folder = s:readSetting("download_folder") or default_download_folder()
+    ensure_dir(folder)
+    local bid = WBBooksContent.book_id_from_path(content_path) or "book"
+    local tmp_path = folder .. "/.wb_" .. bid .. ".epub.part"
+
+    show_info("WB Книги: запрашиваем книгу…")
+    local ok, info = WBBooksContent.download_book(client, content_path, {
+        out_path = tmp_path,
+        -- транзитные InfoMessage сменяют друг друга на каждом шаге
+        on_status = function(text)
+            show_info("WB Книги: " .. text)
+        end,
+    })
+    if not ok then
+        os.remove(tmp_path)
+        show_info("Ошибка скачивания:\n" .. tostring(info), 12)
+        return
+    end
+
+    local final_path = folder .. "/"
+        .. WBBooksContent.safe_filename(info.title) .. ".epub"
+    os.remove(final_path)
+    os.rename(tmp_path, final_path)
+    s:saveSetting("last_book", final_path)
+    s:saveSetting("last_title", info.title)
+    s:flush()
+
+    local summary = string.format(
+        "Книга скачана: %s\nГлав: %d. Иллюстраций: %d. Размер: %d КБ.%s\n\nОткрыть её сейчас?",
+        info.title, info.chapters, info.images,
+        math.ceil(info.size / 1024),
+        #info.skipped > 0
+            and ("\nПропущено файлов (иллюстрации): " .. #info.skipped) or "")
+    UIM:show(ConfirmBox:new{
+        text = summary,
+        ok_text = "Да",
+        cancel_text = "Нет",
+        ok_callback = function()
+            -- книга открывается системной читалкой (inkview OpenBook)
+            local ok_open, err = pcall(ReaderUI.showReader, ReaderUI, final_path)
+            if not ok_open then
+                show_info("Не удалось открыть файл:\n" .. tostring(err)
+                    .. "\n\nФайл: " .. final_path, 12)
+            end
+        end,
+    })
+end
+
+-- Скачивание из карточки: content_path из уже имеющегося объекта книги,
+-- иначе добираем короткую карточку; фрагмент — по sample-пути.
+local function card_download(s, client, book, want_sample)
+    show_info("Ищем путь публикации…")
+    local content_path = want_sample
+        and WBBooksContent.sample_path_from_card(book)
+        or WBBooksContent.content_path_from_card(book)
+    if not content_path then
+        local resp = client:books_short(tostring(book.id or ""), 1, 5, 0)
+        for _, short in ipairs(resp.ok and resp.data or {}) do
+            if tostring(short.id or "") == tostring(book.id or "") then
+                content_path = want_sample
+                    and WBBooksContent.sample_path_from_card(short)
+                    or WBBooksContent.content_path_from_card(short)
+                if content_path then break end
+            end
+        end
+    end
+    if not content_path then
+        show_info(want_sample
+            and "У книги нет фрагмента (sample) в карточке."
+            or "Путь публикации не найден в карточке (files.parsed/sample) "
+                .. "— книга, возможно, не в доступе аккаунта.", 12)
+        return
+    end
+    M.download_book_online(s, client, content_path)
+end
+
+-- «Скачать по ссылке…»: адрес страницы книги (/ebook/{id}/…, /book/{id})
+-- или сам id → короткая карточка → путь публикации → скачивание.
+function M.download_by_id_flow(s, client)
+    local dialog
+    dialog = InputDialog:new{
+        title = "Скачивание книги WB Книги",
+        input = "",
+        input_hint = "books.wildberries.ru/ebook/{id}/… или {id}",
+        description = "Вставьте адрес страницы книги (…/ebook/{id}/название) "
+            .. "или id — короткий код из букв и цифр.",
+        buttons = { {
+            {
+                text = "Отмена",
+                callback = function() UIM:close(dialog) end,
+            },
+            {
+                text = "Скачать",
+                callback = function()
+                    local value = (dialog:getInputText() or "")
+                        :gsub("^%s*(.-)%s*$", "%1")
+                    UIM:close(dialog)
+                    local book_id = WBBooksContent.parse_book_id(value)
+                    if not book_id then
+                        show_info("Не удалось распознать id книги.\n"
+                            .. "Пример: books.wildberries.ru/ebook/QZIlhwx4xp/…", 8)
+                        return
+                    end
+                    show_info("Ищем путь публикации…")
+                    local path, err = resolve_content_path(client, book_id)
+                    if not path then
+                        show_info("Путь публикации не найден:\n"
+                            .. tostring(err), 12)
+                        return
+                    end
+                    M.download_book_online(s, client, path)
+                end,
+            },
+        } },
+    }
+    UIM:show(dialog)
+    dialog:onShowKeyboard()
 end
 
 -- ------------------------------------------------------------------
@@ -238,9 +403,23 @@ local function book_card(s, client, book)
         end,
     }
 
+    -- скачивание: ридер-контур (HAR 2026-12-20) — публикация → EPUB
     items[#items + 1] = {
-        text_block = "Покупка и чтение — на сайте books.wildberries.ru: "
-            .. "контур скачивания этим исследованием не покрывался."
+        text = "Скачать книгу (EPUB)…",
+        callback = function()
+            card_download(s, client, book, false)
+        end,
+    }
+    items[#items + 1] = {
+        text = "Скачать фрагмент (проба)…",
+        callback = function()
+            card_download(s, client, book, true)
+        end,
+    }
+    items[#items + 1] = {
+        text_block = "Чтение и покупка — на сайте books.wildberries.ru; "
+            .. "файл собирается из публикации ридера и открывается "
+            .. "системной читалкой.",
     }
     items[#items + 1] = {
         text = "← Назад",
@@ -436,6 +615,14 @@ function M.show(o)
         text = "Мои книги…",
         callback = function()
             online_flow(s, function(client) M.my_books_flow(s, client) end)
+        end,
+    }
+    items[#items + 1] = {
+        text = "Скачать книгу по ссылке/id…",
+        callback = function()
+            online_flow(s, function(client)
+                M.download_by_id_flow(s, client)
+            end)
         end,
     }
     items[#items + 1] = {

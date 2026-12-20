@@ -13,7 +13,7 @@
 |---|---|---|
 | Яндекс Книги (REST v5, мобильный шлюз) | `lua/modules/yandex_books/YandexBooksRest.lua`, `yb_mobile_ops.lua` (тела байт-в-байт), методы `gql_mobile` в `YandexBooksGraphQL.lua` | «Витрины (главная сайта)», «Похожие и в серии» в карточке, REST-фолбэк карточки |
 | ЛитРес (foundation JSON API) | `lua/modules/litres/LitresClient.lua` | модуль «ЛитРес»: поиск, жанры, ленты, подборки, карточка, скачивание |
-| WB Книги (шлюз /api/wb-api) | `lua/modules/wb_books/WBBooksClient.lua` | модуль «WB Книги»: поиск, витрины, «Мои книги» |
+| WB Книги (шлюз /api/wb-api + ридер) | `lua/modules/wb_books/WBBooksClient.lua`, ридер — `WBBooksContent.lua` | модуль «WB Книги»: поиск, витрины, «Мои книги», скачивание EPUB |
 
 ## Яндекс Книги
 
@@ -121,29 +121,48 @@ PocketBook webp не декодирует — приложение вендор�
 `platform_type` — ТОЛЬКО ЦЕЛОЕ (ALL=0, MOBILE=1, WEB=2, IOS=3, ANDROID=4);
 строка "WEB" даёт `bad_request: strconv.Atoi`.
 
-### Ридер-контур WB Книг (разведка 2026-12-20, чтение ещё НЕ реализовано)
+### Ридер-контур WB Книг (реализовано; HAR сессии чтения 2026-12-20)
 
-Веб-ридер books.wildberries.ru/reader — **EPUB.js** поверх file-storage,
-тот же паттерн, что у Яндекс Книг (OPF-публикация + файлы глав, из которых
-можно собрать EPUB у себя):
+Веб-ридер — EPUB.js поверх file-storage; публикация отдаётся ПО ФАЙЛАМ и
+собирается в EPUB тем же конвейером, что у Яндекс Книг
+(yb_opf.parse → ресурсы → yb_zip.build). Реализация:
+`lua/modules/wb_books/WBBooksContent.lua`; в меню — «Скачать книгу
+(EPUB)…», «Скачать фрагмент (проба)…» (карточка), «Скачать книгу по
+ссылке/id…» (корень модуля).
 
-- фронт: Next.js, бандлы на `books-basket-01.wbbasket.ru/vol0/front-assets/…`;
-  в бандлах — epub.js, стори `BookReaderPage`/`BookReaderSettingsStore`;
-- файлы публикации — `POST https://file-storage.wb.ru/v2/content/book`
-  с телом `{"path": …}`; через антибот-домен работает и прокси
-  `POST https://books.wildberries.ru/api/file-storage/v2/content/book`;
-- первый запрос `{"path": contentPath}` возвращает JSON
-  `{toc, size, content, base_path}` — база публикации и пути к OPF/NCX;
-  дальше ресурсы постами `{"path": base_path + "/" + файл}` (responseType
-  blob). Семпл: `vol{N}/book/{id}/sample/...`; для полных книг префикс тот же
-  (`v2/content/book` — константа из фронтенда; семпл-вариант —
-  `v2/content/book/{id}/sample`);
-- **неизвестное**: формат `contentPath` для полной книги. Он выдаётся только
-  SSR-страницей /reader/{id}, а HTML-страницы держатся антиботом WBaaS за
-  JS-челленджем (токен x_wbaas_token привязан к IP/UA браузера; API-пути
-  при этом проходят с куками из экспорта). Для закрытия вопроса достаточно
-  HAR открытой страницы ридера из браузера — дальше собирается тот же
-  конвейер, что у Яндекс Книг (yb_opf.parse → fetch → EPUB).
+Факты из HAR (открытие ридера + перелистывание «Горя от ума»,
+QZIlhwx4xp):
+
+- контент-эндпоинт — САЙТОВЫЙ: `POST
+  https://books.wildberries.ru/api/v2/content/book`, тело `{"path": …}`;
+  куки сессии те же (антибот WBaaS), CSRF/Bearer нет. Гипотезы разведки
+  не подтвердились: ни `file-storage.wb.ru/v2/content/book`, ни прокси
+  `/api/file-storage/v2/content/book` браузер НЕ звал;
+- путь публикации приходит В КАРТОЧКЕ: `files.parsed` — полная книга
+  (`vol5/book/{id}/content.json`), `files.full` — цельный EPUB
+  (`vol{N}/book/{id}/{isbn}.epub`; ридером не запрашивался — не проверен),
+  sample-фрагмент — `vol{N}/book/{id}/sample/content.json` (в
+  short-карточках site-API — `meta.sample.path`; поля `files` в них НЕТ).
+  vol{N} — шард из ответа API, у книг одного листинга разный
+  (vol1/vol5/vol9). Приложение выводит путь полной книги из sample-пути
+  («/sample/content.json» → «/content.json») — соотношение подтверждено
+  на одной книге, при ошибке манифеста показывается сообщение;
+- манифест `{"path": …content.json}` → JSON `{toc, content, size,
+  base_path}`: toc/content — base64 NCX и OPF; base_path — префикс
+  ресурсов (`vol5/book/{id}/content`); `size` — карта размеров глав,
+  смысл которой неясен (числа не равны фактическим байтам, картинки не
+  перечислены) — не используется; container.xml сервер не отдаёт —
+  генерируем сами;
+- ресурсы — тем же POST: `{"path": base_path + "/" + href из манифеста
+  OPF}` (`cXXXXXXX.html`, `img/x.png`), ответ — сырой text/html или
+  image/png (у фронта — responseType blob). В семпле: 8 глав html,
+  2 иллюстрации PNG; meta[name=cover] в OPF нет — обложка книги является
+  первой страницей spine с картинкой из манифеста;
+- прогресс чтения: `GET /api/v1/acc/bookshelf/book/{id}/progress` →
+  `{"progress_data":{"cfi":"cXXXXXXX.html!/2/4/2/2"},"progress_percent"}`
+  — EPUB CFI; доступ к книге: `GET /api/v1/purchase/book/{id}` →
+  `{"book_purchased":…}` (это site-API, не шлюз wb-api). Приложение
+  прогресс WB пока не синхронизирует (позиция живёт в устройстве).
 
 ## Общие правила
 

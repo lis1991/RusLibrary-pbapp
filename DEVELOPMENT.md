@@ -75,7 +75,7 @@ PBSDK=<путь к SDK-B288> make package   # ruslibrary.zip
 
 ## Тесты
 
-- **Смоук** (на ПК, LuaJIT): `luajit tests/smoke_test.lua` — проверки клиента Author.Today, мостов к C-хосту, тулбара и карточек, клиентов Яндекс Книг (REST v5 + мобильные витрины), ЛитРес и WB Книг;
+- **Смоук** (на ПК, LuaJIT): `luajit tests/smoke_test.lua` — проверки клиента Author.Today, мостов к C-хосту, тулбара и карточек, клиентов Яндекс Книг (REST v5 + мобильные витрины), ЛитРес и WB Книг (включая ридер-контур: публикация → EPUB офлайн-моком);
 - **E2E обложек**: `luajit tests/at_covers_e2e.lua` — сквозная проверка на настоящих байтах обложки (`fixtures/at_cover_real.jpeg`);
 - **webp-поддержка Lua-слоя**: `luajit tests/webp_support_test.lua` — гейт `host.webp_to_png` (новый бинарь/старый), конвертация для FB2, приём webp-обложек карточками (`fixtures/tiny_real.webp`). Сам декод libwebp проверяется настольным прогоном C-части (обе ветки deflate — zlib и stored — сверены с PIL пиксель-в-пиксель);
 - `make desktop-check` — синтаксис C-хоста (включая `webp_conv.c`; без скачанной libwebp компилируется через `__has_include` с ручными объявлениями API).

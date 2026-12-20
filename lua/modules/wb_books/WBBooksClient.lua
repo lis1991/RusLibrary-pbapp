@@ -41,6 +41,12 @@ end
 local M = {
     SITE = "https://books.wildberries.ru",
     GATEWAY = "https://books.wildberries.ru/api/wb-api",
+    -- Ридер-контур (HAR сессии чтения 2026-12-20): публикация книги
+    -- отдаётся файлами через POST {"path": …} НА САЙТОВЫЙ эндпоинт
+    -- /api/v2/content/book — НЕ через шлюз /api/wb-api и не через
+    -- file-storage.wb.ru (вариант из бандлов фронта не проверялся).
+    -- Куки сессии те же (антибот WBaaS), CSRF/Bearer нет. См. WBBooksContent.lua.
+    CONTENT_ENDPOINT = "https://books.wildberries.ru/api/v2/content/book",
     BASKET_TMPL = "https://books-basket-%s.wbbasket.ru",
     -- UA должен совпадать с тем, при котором экспортированы куки
     USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -220,6 +226,24 @@ function M:postJSON(path, body_table)
         return { ok = false, error = "Некорректный ответ сервера: " .. tostring(derr) }
     end
     return { ok = true, data = decoded }
+end
+
+-- POST CONTENT_ENDPOINT {"path": …} — СЫРОЙ ответ: тело бывает не только
+-- JSON (манифест), но и text/html главы, image/png иллюстрации — decode
+-- на вызывающей стороне. Lua-строки 8-битные, бинарные тела проходят
+-- через ltn12.sink.table без порчи.
+function M:postContent(path_param)
+    local body = self.json.encode({ path = tostring(path_param or "") })
+    local result, resp_body = self:performRequest({
+        url = self.CONTENT_ENDPOINT,
+        method = "POST",
+        headers = self:base_headers({ ["Content-Type"] = "application/json" }),
+        body = body,
+    })
+    if not result.ok then
+        return { ok = false, status = result.status, error = antibot_guard(result) }
+    end
+    return { ok = true, body = resp_body or "", headers = result.headers }
 end
 
 -- ------------------------------------------------------------------
