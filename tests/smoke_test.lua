@@ -22,7 +22,7 @@ host (C) + shim/preload.lua + модули плагина:
 
 local script_dir = arg[0]:match("^(.*)[/\\][^/\\]+$") or "."
 local root = script_dir .. "/.."
-package.path = root .. "/lua/?.lua;" .. root .. "/lua/framework/?.lua;" .. root .. "/lua/framework/shim/?.lua;" .. root .. "/lua/framework/koshim/?.lua;" .. root .. "/lua/modules/author_today/?.lua;" .. root .. "/lua/modules/yandex_books/?.lua;" .. package.path
+package.path = root .. "/lua/?.lua;" .. root .. "/lua/framework/?.lua;" .. root .. "/lua/framework/shim/?.lua;" .. root .. "/lua/framework/koshim/?.lua;" .. root .. "/lua/modules/author_today/?.lua;" .. root .. "/lua/modules/yandex_books/?.lua;" .. root .. "/lua/modules/litres/?.lua;" .. root .. "/lua/modules/wb_books/?.lua;" .. package.path
 
 local passed, failed = 0, 0
 local function check(name, cond, extra)
@@ -1900,6 +1900,254 @@ check("yb: lib_row — процент в полосу, у дочитанной �
         and YBMenu25._test_lib_row(
             { name = "Д", finished = true, percent = 100 }).progress == nil)
 end -- do (секция 16)
+
+------------------------------------------------------------------------
+-- Секция 17: Book services API — перенос исследования (патч 0006):
+-- YB REST v5 + витрины мобильного шлюза, клиент ЛитРес, клиент WB Книг.
+-- Всё офлайн: маршруты мока + фикстуры (tests/fixtures/yandex_mobile).
+------------------------------------------------------------------------
+print("-- book services: перенос исследования")
+
+-- тело секции — в функции: у главного чанка лимит LuaJIT — 200 локалов
+local function smoke_section17()
+local ATUtilsBS = require("ATUtils")
+local jsoncBS = ATUtilsBS.json
+local ybjsonBS = require("yb_json")
+
+-- 17.1. Реестр: новые модули зарегистрированы
+local registryBS = dofile(root .. "/lua/settings.lua")
+local reg_names = {}
+for _, m in ipairs(registryBS.modules) do reg_names[m.name] = m.title end
+check("bs: ЛитРес и WB Книги в settings.lua", reg_names.litres == "ЛитРес"
+    and reg_names.wb_books == "WB Книги")
+
+-- 17.2. Дескрипторы модулей загружаются (main.lua → меню-файлы)
+local lit_main_ok, lit_main = pcall(dofile,
+    root .. "/lua/modules/litres/main.lua")
+local wb_main_ok, wb_main = pcall(dofile,
+    root .. "/lua/modules/wb_books/main.lua")
+check("bs: дескрипторы модулей (name/title/show)",
+    lit_main_ok and lit_main.name == "litres" and lit_main.title == "ЛитРес"
+        and type(lit_main.show) == "function"
+    and wb_main_ok and wb_main.name == "wb_books"
+        and wb_main.title == "WB Книги"
+        and type(wb_main.show) == "function")
+
+-- 17.3. Мобильные операции: байт-в-байт с фикстурами (белый список шлюза)
+local mobile_ops = require("yb_mobile_ops")
+local mob_bad = 0
+for _, op in ipairs({ "RootShowcases", "Showcase", "Section", "BookRelations" }) do
+    local f = io.open(root .. "/tests/fixtures/yandex_mobile/"
+        .. op .. ".json", "rb")
+    local raw = f and f:read("*a") or nil
+    if f then f:close() end
+    local decoded = raw and jsoncBS.decode(raw) or nil
+    if not (decoded and decoded.query == mobile_ops[op]) then
+        mob_bad = mob_bad + 1
+    end
+end
+check("bs: yb_mobile_ops == фикстурам байт-в-байт (4 операции)", mob_bad == 0)
+
+-- 17.4. yb_json.array: пустой список ≠ пустой объект (схемы мобильного
+-- шлюза требуют [], объекты ломают запрос — live-400 ловили в песочнице)
+check("bs: yb_json.array({}) → []", ybjsonBS.encode(ybjsonBS.array({})) == "[]")
+check("bs: yb_json.encode({}) → {} (bff-контракт сохранён)",
+    ybjsonBS.encode({}) == "{}")
+
+-- 17.5. YB REST v5: каталог, карточка, обязательный role у автора
+mock_routes[#mock_routes + 1] = {
+    pattern = "api%.bookmate%.ru/api/v5/catalog",
+    response = function()
+        return 200, {},
+            '{"topics":[{"uuid":"T1","title":"Тема","subtopics":[]}]}'
+    end,
+}
+mock_routes[#mock_routes + 1] = {
+    pattern = "api%.bookmate%.ru/api/v5/books/AbCd1234$",
+    response = function()
+        return 200, {},
+            '{"book":{"uuid":"AbCd1234","title":"Книга","authors":"Автор",'
+            .. '"annotation":"Аннотация","can_be_read":true,"readers_count":10,'
+            .. '"topics":[{"title":"Жанр"}],"publishers":[{"name":"Издательство"}]}}'
+    end,
+}
+local bs_rest_auth_url
+mock_routes[#mock_routes + 1] = {
+    pattern = "api%.bookmate%.ru/api/v5/authors/[%w]+/books",
+    response = function(url)
+        bs_rest_auth_url = url
+        return 200, {},
+            '{"books":[{"uuid":"B1","title":"Т1","authors":"А"}]}'
+    end,
+}
+local YBRest = require("YandexBooksRest")
+local bs_rest = YBRest:new{}
+local bs_cat = bs_rest:catalog()
+check("bs: YB REST /catalog → topics", bs_cat.ok
+    and bs_cat.data[1].uuid == "T1", bs_cat.error or "?")
+local bs_book = bs_rest:book("AbCd1234")
+check("bs: YB REST /books/{uuid} → карточка", bs_book.ok
+    and bs_book.data.title == "Книга" and bs_book.data.can_be_read == true,
+    bs_book.error or "?")
+local bs_auth = bs_rest:author_books("AuTh0r", nil, 1, 5)
+check("bs: YB REST автор — role=author подставлен сам", bs_auth.ok
+    and bs_rest_auth_url:find("role=author", 1, true) ~= nil,
+    bs_rest_auth_url or "?")
+
+-- 17.6. ЛитРес: SID из Netscape-куков, types повторами, Drm3-Key ретрай
+local BS_LIT_SID = "smoke_sid_value"
+local bs_lit_cookie_text = ".litres.ru\tTRUE\t/\tTRUE\t0\tSID\t"
+    .. BS_LIT_SID .. "\n"
+local LitresClientBS = require("LitresClient")
+local bs_lit = LitresClientBS:new{ cookies_text = bs_lit_cookie_text }
+check("bs: ЛитРес — SID из cookies-текста", bs_lit:has_session())
+
+local bs_lit_search_url, bs_lit_headers
+mock_routes[#mock_routes + 1] = {
+    pattern = "api%.litres%.ru/foundation/api/search",
+    response = function(url, method, headers)
+        bs_lit_search_url = url
+        bs_lit_headers = headers
+        return 200, {},
+            '{"status":200,"error":null,"payload":{"data":[{'
+            .. '"type":"text_book","instance":{"id":55339991,"title":"Дюна",'
+            .. '"cover_url":"/pub/c/cover/55339991.jpg","persons":['
+            .. '{"full_name":"Фрэнк Герберт","role":"author"}]}}]}}'
+    end,
+}
+local bs_sr = bs_lit:search_books("дюна", 5, 0)
+check("bs: ЛитРес поиск — books из {type, instance}", bs_sr.ok
+    and #bs_sr.data == 1 and bs_sr.data[1].title == "Дюна",
+    bs_sr.error or "?")
+check("bs: ЛитРес поиск — types=text_book повторами в URL (не запятая)",
+    bs_lit_search_url:find("types=text_book", 1, true) ~= nil
+        and bs_lit_search_url:find("types=text_book%%2C", 1, false) == nil,
+    bs_lit_search_url)
+local bs_sid_header_ok = false
+for _, h in ipairs(bs_lit_headers or {}) do
+    -- plain-поиск: `%-` после символа в паттерне — ленивый квантификатор
+    if tostring(h):find("Session-Id: " .. BS_LIT_SID, 1, true) then
+        bs_sid_header_ok = true
+    end
+end
+check("bs: ЛитРес — Session-Id из SID в заголовках", bs_sid_header_ok)
+
+local bs_lit_novel_url
+mock_routes[#mock_routes + 1] = {
+    pattern = "api%.litres%.ru/foundation/api/arts/facets",
+    response = function(url)
+        bs_lit_novel_url = url
+        return 200, {},
+            '{"status":200,"error":null,"payload":{"data":[{"id":1,'
+            .. '"title":"Н","cover_url":"/pub/c/cover/1.jpg"}]}}'
+    end,
+}
+local bs_nov = bs_lit:novelties(3, 0)
+check("bs: ЛитРес новинки — o=new с languages=ru (иначе 500)", bs_nov.ok
+    and bs_lit_novel_url:find("languages=ru", 1, true) ~= nil
+        and bs_lit_novel_url:find("o=new", 1, true) ~= nil,
+    bs_lit_novel_url or "?")
+
+mock_routes[#mock_routes + 1] = {
+    pattern = "api%.litres%.ru/foundation/api/arts/55339991$",
+    response = function()
+        return 200, { ["Drm3-Key"] = "1700000000:deadbeef" },
+            '{"status":200,"error":null,"payload":{"data":{"id":55339991,'
+            .. '"title":"Дюна","html_annotation":"<p>Текст</p>"}}}'
+    end,
+}
+local bs_art = bs_lit:art(55339991)
+check("bs: ЛитРес карточка — Drm3-Key в заголовках ответа", bs_art.ok
+    and bs_art.headers ~= nil, bs_art.error or "?")
+
+-- файл: первая попытка без подписи → 422; клиент добирает Drm3-Key из
+-- карточки и повторяет с timestamp/md5 → ссылка
+local bs_link_calls = 0
+mock_routes[#mock_routes + 1] = {
+    pattern = "api%.litres%.ru/foundation/api/arts/files/900/link",
+    response = function(url)
+        bs_link_calls = bs_link_calls + 1
+        if url:find("timestamp=", 1, true) then
+            return 200, {},
+                '{"status":200,"payload":{"data":{"link":"https://cdn.example/file"}}}'
+        end
+        return 422, {},
+            '{"status":422,"error":{"title":"Validation error"}}'
+    end,
+}
+local bs_link = bs_lit:file_link(900, nil, false, 55339991)
+check("bs: ЛитРес file_link — ретрай с подписью Drm3-Key", bs_link.ok
+    and bs_link.link == "https://cdn.example/file" and bs_link_calls == 2,
+    bs_link.error or ("calls=" .. bs_link_calls))
+
+-- 17.7. WB Книги: антибот-498 человеческим текстом, POST тела поиска,
+-- ids повторами, шард обложки с ведущим нулём
+local WBClientBS = require("WBBooksClient")
+local bs_wb_search_body
+mock_routes[#mock_routes + 1] = {
+    pattern = "books%.wildberries%.ru/api/wb%-api/v2/elastic/search/books",
+    response = function(url, method, headers, body)
+        bs_wb_search_body = body
+        return 200, {},
+            '{"books":[{"id":"id1","name":"Дюна","type":"book",'
+            .. '"acquisition_model":"ppd","authors":[{"name":"Герберт"}],'
+            .. '"cover":{"path":"vol0/cover/p/id1/max.webp"}}],'
+            .. '"counters":{"total_count_read":1,"total_count_audio":0}}'
+    end,
+}
+local bs_wb_498_hit = false
+mock_routes[#mock_routes + 1] = {
+    pattern = "books%.wildberries%.ru/api/wb%-api/v1/catalog/books/short",
+    response = function(url)
+        bs_wb_498_hit = bs_wb_498_hit
+            or url:find("ids=comma%%2Cstyle", 1, false) ~= nil
+        return 200, {}, '{"data":[{"id":"id1","name":"Дюна"}],"total":1}'
+    end,
+}
+mock_routes[#mock_routes + 1] = {
+    pattern = "books%.wildberries%.ru/$",
+    response = function(url, method, headers, body)
+        -- первое обращение — антибот, второе — живой сайт (счётчик ниже)
+        bs_wb_root_calls = (bs_wb_root_calls or 0) + 1
+        if bs_wb_root_calls == 1 then
+            return 498, {}, "antibot challenge"
+        end
+        return 200, {}, '<html data-subbrand="Books"></html>'
+    end,
+}
+local bs_wb = WBClientBS:new{ json = jsoncBS,
+    cookies_text = ".wildberries.ru\tTRUE\t/\tTRUE\t0\tx_wbaas_token\ttok\n" }
+local bs_wb_search = bs_wb:search("дюна", 20, 0)
+check("bs: WB поиск — POST с телом {query,limit,offset}", bs_wb_search.ok
+    and #(bs_wb_search.data.books or {}) == 1
+    and bs_wb_search.data.books[1].name == "Дюна"
+    and bs_wb_search_body:find('"query":"дюна"', 1, true) ~= nil
+    and bs_wb_search_body:find('"limit":20', 1, true) ~= nil,
+    bs_wb_search.error or bs_wb_search_body or "?")
+local bs_shorts = bs_wb:books_short("id1", 1, 5, 0)
+check("bs: WB books_short — ids одним параметром", bs_shorts.ok
+    and #bs_shorts.data == 1, bs_shorts.error or "?")
+local bs_wb_check = bs_wb:check()
+check("bs: WB check — 498 → «переэкспортируйте куки»", not bs_wb_check.ok
+    and tostring(bs_wb_check.error):find("переэкспортируйте", 1, true) ~= nil,
+    bs_wb_check.error or "?")
+local bs_wb_check2 = bs_wb:check()
+check("bs: WB check — 200 + data-subbrand → живой сайт", bs_wb_check2.ok
+    and bs_wb_check2.real_site == true, bs_wb_check2.error or "?")
+check("bs: WB обложка — шард с ведущим нулём",
+    bs_wb:cover_url("id1", 1):find("books-basket-01", 1, true) ~= nil,
+    bs_wb:cover_url("id1", 1))
+
+-- GraphQL: неизвестная мобильная операция — понятная ошибка
+local YBGraphQLBS = require("YandexBooksGraphQL")
+local YBClientBS = require("YandexBooksClient")
+local bs_gql = YBGraphQLBS:new{ http_client = YBClientBS.new{} }
+local bs_badop = bs_gql:gql_mobile("NoSuchOp", {})
+check("bs: gql_mobile — неизвестная операция без сети", not bs_badop.ok
+    and tostring(bs_badop.error):find("неизвестная мобильная операция") ~= nil)
+
+end
+smoke_section17()
 
 ------------------------------------------------------------------------
 

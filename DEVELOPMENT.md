@@ -22,7 +22,7 @@
 - `framework/pb_progress.lua` — мост прогресса чтения с системной базой PocketBook (позиция устройство ↔ сервер, правила арбитража — в [SYNC_SPEC.md](SYNC_SPEC.md));
 - `framework/koshim/` — UI-слой KOReader, приспособленный к inkview-хосту (Menu, UIManager, диалоги, NetworkMgr). Сеть включается только здесь: модули вызывают `NetworkMgr:runWhenConnected`;
 - `framework/shim/` — заменители KOReader-модулей, которых в standalone-приложении нет (datastorage, DocSettings и т.д.);
-- `modules/<имя>/` — модули: Author.Today и Яндекс Книги.
+- `modules/<имя>/` — модули: Author.Today, Яндекс Книги, ЛитРес, WB Книги.
 
 Каждый модуль — папка со стартовым файлом `main.lua`, который возвращает дескриптор:
 
@@ -36,6 +36,11 @@ return {
 ```
 
 Новый модуль = папка с `main.lua` и одна строка в `modules` в `lua/settings.lua`. Остальной код приложения при этом не меняется.
+
+Справочник по API книжных сервисов (хосты, авторизация, грабли, что где
+реализовано) — [BOOK_SERVICES_API.md](BOOK_SERVICES_API.md). Там же —
+происхождение знаний: комплект исследования «Book services API»
+(2026-12-20) и карта сообщества and-vin/yandex-books-bookmate-api.
 
 ## Сборка
 
@@ -65,7 +70,7 @@ PBSDK=<путь к SDK-B288> make package   # ruslibrary.zip
 
 ## Тесты
 
-- **Смоук** (на ПК, LuaJIT): `luajit tests/smoke_test.lua` — проверки клиента Author.Today, мостов к C-хосту, тулбара и карточек;
+- **Смоук** (на ПК, LuaJIT): `luajit tests/smoke_test.lua` — проверки клиента Author.Today, мостов к C-хосту, тулбара и карточек, клиентов Яндекс Книг (REST v5 + мобильные витрины), ЛитРес и WB Книг;
 - **E2E обложек**: `luajit tests/at_covers_e2e.lua` — сквозная проверка на настоящих байтах обложки (`fixtures/at_cover_real.jpeg`);
 - `make desktop-check` — синтаксис C-хоста.
 
@@ -87,8 +92,13 @@ Lua-код не требует пересборки: скопируйте сод
 | `<data>/yandex_books/` | скачанные EPUB (настройка `download_folder` в `settings/yandex_books.lua`) |
 | `<data>/cookies.txt` → `cookies.imported` | вход Author.Today по cookie-файлу |
 | `<data>/yandex_books_cookies.txt` | вход Яндекс Книг |
+| `<data>/litres_cookies.txt` | вход ЛитРес по cookie-файлу (или логин/пароль → sid в settings) |
+| `<data>/litres/` | скачанные файлы ЛитРес |
+| `<data>/books_wildberries_cookies.txt` | вход WB Книг (антибот WBaaS) |
 | `<data>/settings/author_today.lua` | настройки модуля AT и шрифт (`font_name`, `font_size`) |
 | `<data>/settings/yandex_books.lua` | `cookies_path`, `download_folder`, `last_book`, `request_delay` |
+| `<data>/settings/litres.lua` | `sid`, `download_folder` |
+| `<data>/settings/wb_books.lua` | `cookies_path`, `user_agent` |
 | `<data>/ruslibrary.log` | общий журнал (C + Lua) |
 
 ## Структура репозитория
@@ -100,6 +110,7 @@ pocketbook_sync2sided.koplugin   плагин двустороннего син�
 tests/                    smoke_test.lua, at_covers_e2e.lua, fixtures/
 tools/                    вспомогательные скрипты
 SYNC_SPEC.md              спецификация синхронизации прогресса чтения
+BOOK_SERVICES_API.md      справочник API Яндекс Книг / ЛитРес / WB Книг
 ```
 
 ## Заметки о совместимости

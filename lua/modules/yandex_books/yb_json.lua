@@ -261,6 +261,12 @@ local function encode_string(s)
 end
 
 local function is_array(t)
+    -- Явный маркер массива: пустую Lua-таблицу нельзя отличить от пустого
+    -- объекта, а схемам GraphQL нужен именно массив (notificationFilters,
+    -- contentFilter в телах мобильного шлюза). yb_json.array({}) кодирует
+    -- такой список как [], без маркера — как {} (см. комментарий ниже).
+    local mt = getmetatable(t)
+    if mt and mt.__jsontype == "array" then return true end
     local i = 0
     for _ in pairs(t) do
         i = i + 1
@@ -318,6 +324,13 @@ function M.encode(value)
     local text, err = encode_value(value, 0)
     if text == nil then return nil, err end
     return text
+end
+
+-- Пустой массив в JSON: Lua-таблица {} без содержимого кодируется
+-- объектом (см. is_array), схема GraphQL ждёт список. Помеченная этой
+-- функцией таблица кодируется как [] даже пустой.
+function M.array(list)
+    return setmetatable(list or {}, { __jsontype = "array" })
 end
 
 return M

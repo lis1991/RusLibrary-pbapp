@@ -40,5 +40,9 @@ return {
           path = "modules/author_today" },
         { name = "yandex_books", title = "Яндекс Книги",
           path = "modules/yandex_books" },
+        { name = "litres", title = "ЛитРес",
+          path = "modules/litres" },
+        { name = "wb_books", title = "WB Книги",
+          path = "modules/wb_books" },
     },
 }

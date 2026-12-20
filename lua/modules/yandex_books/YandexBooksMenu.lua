@@ -80,9 +80,11 @@ local CenterContainer = require("koshim.container").centercontainer
 local Client = require("YandexBooksClient")
 local GraphQL = require("YandexBooksGraphQL")
 local Catalog = require("YandexBooksCatalog")
+local Rest = require("YandexBooksRest")
 local Covers = require("yb_covers")
+local ybssr = require("yb_ssr")
 
-local M = { VERSION = "2.4.0" }
+local M = { VERSION = "2.5.0" }
 
 -- ------------------------------------------------------------------
 -- Настройки и клиенты
@@ -130,7 +132,10 @@ local function open_all(s)
     if not client then return nil, nil, cerr end
     local gql = GraphQL:new{ http_client = client }
     local cat = Catalog:new{ http_client = client }
-    return client, { gql = gql, cat = cat }, nil
+    -- REST v5 (анонимный каталог без cookies) — карточка книги, витрины:
+    -- см. YandexBooksRest.lua и BOOK_SERVICES_API.md
+    local rest = Rest:new{}
+    return client, { gql = gql, cat = cat, rest = rest }, nil
 end
 
 local function show_info(text, timeout)
@@ -655,13 +660,71 @@ local function push_tag_rows(add_row, tags)
     end
 end
 
+--[[ Карточка REST v5 (YandexBooksRest:book/audiobook) → поля экрана
+«О книге»: у SSR-парсера и REST разные формы (title vs name, темы —
+объекты, серии — series_list). Проверено живьём 2026-12-20 (см.
+BOOK_SERVICES_API.md); отсутствующее поле остаётся nil — экран честно
+пропустит строку. Нужен как запасной источник: SSR-страница аудио-uuid —
+SPA-заглушка, а REST отвечает JSON и для аудио. ]]
+local function rest_card_to_info(card)
+    local topics = {}
+    for _, t in ipairs(type(card.topics) == "table" and card.topics or {}) do
+        if type(t) == "table" and t.title then topics[#topics + 1] = t.title end
+    end
+    local series, series_count
+    local series_list = type(card.series_list) == "table" and card.series_list or {}
+    if type(series_list[1]) == "table" then
+        series = series_list[1].title or series_list[1].name
+        series_count = series_list[1].parts_count
+    end
+    local publishers = type(card.publishers) == "table" and card.publishers or {}
+    local narrators = {}
+    for _, n in ipairs(type(card.narrators) == "table" and card.narrators or {}) do
+        if type(n) == "table" and n.name then narrators[#narrators + 1] = n.name end
+    end
+    local authors = card.authors
+    if type(authors) == "table" then
+        local names = {}
+        for _, a in ipairs(authors) do
+            names[#names + 1] = (type(a) == "table" and a.name or tostring(a))
+        end
+        authors = table.concat(names, ", ")
+    end
+    local author_uuid
+    local ao = type(card.authors_objects) == "table" and card.authors_objects or {}
+    if type(ao[1]) == "table" and ao[1].uuid then author_uuid = ao[1].uuid end
+    local available
+    if card.can_be_read ~= nil then available = card.can_be_read == true end
+    return {
+        name = card.title or card.name,
+        authors = authors,
+        author_uuid = author_uuid,
+        narrators = #narrators > 0 and table.concat(narrators, ", ") or nil,
+        annotation = card.annotation,
+        editor_annotation = card.editor_annotation,
+        topics = topics,
+        series = series,
+        series_count = series_count,
+        in_series = {},
+        publisher = type(publishers[1]) == "table" and publishers[1].name or nil,
+        language = card.language,
+        age = type(card.age_restriction) == "table"
+            and (card.age_restriction.name or card.age_restriction.value)
+            or card.age_restriction,
+        pages = card.paper_pages,
+        readers = card.readers_count,
+        available = available,
+    }
+end
+
 --[[
 book_card(s, ctx, brief) — экран «Подробнее о книге». brief — то, что было
 известно из списка ({uuid|init_uuid, name, authors, narrators, kind,
 in_library, available}; unavailable/available=false — «Мои книги» сказали,
 что книга недоступна аккаунту, это главнее публичной страницы). Данные
 карточки: ctx.cat:book(uuid) — публичная SSR-страница /books/{uuid}; без
-ответа (аудио/комикс-uuid, изменённый формат) экран строится из brief.
+ответа (аудио/комикс-uuid, изменённый формат) — REST v5 (анонимно,
+YandexBooksRest); без REST — экран строится из brief.
 
 Контракт koshim/menu.lua на этом экране:
   - { text_block = … } — ВЕСЬ некликабельный контент (шапка, факты,
@@ -685,6 +748,18 @@ function M.book_card(s, ctx, brief)
 
     show_info("Загружаем карточку книги…")
     local info, ierr = ctx.cat:book(uuid)
+    if not info and ctx.rest then
+        -- REST v5 — запасной источник карточки (аудио-uuid SSR не отдаёт)
+        local rest_resp = (brief.kind == "AudioBook")
+            and ctx.rest:audiobook(uuid) or ctx.rest:book(uuid)
+        if rest_resp.ok and type(rest_resp.data) == "table" then
+            info = rest_card_to_info(rest_resp.data)
+            info.uuid = info.uuid or uuid
+            info.init_uuid = info.init_uuid or uuid
+            info.kind = brief.kind
+            info.load_error = nil
+        end
+    end
     if not info then
         info = {
             name = brief.name,
@@ -809,6 +884,16 @@ function M.book_card(s, ctx, brief)
                     brief_row,
                     function(book) M.book_card(s, ctx, book) end,
                     nil, { sorters = BRIEF_SORTERS, sort_key = "series", covers = true })
+            end,
+        }
+    end
+    if ctx.gql then
+        -- Похожие и продолжение серии (BookRelations, мобильный шлюз —
+        -- анонимно; REST-пути рекомендаций не существует)
+        items[#items + 1] = {
+            text = "Похожие и в серии…",
+            callback = function()
+                M.related_flow(s, ctx, info.name, uuid)
             end,
         }
     end
@@ -972,6 +1057,140 @@ function M.section_flow(s, ctx, sec, cursor)
         brief_row,
         function(brief) pick_found_item(s, ctx, brief) end,
         extras, { sorters = BRIEF_SORTERS, sort_key = "section", covers = true })
+end
+
+-- ------------------------------------------------------------------
+-- Витрины главной (мобильный шлюз, анонимно; Book services API 2026-12-20)
+-- ------------------------------------------------------------------
+
+-- Раздел витрины: у SimpleSection/TopSection/FeaturedSection первая
+-- страница книг ВШИТА в ответ Showcase (sec.items.page) — показываем её
+-- без второго запроса; «Ещё…» добирает операцией Section с курсором
+-- раздела (у FeaturedSection / Secion дальше пусто — «Ещё» тогда просто
+-- ничего не добавит). У секций без вшитых книг список берём запросом.
+function M.showcase_section_flow(s, ctx, sec)
+    local briefs = {}
+    local embedded = type(sec.items) == "table" and sec.items.page or {}
+    for _, item in ipairs(embedded) do
+        local brief = ybssr.book_brief(item)
+        if brief then briefs[#briefs + 1] = brief end
+    end
+    local extras = {}
+    if type(sec.items) == "table" and sec.items.cursor
+        and sec.items.cursor ~= "" then
+        extras[#extras + 1] = {
+            text = "Ещё…",
+            callback = function()
+                M.section_more(s, ctx, sec, sec.items.cursor)
+            end,
+        }
+    end
+    if #briefs == 0 then
+        show_info("Загружаем раздел…")
+        local resp = ctx.gql:section(sec.uuid)
+        if not resp.ok or #resp.items == 0 then
+            show_info("Раздел пуст или недоступен:\n"
+                .. tostring(resp.error or "книг нет"), 10)
+            return
+        end
+        if resp.cursor and resp.cursor ~= "" then
+            extras[#extras + 1] = {
+                text = "Ещё…",
+                callback = function()
+                    M.section_more(s, ctx, sec, resp.cursor)
+                end,
+            }
+        end
+        briefs = resp.items
+    end
+    show_list("Раздел: " .. tostring(sec.name or "?"), briefs, brief_row,
+        function(brief) pick_found_item(s, ctx, brief) end,
+        extras, { sorters = BRIEF_SORTERS, sort_key = "showcase", covers = true })
+end
+
+-- «Ещё» в разделе витрины (курсор секции — непрозрачная строка).
+function M.section_more(s, ctx, sec, cursor)
+    show_info("Загружаем ещё…")
+    local resp = ctx.gql:section(sec.uuid, cursor)
+    if not resp.ok or #resp.items == 0 then
+        show_info("Дальше ничего нет.", 8)
+        return
+    end
+    local extras = {}
+    if resp.cursor and resp.cursor ~= "" then
+        extras[#extras + 1] = {
+            text = "Ещё…",
+            callback = function() M.section_more(s, ctx, sec, resp.cursor) end,
+        }
+    end
+    show_list("Раздел: " .. tostring(sec.name or "?") .. " (дальше)",
+        resp.items, brief_row,
+        function(brief) pick_found_item(s, ctx, brief) end,
+        extras, { sorters = BRIEF_SORTERS, sort_key = "showcase", covers = true })
+end
+
+-- Корневые витрины главной: RootShowcases → Showcase (разделы с вшитыми
+-- первыми страницами). Показываю список витрин, если их несколько.
+function M.showcases_flow(s, ctx)
+    show_info("Загружаем витрины…")
+    local roots = ctx.gql:root_showcases()
+    if not roots.ok or #roots.items == 0 then
+        show_info("Ошибка витрин:\n" .. tostring(roots.error or "пусто"), 12)
+        return
+    end
+    local function open_showcase(sh)
+        show_info("Открываем «" .. tostring(sh.name or "?") .. "»…")
+        local resp = ctx.gql:showcase(sh.uuid)
+        if not resp.ok or #resp.items == 0 then
+            show_info("Разделов не получено:\n"
+                .. tostring(resp.error or "пусто"), 12)
+            return
+        end
+        show_list("Витрина: " .. tostring(resp.name or sh.name or "?"),
+            resp.items,
+            function(sec)
+                local embedded = type(sec.items) == "table"
+                    and #sec.items.page or 0
+                local label = sec.name or sec.uuid or "?"
+                if embedded > 0 then
+                    label = label .. "  ·  книг: " .. embedded
+                end
+                return label
+            end,
+            function(sec) M.showcase_section_flow(s, ctx, sec) end,
+            nil, nil)
+    end
+    if #roots.items == 1 then
+        open_showcase(roots.items[1])
+        return
+    end
+    show_list("Витрины Яндекс Книг", roots.items,
+        function(sh) return sh.name or sh.uuid end,
+        function(sh) open_showcase(sh) end,
+        nil, nil)
+end
+
+-- Похожие книги и продолжение серии (BookRelations мобильного шлюза,
+-- анонимно): элементы той же формы {__typename, book}, что и в поиске —
+-- брифы строятся общим book_brief. «В серии» идёт первым блоком.
+function M.related_flow(s, ctx, name, uuid)
+    show_info("Ищем похожие книги…")
+    local resp = ctx.gql:book_relations(uuid)
+    if not resp.ok then
+        show_info("Ошибка похожих:\n" .. tostring(resp.error), 12)
+        return
+    end
+    local entries = {}
+    for _, brief in ipairs(resp.in_series) do entries[#entries + 1] = brief end
+    for _, brief in ipairs(resp.recommendations) do entries[#entries + 1] = brief end
+    if #entries == 0 then
+        show_info("Сервер не вернул похожих книг для «"
+            .. tostring(name or "?") .. "».", 8)
+        return
+    end
+    show_list("Похожие: " .. tostring(name or "?"), entries, brief_row,
+        function(brief) pick_found_item(s, ctx, brief) end,
+        nil, { sorters = BRIEF_SORTERS, sort_key = "related", covers = true })
 end
 
 -- ------------------------------------------------------------------
@@ -1162,6 +1381,12 @@ function M.show(o)
         text = "Каталог…",
         callback = function()
             online_flow(s, function(ctx) M.catalog_flow(s, ctx) end)
+        end,
+    }
+    items[#items + 1] = {
+        text = "Витрины (главная сайта)…",
+        callback = function()
+            online_flow(s, function(ctx) M.showcases_flow(s, ctx) end)
         end,
     }
     items[#items + 1] = {

@@ -32,14 +32,23 @@ YandexBooksGraphQL.lua — GraphQL-клиент Яндекс Книг (фаза 
                            число! передаётся обратно как есть); в HAR от
                            2026-12-15 был числом "40" — модуль не зависит
                            от формата. Конец списка — cursor == "".
+  МОБИЛЬНЫЙ ШЛЮЗ (api-gateway.bookmate.yandex.net/graphql, анонимно;
+  источники — комплект «Book services API» 2026-12-20, тела —
+  yb_mobile_ops.lua байт-в-байт, грабли — BOOK_SERVICES_API.md):
+  :root_showcases()      — витрины главной: rootShowcases.children[]
+  :showcase(uuid, cursor)— разделы витрины + вшитые первые страницы книг
+  :section(uuid, cursor) — книги раздела (SimpleSection/Top/…)
+  :book_relations(uuid)  — inSeries + recommendations карточки книги
 
-Каталог и «Мои авторы» через GraphQL недоступны (эти операции сайт
-шлёт только с сервера) — их берут из SSR-страниц (yb_ssr.lua).
+Каталог и «Мои авторы» через веб-GraphQL недоступны (эти операции сайт
+шлёт только с сервера) — их берут из SSR-страниц (yb_ssr.lua) и из
+REST v5 (YandexBooksRest.lua, анонимно).
 ]]
 local ybjson = require("yb_json")
 local ybcookies = require("yb_cookies")
 local ops = require("yb_ops")
 local ybssr = require("yb_ssr")
+local mobile_ops_ok, mobile_ops = pcall(require, "yb_mobile_ops")
 
 local ATUtils_ok, ATUtils = pcall(require, "ATUtils")
 local logger = ATUtils_ok and ATUtils.logger or nil
@@ -49,6 +58,10 @@ local M = {
     P_BFF = "https://books.yandex.ru/node-api/bff-graphql-api/",
     P_PROXY = "https://books.yandex.ru/graphql-proxy",
     ORIGIN = "https://books.yandex.ru",
+    -- Мобильный шлюз (анонимные витрины/связи книги; отдельный белый
+    -- список тел — yb_mobile_ops.lua; ошибкам места в HTTP-статусе нет:
+    -- они приходят полями errors внутри HTTP 200).
+    MOBILE_GATEWAY = "https://api-gateway.bookmate.yandex.net/graphql",
     APOLLO_EXT = { clientLibrary = { name = "@apollo/client", version = "4.0.12" } },
 }
 M.__index = M
@@ -282,6 +295,187 @@ function M:library(user_login, params)
     end
     return { ok = true, items = items, cursor = books.cursor,
              raw = books }
+end
+
+-- ------------------------------------------------------------------
+-- Мобильный шлюз: витрины и связи книги (анонимно, live 2026-12-20)
+-- ------------------------------------------------------------------
+-- POST https://api-gateway.bookmate.yandex.net/graphql, тело
+-- {operationName, variables, query} БЕЗ extensions.clientLibrary —
+-- мобильному клиенту они не нужны (в отличие от p-graphql). Тексты
+-- query — байт-в-байт из yb_mobile_ops.lua; менять можно только
+-- variables. GraphQL-ошибки приходят внутри HTTP 200.
+
+function M:gql_mobile(op_name, variables)
+    if not mobile_ops_ok or not mobile_ops[op_name] then
+        return { ok = false, error = "неизвестная мобильная операция "
+            .. tostring(op_name) }
+    end
+    local payload = {
+        operationName = op_name,
+        variables = variables or {},
+        query = mobile_ops[op_name],
+    }
+    local body = ybjson.encode(payload)
+    if not body then
+        return { ok = false, error = "не удалось закодировать тело запроса" }
+    end
+    local result, resp_body = self.http:performRequest({
+        url = M.MOBILE_GATEWAY,
+        method = "POST",
+        headers = { ["Content-Type"] = "application/json" },
+        body = body,
+    })
+    if not result.ok then
+        local snippet = tostring(resp_body or ""):gsub("[\r\n\t]+", " "):sub(1, 200)
+        if logger and logger.err then
+            logger.err("YandexBooks:", "MobileGQL", op_name, "->",
+                tostring(result.status), snippet ~= "" and snippet or "(тела нет)")
+        end
+        return { ok = false, status = result.status,
+                 error = result.error
+                     or ("HTTP " .. tostring(result.status)
+                         .. (snippet ~= "" and (": " .. snippet) or "")) }
+    end
+    local decoded, derr = ybjson.decode(resp_body)
+    if decoded == nil then
+        return { ok = false, error = "некорректный JSON в ответе: " .. tostring(derr) }
+    end
+    if type(decoded.errors) == "table" and #decoded.errors > 0 then
+        local messages = {}
+        for i, e in ipairs(decoded.errors) do
+            messages[i] = type(e) == "table" and tostring(e.message) or tostring(e)
+        end
+        return { ok = false, status = result.status,
+                 error = "GraphQL: " .. table.concat(messages, "; ") }
+    end
+    if type(decoded.data) ~= "table" then
+        return { ok = false, error = "в ответе нет поля data" }
+    end
+    return { ok = true, data = decoded.data }
+end
+
+-- Шаг 1: корневые витрины главной → rootShowcases.children[] ({uuid, name}).
+function M:root_showcases()
+    local resp = self:gql_mobile("RootShowcases",
+        { rootShowcaseParamsInput =
+            { notificationFilters = ybjson.array({}) } })
+    if not resp.ok then return resp end
+    local rs = resp.data.rootShowcases
+    if type(rs) ~= "table" or type(rs.children) ~= "table" then
+        return { ok = false, error = "в ответе нет rootShowcases.children" }
+    end
+    return { ok = true, items = rs.children }
+end
+
+-- Шаг 2: разделы витрины. У SimpleSection/TopSection/FeaturedSection в
+-- ответ вшита первая страница книг (items.page) — её и показываем;
+-- cursor для «Ещё…» у каждой секции свой (items.cursor).
+function M:showcase(uuid, cursor)
+    local resp = self:gql_mobile("Showcase", {
+        showcaseParamsInput = {
+            uuid = tostring(uuid),
+            -- пустые списки в схеме обязательны; yb_json.array кодирует
+            -- пустую Lua-таблицу как [], иначе она уходит объектом {}
+            contentFilter = ybjson.array({}),
+            notificationFilters = ybjson.array({}),
+        },
+        showcaseItemsCursor = tostring(cursor or ""),
+        sectionItemsCursor = "",
+        includePurchaseOffer = false,
+    })
+    if not resp.ok then return resp end
+    local sh = resp.data.showcase
+    if type(sh) ~= "table" then
+        return { ok = false, error = "в ответе нет showcase" }
+    end
+    local sections = {}
+    local items = type(sh.items) == "table" and sh.items.page or {}
+    for _, sec in ipairs(items) do
+        if type(sec) == "table" and sec.uuid then
+            sections[#sections + 1] = sec
+        end
+    end
+    return { ok = true, name = sh.name, items = sections,
+             cursor = type(sh.items) == "table" and sh.items.cursor or nil }
+end
+
+-- Шаг 3: книги раздела → брифы yb_ssr.book_brief (элементы page имеют
+-- ту же форму {__typename=TextBook, book=…}, что и поисковая выдача).
+function M:section(uuid, cursor)
+    local resp = self:gql_mobile("Section", {
+        sectionParamsInput = {
+            uuid = tostring(uuid),
+            contentFilter = ybjson.array({}),
+        },
+        sectionItemsCursor = tostring(cursor or ""),
+        includePurchaseOffer = false,
+    })
+    if not resp.ok then return resp end
+    local sec = resp.data.section
+    if type(sec) ~= "table" then
+        return { ok = false, error = "в ответе нет section" }
+    end
+    -- элементы раздела лежат прямо в sec.items (inline-фрагменты GraphQL
+    -- сливаются в один объект: SimpleSection/Top/… {items:{page,cursor}})
+    local items, out_cursor
+    if type(sec.items) == "table" then
+        items = sec.items.page
+        out_cursor = sec.items.cursor
+    end
+    local briefs = {}
+    for _, item in ipairs(type(items) == "table" and items or {}) do
+        local brief = ybssr.book_brief(item)
+        if brief then briefs[#briefs + 1] = brief end
+    end
+    return { ok = true, name = sec.name, items = briefs, cursor = out_cursor }
+end
+
+-- Связи книги: inSeries.page + recommendations.page — та же форма
+-- {__typename, book}. Возвращает { ok, in_series=брифы,
+-- recommendations=брифы, cursors }.
+function M:book_relations(uuid, cursor)
+    local resp = self:gql_mobile("BookRelations", {
+        uuid = tostring(uuid),
+        cursor = tostring(cursor or ""),
+        step = 20,
+        seriesFromStart = true,
+        includeTextBook = true,
+        includeTextSerial = false,
+        includeAudiobook = false,
+        includeComicbook = false,
+        includeInSeries = true,
+        includeRecommendations = true,
+        includeVariants = false,
+    })
+    if not resp.ok then return resp end
+    local relations
+    for _, key in ipairs({ "textBook", "textSerial", "audioBook", "comicBook" }) do
+        local entry = resp.data[key]
+        if type(entry) == "table" and type(entry.book) == "table"
+            and type(entry.book.relations) == "table" then
+            relations = entry.book.relations
+            break
+        end
+    end
+    if not relations then
+        return { ok = false, error = "в ответе нет relations карточки книги" }
+    end
+    local function briefs(list)
+        local out = {}
+        for _, item in ipairs(type(list) == "table" and list.page or {}) do
+            local brief = ybssr.book_brief(item)
+            if brief then out[#out + 1] = brief end
+        end
+        return out
+    end
+    return {
+        ok = true,
+        in_series = briefs(relations.inSeries),
+        recommendations = briefs(relations.recommendations),
+        cursor = relations.recommendations
+            and relations.recommendations.cursor or nil,
+    }
 end
 
 return M
