@@ -66,6 +66,7 @@ end
 local requests_seen = {}
 -- журналы — объявлены ДО мок-хоста (замыкания ссылаются на локаль чанка)
 local image_log = {}
+local text_log = {}
 local mock_host = {
     http_request = function(url, method)
         requests_seen[#requests_seen + 1] = { url = url, method = method }
@@ -90,7 +91,11 @@ local mock_host = {
     set_font = function() end,
     set_font_file = function() return true end,
     font_height = function() return 24 end,
-    draw_text = function() end,
+    -- тулбар/карточки: координаты текста (проверки п.1-6, 9-11 ТЗ)
+    draw_text = function(x, y, w, h, text)
+        text_log[#text_log + 1] = { x = x, y = y, w = w, h = h,
+            text = tostring(text) }
+    end,
     text_height = function() return 24 end,
     update = function() end,
     update_done = function() end,
@@ -200,6 +205,41 @@ check("e2e: draw_image_data ВЫЗВАН с этими байтами (пикс�
 menu:paint() -- перерисовка той же страницы: сеть не дёргается (пул)
 check("e2e: повторная отрисовка страницы сеть не дёргает",
     #downloads_seen == downloads_after_show)
+
+-- Тулбар (п.1-6 ТЗ 2026-12-20): в списке AT — «← Выход» (лев. треть) +
+-- «Сортировка» (центр) + «Вид: …» (прав. треть, БЕЗ пояснений); зоны
+-- начинаются от y=0 (шапка и верхний статус продолжают кнопки);
+-- строк-дубликатов «← Назад»/«Закрыть Author.Today» в списке больше нет
+check("тулбар: выход/сортировка/вид одной полосой, зоны от y=0",
+    type(menu._toggle_zones) == "table" and #menu._toggle_zones == 3
+        and menu._toggle_zones[1].id == 4
+        and menu._toggle_zones[2].id == 6
+        and menu._toggle_zones[3].id == 5
+        and menu._toggle_zones[1].y0 == 0)
+local dup_rows_e2e = false
+for _, it in ipairs(menu.item_table) do
+    local t = tostring(it.text or "")
+    if t:find("← Назад", 1, true) or t:find("Закрыть Author.Today", 1, true) then
+        dup_rows_e2e = true
+    end
+end
+check("тулбар: строк-дубликатов «← Назад»/«Закрыть» в списке нет",
+    dup_rows_e2e == false)
+local seen_exit_e2e, seen_sort_e2e, seen_view_e2e = false, false, false
+for _, r in ipairs(text_log) do
+    if r.text == "← Выход" then seen_exit_e2e = true
+    elseif r.text == "Сортировка" then seen_sort_e2e = true
+    -- фикстура включает вид «cards»; главное — короткая подпись без пояснений
+    elseif r.text == "Вид: обложки" or r.text == "Вид: список" then
+        seen_view_e2e = true
+    end
+end
+local long_view_e2e = false
+for _, r in ipairs(text_log) do
+    if tostring(r.text):find("Нажмите", 1, true) then long_view_e2e = true end
+end
+check("тулбар: кнопки нарисованы, подпись вида без пояснений",
+    seen_exit_e2e and seen_sort_e2e and seen_view_e2e and not long_view_e2e)
 
 -- локальный запасной источник: книга без адреса, но СКАЧАННАЯ —
 -- cover.img уже лежит в кеше работы (регрессия 2026-12-19).

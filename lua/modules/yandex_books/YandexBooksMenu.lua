@@ -280,15 +280,14 @@ local function cards_enabled(s)
     return s:readSetting("view_mode") == "cards"
 end
 
--- Полоса-переключатель вида: одна строка, тап — переключил; после
+-- Полоса-переключатель вида: одна строка тулбара, подпись БЕЗ пояснений
+-- (п.4 ТЗ: «Вид: список»/«Вид: обложки»); тап — переключил; после
 -- переключения on_switch перерисовывает список (старый контейнер списка
 -- закрывает вызывающая сторона — см. show_list).
 local function view_toggle(s, on_switch)
     return {
         text = function()
-            return cards_enabled(s)
-                and "Вид: обложки — переключить на список"
-                or "Вид: список — переключить на обложки"
+            return cards_enabled(s) and "Вид: обложки" or "Вид: список"
         end,
         callback = function()
             s:saveSetting("view_mode", cards_enabled(s) and "list" or "cards")
@@ -303,9 +302,10 @@ end
 -- text_block тапы глотает (см. koshim/menu.lua handle_tap). Вынесено из
 -- show_list для экрана карточки книги, где пункты разнородные.
 -- opts.toggle — полоса-переключатель вида (koshim Menu: toggle);
--- opts.back — кнопка «← Назад» в левой трети той же полосы: закрывает
--- экран (UIM перерисует верх стека). Видна сразу, в отличие от пункта
--- «← Назад» в хвосте, до которого на длинном списке не долистать.
+-- opts.back — кнопка «← Выход» в левой трети тулбара: закрывает экран
+-- (UIM перерисует верх стека). Видна сразу, в отличие от пункта «← Назад»
+-- в хвосте, до которого на длинном списке не долистать.
+-- opts.sort — кнопка «Сортировка» в центре тулбара (koshim Menu: sort).
 -- opts.card_page_pool / opts.card_page_fetch — пул и докачка обложек
 -- вида-карточек (только оперативка; см. koshim/menu.lua).
 local function show_items(title, items, opts)
@@ -319,11 +319,12 @@ local function show_items(title, items, opts)
         is_popout = false,
         toggle = opts.toggle,
         back = opts.back and {
-            text = "← Назад",
+            text = "← Выход",
             callback = function()
                 if container then UIM:close(container) end
             end,
         } or nil,
+        sort = opts.sort,
         card_page_pool = opts.card_page_pool,
         card_page_fetch = opts.card_page_fetch,
     }
@@ -531,6 +532,9 @@ local function show_list(title, entries, row_of, on_pick, extra_items, opts)
                 render(list)
             end) or nil,
             back = true,
+            sort = sorters and { callback = function()
+                show_sort_screen()
+            end } or nil,
             card_page_pool = cover_pool,
             card_page_fetch = as_cards and cover_fetch or nil,
         })

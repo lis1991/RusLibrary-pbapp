@@ -189,6 +189,11 @@ mock_host = {
     font_height = function() return 24 end,
     draw_text = function(x, y, w, h, text)
         mock_state.draw_text_log[#mock_state.draw_text_log + 1] = tostring(text)
+        -- координаты отдельно (п.6-11 ТЗ 2026-12-20: геометрия тулбара,
+        -- слоты нижней строки карточки, поджатие автора под название)
+        mock_state.draw_text_pos = mock_state.draw_text_pos or {}
+        mock_state.draw_text_pos[#mock_state.draw_text_pos + 1] =
+            { x = x, y = y, w = w, h = h, text = tostring(text) }
     end,
     text_height = function() return 24 end,
     update = function(mode) update_log[#update_log + 1] = mode or "full" end,
@@ -832,11 +837,41 @@ local mt25 = MenuCards:new{ title = "Т", item_table = {
         { text = "К", card = { cover_id = "k1" }, callback = function() end } },
     toggle = { text = "Вид: список", callback = function() toggled25 = true end } }
 mt25:paint()
-check("menu: полоса-переключатель рисуется и обрабатывает тап",
-    type(mt25._toggle_zones) == "table" and #mt25._toggle_zones == 1
-        and mt25:handle_tap(mt25._toggle_zones[1].x0 + 5,
-            mt25._toggle_zones[1].y0 + 5)
-        and toggled25 == true)
+-- тулбар v1.4 (скетч 2026-12-20): «← Выход» — левая треть и есть у КАЖДОГО
+-- меню, «Вид: …» — правая треть без пояснительных надписей; зоны начинаются
+-- от y=0: шапка и полоса верхнего статуса продолжают кнопки (п.6 ТЗ)
+check("menu: тулбар — выход в левой трети, вид в правой, зоны от y=0",
+    type(mt25._toggle_zones) == "table" and #mt25._toggle_zones == 2
+        and mt25._toggle_zones[1].id == 4 and mt25._toggle_zones[1].x0 == 0
+        and mt25._toggle_zones[2].id == 5
+        and mt25._toggle_zones[2].x0 == math.floor(ui25.W() * 2 / 3)
+        and mt25._toggle_zones[1].y0 == 0
+        and mt25._toggle_zones[1].y1 > ui25.HEADER_H)
+check("menu: тап по зоне вида в шапке (п.6) переключает вид",
+    mt25:handle_tap(mt25._toggle_zones[2].x1 - 5, 4) and toggled25 == true)
+-- «Сортировка» — центральная треть, одно слово, только где задана (п.5)
+local sorted25 = nil
+local mso25 = MenuCards:new{ title = "Т", item_table = {
+        { text = "К", card = { cover_id = "k9" }, callback = function() end } },
+    sort = { callback = function() sorted25 = true end } }
+mso25:paint()
+check("menu: «Сортировка» центральной третью, тап открывает окно",
+    #mso25._toggle_zones == 2 and mso25._toggle_zones[1].id == 4
+        and mso25._toggle_zones[2].id == 6
+        and mso25._toggle_zones[2].x0 == math.floor(ui25.W() / 3)
+        and mso25:handle_tap(mso25._toggle_zones[2].x0 + 5,
+            mso25._toggle_zones[2].y0 + 5)
+        and sorted25 == true)
+-- back по умолчанию: меню без своей кнопки всё равно имеет «← Выход»,
+-- тап работает как крестик шапки (close_callback)
+local closed25 = nil
+local mcl25 = MenuCards:new{ title = "Т", item_table = {
+        { text = "К", callback = function() end } } }
+mcl25.close_callback = function() closed25 = true end
+mcl25:paint()
+check("menu: «← Выход» у каждого меню, работает как close_callback",
+    #mcl25._toggle_zones == 1 and mcl25._toggle_zones[1].id == 4
+        and mcl25:handle_tap(5, 5) and closed25 == true)
 check("menu: у нового виджета свой пул (если список не передал общий)",
     mt25._cover_pool ~= mc25._cover_pool)
 local shared25 = {}
@@ -849,41 +884,67 @@ check("menu: card_page_pool — байты складываются в пере�
     shared25.s1 == "S1" and ms25._blocks[1].item.card.image_data == "S1")
 end -- do (e2)
 
--- e3) скетч пользователя в нижней строке карточки: птичка синхронизации
--- («✓» / «·» / слота нет), точка «есть новые главы» (7×7), дата,
--- полоса прогресса (подложка 3px + заливка 42%)
+-- e3) скетч пользователя (нижняя строка карточки, v1.5): слоты ФИКСИРОВАННОЙ
+-- ширины — [↓ скачана / плейсхолдер][✓ актуальна / ! на сервере новее /
+-- плейсхолдер], дата, разница объёма; полоса прогресса — 5 px, поднята
 do
 local MenuSketch = require("koshim.menu")
 for i = 1, #mock_state.draw_text_log do mock_state.draw_text_log[i] = nil end
 for i = 1, #mock_state.fill_log do mock_state.fill_log[i] = nil end
 local msk25 = MenuSketch:new{ title = "Т", item_table = {
     { text = "Название", callback = function() end, card = {
-        author = "Автор", badges = "читаю • онгоинг", date = "05.03.26",
-        synced = true, new_chapters = true, progress = 42 } },
+        author = "Автор", badges = "завершена | читаю | куплено",
+        date = "05.03.26", downloaded = true, synced = true,
+        size_label = "+80,00к зн.", progress = 42 } },
     { text = "Не синк", callback = function() end, card = {
-        author = "Другой", date = "01.01.25", synced = false } },
+        author = "Другой", date = "01.01.25", downloaded = true,
+        synced = false, new_chapters = true } },
     { text = "Нет слота", callback = function() end, card = {
         author = "Третий", date = "02.02.25" } },
 } }
 msk25:paint()
-local marks25, mids25, dots25, bars25 = 0, 0, 0, 0
-local seen_date25, seen_badge25, seen_author25 = false, false, false
+local marks25, excl25, arrows25 = 0, 0, 0
+local seen_date25, seen_badge25, seen_author25, seen_size25 = false, false, false, false
 for _, v in ipairs(mock_state.draw_text_log) do
-    if v == "✓" then marks25 = marks25 + 1 elseif v == "·" then mids25 = mids25 + 1 end
+    if v == "✓" then marks25 = marks25 + 1
+    elseif v == "!" then excl25 = excl25 + 1
+    elseif v == "↓" then arrows25 = arrows25 + 1 end
     if v == "05.03.26" then seen_date25 = true end
-    if v == "читаю • онгоинг" then seen_badge25 = true end
+    if v == "завершена | читаю | куплено" then seen_badge25 = true end
     if v == "Автор" then seen_author25 = true end
+    if v == "+80,00к зн." then seen_size25 = true end
 end
+local bars25, holes25 = 0, 0
 for _, r in ipairs(mock_state.fill_log) do
-    if r.w == 7 and r.h == 7 then dots25 = dots25 + 1 end
-    if r.h == 3 then bars25 = bars25 + 1 end
+    if r.h == 5 and r.w > 9 then bars25 = bars25 + 1 end -- полоса: подложка+заливка
+    if r.w == 9 and r.h == 9 then holes25 = holes25 + 1 end -- плейсхолдеры слотов
 end
-check("cards: скетч — птичка/«·»/автор/бейджи/дата/точка/полоса",
-    marks25 == 1 and mids25 == 1 and dots25 == 1 and bars25 == 2
-        and seen_date25 and seen_badge25 and seen_author25,
-    marks25 .. "/" .. mids25 .. "/" .. dots25 .. "/" .. bars25 .. "/"
-        .. tostring(seen_date25) .. "/" .. tostring(seen_badge25)
-        .. "/" .. tostring(seen_author25))
+check("cards: слоты ↓/✓/!/плейсхолдер, «|»-статусы, ±к зн., полоса 5px",
+    arrows25 == 2 and marks25 == 1 and excl25 == 1 and holes25 == 2
+        and bars25 == 2 and seen_date25 and seen_badge25 and seen_author25
+        and seen_size25,
+    arrows25 .. "/" .. marks25 .. "/" .. excl25 .. "/" .. holes25 .. "/"
+        .. bars25 .. "/" .. tostring(seen_date25) .. "/"
+        .. tostring(seen_badge25) .. "/" .. tostring(seen_size25))
+-- п.7: короткое название — автор поджат вверх на одну строку шрифта
+local function author_y_for(title)
+    for i = 1, #mock_state.draw_text_pos do mock_state.draw_text_pos[i] = nil end
+    local m = MenuSketch:new{ title = "Т", item_table = {
+        { text = title, callback = function() end,
+          card = { author = "Автор", downloaded = true } } } }
+    m:paint()
+    for _, r in ipairs(mock_state.draw_text_pos) do
+        if r.text == "Автор" then return r.y end
+    end
+    return nil
+end
+local line_h25 = mock_host.font_height()
+local y_short25 = author_y_for("Короткий")
+local y_long25 = author_y_for(string.rep("Очень длинное название книги ", 6))
+check("cards: п.7 — короткое название: автор поджат вверх ровно на строку",
+    y_short25 ~= nil and y_long25 ~= nil
+        and (y_long25 - y_short25) == line_h25,
+    tostring(y_short25) .. "/" .. tostring(y_long25) .. "/" .. tostring(line_h25))
 end -- do (e3)
 
 -- e) main.lua: книга в списках = поля text/subtitle/info, не «• строка»
@@ -1009,6 +1070,58 @@ ATClient_f4.downloadImage = real_download_f4
 Storage:removeWork(504)
 Storage:write("library_view", {})
 end -- do (f4)
+
+-- f5) карточка по скетчу 2026-12-20 (п.9-11 ТЗ): словесные статусы ОДНОЙ
+-- строкой через «|» (завершение | полка | финансовый индикатор), слоты
+-- ↓/✓/!, разница объёма сервера и скачанного файла «+80,00к зн.»
+do
+Storage:saveWork({ id = 505, title = "Статусная", author = "Автор Пять",
+    path = TMP .. "/505.fb2", chapters = { { id = 1 } },
+    is_paid = true, last_sync = os.time(),
+    last_modification_time = "2026-12-01T10:00:00Z" })
+Storage:saveWork({ id = 506, title = "Свежая на сервере",
+    author = "Автор Шесть", path = TMP .. "/506.fb2",
+    chapters = { { id = 1, textLength = 100000 } },
+    is_paid = false, last_sync = os.time(),
+    last_modification_time = "2026-12-01T10:00:00Z" })
+Storage:write("library_cache", { works = {
+    { id = 505, title = "Статусная", authorFIO = "Автор Пять",
+      inLibraryState = "Reading", isFinished = true, size = 100000,
+      lastUpdateTime = "2026-12-01T10:00:00Z" },
+    { id = 506, title = "Свежая на сервере", authorFIO = "Автор Шесть",
+      inLibraryState = "Saved", isFinished = false, size = 180000,
+      lastUpdateTime = "2026-12-11T10:00:00Z" },
+    { id = 507, title = "Не скачана", authorFIO = "Автор Семь",
+      isFinished = nil },
+}, cached_at = os.time() })
+Storage:write("library_view", { view = "cards" })
+local by_title_f5 = {}
+for _, it in ipairs(AuthorToday25:new():buildLibraryListItems()) do
+    if it.card then by_title_f5[tostring(it.text)] = it.card end
+end
+check("обложки: статусы одной строкой через | (завершена|читаю|куплено)",
+    by_title_f5["Статусная"].badges == "завершена | читаю | куплено",
+    tostring(by_title_f5["Статусная"].badges))
+check("обложки: онгоинг | отложено | бесплатно — для свежей на сервере",
+    by_title_f5["Свежая на сервере"].badges == "онгоинг | отложено | бесплатно",
+    tostring(by_title_f5["Свежая на сервере"].badges))
+check("обложки: у не скачанной нет ложных статусов (деньги неизвестны)",
+    by_title_f5["Не скачана"].badges == nil
+        and by_title_f5["Не скачана"].downloaded == false)
+check("обложки: разница объёма — +80,00к зн. (масштаб как у sizeLabel)",
+    by_title_f5["Свежая на сервере"].size_label == "+80,00к зн.",
+    tostring(by_title_f5["Свежая на сервере"].size_label))
+check("обложки: объёмы совпали — слот разницы пуст",
+    by_title_f5["Статусная"].size_label == nil)
+check("обложки: слоты синка — ✓ актуальная, ! сервер новее, ↓ у скачанных",
+    by_title_f5["Статусная"].downloaded == true
+        and by_title_f5["Статусная"].synced == true
+        and by_title_f5["Свежая на сервере"].new_chapters == true
+        and by_title_f5["Свежая на сервере"].synced == false)
+Storage:removeWork(505)
+Storage:removeWork(506)
+Storage:write("library_view", {})
+end -- do (f5)
 local lib_menu25 = AuthorToday25:new():buildLibraryItems()
 local mass_marks25 = false
 for _, it in ipairs(lib_menu25) do
@@ -1660,10 +1773,13 @@ local yb_menu25 = yb_top25 and yb_top25[1]
 check("yb: список библиотеки — «Сортировка: …» первой строкой",
     yb_menu25 and #yb_menu25.item_table >= 3
         and tostring(yb_menu25.item_table[1].text):find("Сортировка", 1, true) ~= nil)
-check("yb: список библиотеки — полоса с «← Назад» и переключателем вида",
+check("yb: список библиотеки — тулбар: выход/сортировка/вид одной полосой",
     yb_menu25 and type(yb_menu25._toggle_zones) == "table"
-        and #yb_menu25._toggle_zones == 2
-        and yb_menu25.back ~= nil)
+        and #yb_menu25._toggle_zones == 3
+        and yb_menu25._toggle_zones[1].id == 4
+        and yb_menu25._toggle_zones[2].id == 6
+        and yb_menu25._toggle_zones[3].id == 5
+        and yb_menu25.back ~= nil and yb_menu25.back.text == "← Выход")
 check("yb: строки книг на месте (название/автор)",
     yb_menu25.item_table[2].text == "Книга А"
         and yb_menu25.item_table[2].subtitle == "Автор А")

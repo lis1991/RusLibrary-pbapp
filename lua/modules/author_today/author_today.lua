@@ -105,6 +105,10 @@ local function infoItem(text)
     return { text = text, callback = function() end }
 end
 
+-- Форвард: масштаб «к зн.» (определение ниже, у строк книги) нужен и
+-- карточкам библиотеки — разница объёма сервера и скачанного файла.
+local formatCharCount
+
 -- Обрезать длинный текст под ширину строки меню, не рвя UTF-8 (кириллица —
 -- 2 байта на символ): срезаем по байтам и откусываем хвостовые байты
 -- продолжения, если попали в середину символа.
@@ -189,7 +193,9 @@ function AuthorToday:openListWithIntro(opts)
         items[#items + 1] = {
             text = _("Открыть список"),
             callback = function()
-                self:openSubmenu(opts.list_title, opts.list_build)
+                -- list_opts — проводка уровня-списка (тулбар: сортировка
+                -- подборок и т.п.); без неё — просто выход/вид по умолчанию
+                self:openSubmenu(opts.list_title, opts.list_build, opts.list_opts)
             end,
         }
         return items
@@ -512,20 +518,13 @@ function AuthorToday:renderMenu()
 
     local items = {}
     if #self._menu_stack > 1 then
-        items[#items + 1] = {
-            text = _("← Назад"),
-            callback = function() self:popMenu() end,
-        }
-        -- по требованию пользователя: в каждом меню, кроме главного, кроме
-        -- «назад» есть кнопка возврата на главную страницу плагина
+        -- по требованию пользователя: в каждом меню, кроме главного, есть
+        -- кнопка возврата на главную страницу плагина. «← Назад» из строки
+        -- пунктов переехало в тулбар (полоса под шапкой, как в списках
+        -- Яндекс Книг) — строка-дубликат больше не нужна.
         items[#items + 1] = {
             text = _("На главную"),
             callback = function() self:showMainMenu() end,
-        }
-    else
-        items[#items + 1] = {
-            text = _("Закрыть Author.Today"),
-            callback = function() self:closeMenu() end,
         }
     end
 
@@ -559,9 +558,18 @@ function AuthorToday:renderMenu()
         is_borderless = true,
         is_popout = false,
         show_parent = menu_container,
-        -- полоса-переключатель вида под шапкой (список/карточки библиотеки;
-        -- text может быть функцией — перечитывается на каждой перерисовке);
+        -- тулбар под шапкой: «← Выход» — на уровень вверх либо закрытие
+        -- модуля в корне (кнопка есть в КАЖДОМ меню — тулбар koshim);
+        -- «Сортировка» — только где список сортируется (entry.sort);
+        -- переключатель вида — только у списков с картинками (entry.toggle);
         -- пул обложек карточек — общий на уровень стека (card_page_pool)
+        back = {
+            text = _("← Выход"),
+            callback = #self._menu_stack > 1
+                and function() self:popMenu() end
+                or function() self:closeMenu() end,
+        },
+        sort = entry.sort,
         toggle = entry.toggle,
         card_page_pool = entry.card_page_pool,
         card_page_fetch = entry.card_page_fetch,
@@ -595,14 +603,16 @@ end
 function AuthorToday:showMenu(title, build, opts)
     self._menu_stack = { { title = title, build = build,
         toggle = opts and opts.toggle,
+        sort = opts and opts.sort,
         card_page_pool = opts and opts.card_page_pool,
         card_page_fetch = opts and opts.card_page_fetch } }
     self:renderMenu()
 end
 
--- Подменю: добавляет уровень поверх текущего (появляется «← Назад»).
--- card_page_pool — пул обложек карточек: один на уровень стека, переживает
--- refreshMenu (виджет пересоздаётся, пул остаётся) и умирает с уровнем.
+-- Подменю: добавляет уровень поверх текущего (тулбарный «← Выход» поднимает
+-- на уровень выше). card_page_pool — пул обложек карточек: один на уровень
+-- стека, переживает refreshMenu (виджет пересоздаётся, пул остаётся) и
+-- умирает с уровнем.
 function AuthorToday:openSubmenu(title, build, opts)
     opts = opts or {}
     if opts.card_page_fetch and opts.card_page_pool == nil then
@@ -613,6 +623,7 @@ function AuthorToday:openSubmenu(title, build, opts)
     end
     self._menu_stack[#self._menu_stack + 1] = { title = title, build = build,
         toggle = opts.toggle,
+        sort = opts.sort,
         card_page_pool = opts.card_page_pool,
         card_page_fetch = opts.card_page_fetch }
     self:renderMenu()
@@ -1252,8 +1263,10 @@ end
 function AuthorToday:openLibraryBrowser()
     -- Меню библиотеки — сразу ОБЫЧНЫЙ уровень стека: описание/сводка сверху,
     -- фильтры, внизу «Открыть список» (buildLibraryItems). Отдельного окна
-    -- перед ним больше нет: меню и список — два разных экрана.
-    self:openSubmenu(_("Моя библиотека"), self.buildLibraryItems)
+    -- перед ним больше нет: меню и список — два разных экрана. В тулбаре —
+    -- «Сортировка» (то же окно, что у списка книг).
+    self:openSubmenu(_("Моя библиотека"), self.buildLibraryItems,
+        { sort = self:librarySortButton() })
 end
 
 -- Пункты-«радиокнопки»: маркер «●» у выбранного значения. Выбор устанавливает
@@ -1617,14 +1630,26 @@ function AuthorToday:libraryViewLabel()
         dir == "desc" and _("по убыванию") or _("по возрастанию"))
 end
 
--- Подпись полосы-переключателя вида списка (функция: перечитывается при
--- каждой перерисовке, поэтому после переключения строка обновляется сама).
+-- Подпись полосы-переключателя вида списка — БЕЗ поясняющей надписи
+-- (п.4 ТЗ: «Вид: список» / «Вид: обложки», одно слово после двоеточия).
+-- Функция: перечитывается при каждой перерисовке, поэтому после
+-- переключения строка обновляется сама.
 function AuthorToday:libraryViewToggleLabel()
     local lib = self:ensureLibraryState()
     if lib.view == "cards" then
-        return _("Вид: обложки. Нажмите, чтобы переключить на список")
+        return _("Вид: обложки")
     end
-    return _("Вид: список. Нажмите, чтобы переключить на обложки")
+    return _("Вид: список")
+end
+
+-- Кнопка «Сортировка» тулбара (п.5 ТЗ): одно слово, по нажатию —
+-- универсальное окно настройки сортировки (радио-список ключей +
+-- направление). Окно общее для всех списков AT; варианты зависят от места
+-- применения (у библиотеки — SORT_KEYS, у подборок — свои).
+function AuthorToday:librarySortButton()
+    return { callback = function()
+        self:openSubmenu(_("Сортировка"), self.buildSortItems)
+    end }
 end
 
 -- Переключить вид списка (список ⟷ карточки с обложками). Вид одного
@@ -1651,6 +1676,7 @@ function AuthorToday:openLibraryList()
             text = function() return self:libraryViewToggleLabel() end,
             callback = function() self:toggleLibraryView() end,
         },
+          sort = self:librarySortButton(),
           card_page_fetch = function(card)
               return ATCovers.fetch_card(card)
           end })
@@ -1690,23 +1716,36 @@ function AuthorToday:buildLibraryBookRow(view, selected)
     }
 end
 
+-- Словесные статусы карточки ОДНОЙ строкой через «|» (п.9 ТЗ, по скетчу
+-- «ЗАВЕРШЕНА | ЧИТАЮ | КУПЛЕНО»): завершение | полка | финансовый
+-- индикатор. Финансовый индикатор честен: куплено/бесплатно известно
+-- только для скачанной книги (is_paid из манифеста), у остальных слота нет.
+local function cardStatusBadges(view, downloaded)
+    local parts = {}
+    if view.isFinished == true then
+        parts[#parts + 1] = _("завершена")
+    elseif view.isFinished == false then
+        parts[#parts + 1] = _("онгоинг")
+    end
+    local shelf = shelfShortLabel(view.inLibraryState)
+    if shelf then parts[#parts + 1] = shelf end
+    if downloaded then
+        parts[#parts + 1] = downloaded.is_paid and _("куплено") or _("бесплатно")
+    end
+    return #parts > 0 and table.concat(parts, " | ") or nil
+end
+
 -- Карточка книги в виде с обложками — по скетчу пользователя («наскальная
 -- живопись» как ТЗ): обложка слева (байты докачивает пул меню, только
 -- оперативка; нет адреса/сети — инициал названия), справа — название,
--- автор, бейджи полки/онгоинга/₽; нижняя строка — птичка синхронизации и
--- точка новых глав, дата обновления; под ней — полоса прогресса чтения.
--- Птичка = скачана и сервер не новее последнего синка; точка = скачана,
--- но на сервере есть более свежее обновление (метки ISO — сравнение
--- лексическое); не скачана — слота птички нет вовсе. Тап открывает то же
--- меню книги, что и строка списка.
+-- автор, словесные статусы через «|»; нижняя строка — слоты: стрелка
+-- «скачана»/плейсхолдер, «✓» синхронизирована / «!» на сервере новее /
+-- плейсхолдер, дата обновления на сервере, разница объёма («+80,00к зн.»);
+-- под ней — полоса прогресса чтения. Сравнение дат — метки ISO,
+-- лексическое сравнение. Тап открывает то же меню книги, что и строка.
 function AuthorToday:buildLibraryBookCard(view, selected)
     local work_id = tostring(view.id)
     local downloaded = Storage:getWork(work_id)
-    local badges = {}
-    local shelf = shelfShortLabel(view.inLibraryState)
-    if shelf then badges[#badges + 1] = shelf end
-    if view.isFinished == false then badges[#badges + 1] = _("онгоинг") end
-    if downloaded and downloaded.is_paid then badges[#badges + 1] = "₽" end
     local synced, new_chapters
     if downloaded then
         synced = downloaded.last_sync ~= nil
@@ -1715,6 +1754,22 @@ function AuthorToday:buildLibraryBookCard(view, selected)
         if synced and local_upd and server_upd
                 and tostring(server_upd) > tostring(local_upd) then
             synced, new_chapters = false, true
+        end
+    end
+    -- разница объёма сервера и скачанного файла (п.11 ТЗ): «+80,00к зн.» —
+    -- масштаб как у sizeLabel (formatCharCount). Локальный объём — сумма
+    -- textLength глав манифеста; серверный — size из списка библиотеки
+    -- (если кеш собран без size — разницы нет и слот остаётся пустым).
+    local size_label
+    if downloaded then
+        local server_size = tonumber(view.size)
+        local local_size = 0
+        for _, ch in ipairs(downloaded.chapters or {}) do
+            local_size = local_size + (tonumber(ch.textLength) or 0)
+        end
+        if server_size and local_size > 0 and server_size ~= local_size then
+            size_label = (server_size > local_size and "+" or "-")
+                .. formatCharCount(math.abs(server_size - local_size))
         end
     end
     local server_progress = tonumber(view.lastChapterProgress)
@@ -1733,10 +1788,12 @@ function AuthorToday:buildLibraryBookCard(view, selected)
                 and Storage:getWorkCacheDir(work_id) .. "/cover.img" or nil,
             author = (view.authorFIO and view.authorFIO ~= "")
                 and view.authorFIO or _("автор не указан"),
-            badges = #badges > 0 and table.concat(badges, " • ") or nil,
+            badges = cardStatusBadges(view, downloaded),
+            downloaded = downloaded ~= nil,
             synced = synced,
             new_chapters = new_chapters,
             date = shortDate(view.lastUpdateTime or view.lastModificationTime),
+            size_label = size_label,
             progress = server_progress and server_progress > 0
                 and math.floor(server_progress) or nil,
             selected = selected[work_id] or nil,
@@ -2144,7 +2201,7 @@ end
 целых тысяч: виден точный порядок и легко сопоставлять с а.л.).
 Сопутствующий формат — авторские листы (см. authorSheets).
 ]]
-local function formatCharCount(size)
+function formatCharCount(size)
     size = tonumber(size)
     if not size or size <= 0 then return nil end
     if size >= 999950 then
@@ -2825,6 +2882,8 @@ function AuthorToday:openCollectionWindow(collection_id)
             intro_text = intro_text .. "\n\n" .. state.description
         end
         local list_title = T(_("Подборка — %1"), state.title or tostring(collection_id))
+        -- окно сортировки подборки — то же, что у строки «Сортировка: …»
+        -- ниже (buildCollectionItems); здесь оно выведено в тулбар списка
         self:openListWithIntro{
             title = list_title,
             text = intro_text,
@@ -2832,6 +2891,12 @@ function AuthorToday:openCollectionWindow(collection_id)
             list_build = function()
                 return self:buildCollectionItems(state)
             end,
+            list_opts = { sort = { callback = function()
+                self:openSubmenu(_("Сортировка подборки"), function()
+                    return self:radioItems(COLLECTION_SORTS, state.sort,
+                        function(value) state.sort = value end)
+                end)
+            end } },
         }
     end)
 end

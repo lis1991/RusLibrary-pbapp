@@ -42,6 +42,26 @@ menu.toggle = { text = «Вид: …», callback } — одна строка, т
 menu.back = { text = «← Назад», callback } — кнопка возврата в левой трети
 той же строки (списки Яндекс Книг: назад + переключатель на одной полосе).
 
+v1.4 (скетч пользователя 2026-12-20 — «наскальные надписи» как ТЗ):
+полоса под шапкой стала ТУЛБАРОМ и есть в каждом меню/списке:
+  «← Выход» — левая треть, прижата к левому краю (в корневом меню
+  закрывает модуль, на уровне стека — возвращается выше);
+  «Сортировка» — центральная треть, одно слово без пояснений (только
+  там, где сортировка есть — menu.sort = { callback = … });
+  «Вид: список»/«Вид: обложки» — правая треть, прижата к правому краю,
+  подпись БЕЗ поясняющей надписи (только там, где списку есть что
+  показывать картинками — menu.toggle). Зоны нажатия вертикально
+  накрывают шапку и полосу верхнего статуса («запрос N: …»): тап в
+  верхнюю полосу над кнопкой нажимает её. Крестик шапки остаётся
+  запасным путём закрытия (BACK-клавиша и close_callback как раньше).
+Карточка v1.5: название в одну строку, если влезает (автор поджимается
+вверх), словесные статусы ОДНОЙ строкой через «|» (завершение | полка |
+финансовый индикатор), нижняя строка — слоты ФИКСИРОВАННОЙ ширины:
+[↓ скачана | плейсхолдер] [✓ актуальна | ! на сервере новее |
+плейсхолдер], затем дата обновления на сервере, затем разница объёма
+(«+80,00к зн.» — card.size_label, готовит модуль). Полоса прогресса —
+5 px, поднята над нижней кромкой.
+
 Контракт Menu:onMenuSelect из KOReader, на который опирается renderMenu():
 после выбора пункта БЕЗ sub_item_table вызывается close_callback, и меню
 ОСТАЁТСЯ на экране (перерисовку делает сам колбэк через refreshMenu).
@@ -66,6 +86,11 @@ function Menu.new(cls, o)
     o = o or {}
     setmetatable(o, cls)
     o._page = 1
+    -- Тулбар есть в каждом меню: «← Выход» по умолчанию (тот же смысл, что
+    -- крестик шапки/BACK — close_callback); модуль может подменить кнопку
+    -- (AT: выход = уровень вверх либо закрытие модуля). Сортировка и вид —
+    -- только там, где есть смысл (menu.sort / menu.toggle).
+    o.back = o.back or { text = "← Выход" }
     -- Пул обложек карточек — ТОЛЬКО оперативка: свои байты или общий от
     -- списка (card_page_pool — переживает refreshMenu, виджет пересоздаётся,
     -- а пул живёт на уровне меню/стека); вместе с экраном пул умирает.
@@ -103,47 +128,52 @@ local function is_card(item)
     return type(item.card) == "table"
 end
 
--- Полоса под шапкой (переключатель вида + кнопка «← Назад»): высота и
--- верхний отступ body для layout/paint — один источник метрик.
-local function toggle_h()
+-- Полоса-тулбар под шапкой (выход/сортировка/вид): высота и верхний
+-- отступ body для layout/paint — один источник метрик. Тулбар есть в
+-- КАЖДОМ меню (по умолчанию рисуется «← Выход»), поэтому отступ всегда.
+local function toolbar_h()
     return host.font_height() + 14
 end
 
 local function body_top_offset(self)
-    return (self.toggle or self.back) and (toggle_h() + 4) or 0
+    return toolbar_h() + 4
 end
 
---[[ Отрисовка полосы-переключателя. Зоны: id=4 — «← Назад» (левая треть,
-если задан menu.back), id=5 — переключатель вида (вся полоса или правые
-две трети). Возвращает хит-зоны для handle_tap. ]]
-local function paint_toggle(self)
+--[[ Отрисовка тулбара (v1.4). Трети: «← Выход» прижата к левому краю,
+«Сортировка» в центре (если задана menu.sort), «Вид: …» прижата к правому
+краю (если задан menu.toggle). Возвращает хит-зоны для handle_tap; зоны
+начинаются от y=0 — шапка и полоса верхнего статуса продолжают кнопки
+(тап в верхнюю полосу над кнопкой нажимает её, п.6 ТЗ). id: 4 — выход,
+6 — сортировка, 5 — вид. ]]
+local function paint_toolbar(self)
     local w = ui.W()
     local y0 = ui.HEADER_H + 2
-    local h = toggle_h()
+    local h = toolbar_h()
     host.fill_area(0, y0, w, h, ui.LIGHT)
+    local bw = math.floor(w / 3)
     local zones = {}
-    local x_toggle = ui.MARGIN
-    local w_toggle = w - 2 * ui.MARGIN
-    if self.back then
-        local bw = math.floor(w / 3)
-        host.fill_area(ui.MARGIN, y0 + 3, bw - ui.MARGIN - 4, h - 6, ui.PAPER)
-        host.draw_text(ui.MARGIN, y0 + 3, bw - ui.MARGIN - 4, h - 6,
-            self.back.text or "← Назад",
-            ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.BLACK)
-        zones[#zones + 1] = { x0 = 0, x1 = bw, y0 = y0, y1 = y0 + h, id = 4 }
-        x_toggle = bw + 4
-        w_toggle = w - x_toggle - ui.MARGIN
+    local function draw_btn(x0, x1, label, color)
+        host.fill_area(x0 + 4, y0 + 3, x1 - x0 - 8, h - 6, ui.PAPER)
+        host.draw_text(x0 + 4, y0 + 3, x1 - x0 - 8, h - 6, tostring(label),
+            ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, color)
     end
-    host.fill_area(x_toggle, y0 + 3, w_toggle, h - 6, ui.PAPER)
-    -- текст может быть функцией: подпись перечитывается на каждой
-    -- перерисовке (переключатель вида «список ⟷ карточки»)
-    local toggle_text = self.toggle and self.toggle.text or ""
-    if type(toggle_text) == "function" then toggle_text = toggle_text() end
-    host.draw_text(x_toggle, y0 + 3, w_toggle, h - 6,
-        tostring(toggle_text),
-        ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.DARK)
-    zones[#zones + 1] = { x0 = x_toggle, x1 = x_toggle + w_toggle,
-        y0 = y0, y1 = y0 + h, id = 5 }
+    -- «← Выход»: callback модуля (уровень вверх / закрытие модуля);
+    -- по умолчанию — тот же путь, что крестик шапки (close_callback)
+    local back_text = self.back and self.back.text or "← Выход"
+    draw_btn(0, bw, back_text, ui.BLACK)
+    zones[#zones + 1] = { x0 = 0, x1 = bw, y0 = 0, y1 = y0 + h, id = 4 }
+    -- «Сортировка» — одно слово, только где список сортируется
+    if self.sort then
+        draw_btn(bw, 2 * bw, self.sort.text or "Сортировка", ui.BLACK)
+        zones[#zones + 1] = { x0 = bw, x1 = 2 * bw, y0 = 0, y1 = y0 + h, id = 6 }
+    end
+    -- «Вид: список/обложки» — без поясняющей надписи (п.4 ТЗ)
+    if self.toggle then
+        local toggle_text = self.toggle.text or ""
+        if type(toggle_text) == "function" then toggle_text = toggle_text() end
+        draw_btn(2 * bw, w, toggle_text, ui.DARK)
+        zones[#zones + 1] = { x0 = 2 * bw, x1 = w, y0 = 0, y1 = y0 + h, id = 5 }
+    end
     host.fill_area(0, y0 + h, w, 1, ui.LIGHT)
     return zones
 end
@@ -158,6 +188,23 @@ local function first_char(s)
     if c >= 0xF0 then len = 4 elseif c >= 0xE0 then len = 3
     elseif c >= 0xC0 then len = 2 end
     return s:sub(1, len)
+end
+
+-- Число символов UTF-8: байты минус байты продолжения (кириллица — 2 байта
+-- на символ, без поправки оценка длины названия удваивается).
+local function utf8_chars(s)
+    local _, cont = tostring(s or ""):gsub("[\128-\191]", "")
+    return #s - cont
+end
+
+-- Оценка числа строк названия (п.7 ТЗ: короткое название — автор поджат
+-- вверх). Ошибаемся СТРОГО в сторону двух строк: средняя ширина глифа взята
+-- с запасом (0.58 высоты шрифта), и «влезет в одну» засчитывается только при
+-- явном запасе — переоценка в одну строку наехала бы автором на название.
+local function est_title_lines(title, width, line_h)
+    local per_line = math.max(1, math.floor(width / (line_h * 0.58)))
+    if utf8_chars(title) <= per_line then return 1 end
+    return 2
 end
 
 -- Обложка карточки: рамка, картинка (host.draw_image_data по БАЙТАМ из
@@ -177,12 +224,14 @@ local function paint_cover(card, title, x, y, w, h, gen)
     end
 end
 
--- Карточка книги — по скетчу пользователя: слева компактная обложка,
--- справа сверху вниз — название (до 2 строк), автор, строка бейджей
--- («читаю • онгоинг»); нижняя строка — птичка синхронизации (✓ — скачана
--- и актуальна, «·» — скачана, но сервер новее; nil — слота нет), точка
--- «есть новые главы», дата обновления; под ней — полоса прогресса.
--- Прежние lines = {...} рисуются как раньше (совместимость).
+-- Карточка книги — по скетчам пользователя (v1.5): слева компактная
+-- обложка, справа сверху вниз — название (в одну строку, если влезает —
+-- автор поджат вверх), автор, словесные статусы ОДНОЙ строкой через «|»;
+-- нижняя строка — слоты фиксированной ширины: [↓ скачана / плейсхолдер]
+-- [✓ актуальна / ! на сервере новее / плейсхолдер], дата обновления на
+-- сервере, разница объёма («+80,00к зн.»); под ней — полоса прогресса
+-- (5 px, поднята над нижней кромкой). Прежние lines = {...} рисуются
+-- как раньше (совместимость).
 local function paint_card(item, b, line_h, gen)
     local w = ui.W()
     local card_h = b.y1 - b.y0
@@ -194,16 +243,20 @@ local function paint_card(item, b, line_h, gen)
     paint_cover(card, item.text, ui.MARGIN, b.y0 + 4, cover_w, cover_h, gen)
     local tx = ui.MARGIN + cover_w + 10
     local tw = w - tx - ui.MARGIN
-    local bottom_y = b.y1 - line_h - 8 -- нижняя строка (птичка/точка/дата)
+    local bottom_y = b.y1 - line_h - 14 -- нижняя строка (слоты/дата/разница)
     local ly = b.y0 + 4
-    host.draw_text(tx, ly, tw, line_h * 2, tostring(item.text or ""),
+    -- п.7: название в одну строку, если влезает, — автор поджат вверх
+    local title_lines = est_title_lines(item.text, tw, line_h)
+    host.draw_text(tx, ly, tw, line_h * title_lines, tostring(item.text or ""),
         ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.BLACK)
-    ly = ly + line_h * 2 + 1
+    ly = ly + line_h * title_lines + 1
     if card.author and card.author ~= "" then
         host.draw_text(tx, ly, tw, line_h, tostring(card.author),
             ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.DARK)
         ly = ly + line_h + 1
     end
+    -- словесные статусы одной строкой через «|» (п.9): завершение | полка |
+    -- финансовый индикатор (строку собирает модуль в card.badges)
     if card.badges and card.badges ~= "" and ly + line_h <= bottom_y then
         host.draw_text(tx, ly, tw, line_h, tostring(card.badges),
             ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.GRAY)
@@ -214,31 +267,47 @@ local function paint_card(item, b, line_h, gen)
             ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.DARK)
         ly = ly + line_h + 1
     end
-    -- нижняя строка: птичка синхронизации, точка «новые главы», дата
+    -- нижняя строка (п.11): слоты фиксированной ширины — колонки ровные
+    -- на всех карточках страницы; пустой слот — светлая плашка-плейсхолдер
+    local slot = line_h
+    local function placeholder(x)
+        host.fill_area(x, bottom_y + line_h - 10, 9, 9, ui.LIGHT)
+    end
     local mx = tx
-    if card.synced ~= nil then
-        host.draw_text(mx, bottom_y, line_h, line_h,
-            card.synced and "✓" or "·",
-            ui.ALIGN_LEFT + ui.VALIGN_BOTTOM,
-            card.synced and ui.DARK or ui.GRAY)
-        mx = mx + line_h + 4
+    if card.downloaded then
+        host.draw_text(mx, bottom_y, slot, line_h, "↓",
+            ui.ALIGN_LEFT + ui.VALIGN_BOTTOM, ui.DARK)
+    else
+        placeholder(mx)
     end
+    mx = mx + slot + 2
     if card.new_chapters then
-        host.fill_area(mx, bottom_y + line_h - 7, 7, 7, ui.DARK)
-        mx = mx + 15
+        host.draw_text(mx, bottom_y, slot, line_h, "!",
+            ui.ALIGN_LEFT + ui.VALIGN_BOTTOM, ui.BLACK)
+    elseif card.synced then
+        host.draw_text(mx, bottom_y, slot, line_h, "✓",
+            ui.ALIGN_LEFT + ui.VALIGN_BOTTOM, ui.DARK)
+    else
+        placeholder(mx)
     end
+    mx = mx + slot + 8
     if card.date and card.date ~= "" then
         host.draw_text(mx, bottom_y, tx + tw - mx, line_h,
             tostring(card.date), ui.ALIGN_LEFT + ui.VALIGN_BOTTOM, ui.GRAY)
     end
-    -- полоса прогресса чтения — 3 px у нижней кромки карточки
+    if card.size_label and card.size_label ~= "" then
+        host.draw_text(tx + tw * 0.5, bottom_y, tx + tw - (tx + tw * 0.5),
+            line_h, tostring(card.size_label),
+            ui.ALIGN_LEFT + ui.VALIGN_BOTTOM, ui.DARK)
+    end
+    -- полоса прогресса чтения — 5 px, поднята на 4-5 px над кромкой (п.10)
     if card.progress then
         local pct = tonumber(card.progress) or 0
         if pct < 0 then pct = 0 elseif pct > 100 then pct = 100 end
-        host.fill_area(tx, b.y1 - 5, tw, 3, ui.LIGHT)
+        host.fill_area(tx, b.y1 - 9, tw, 5, ui.LIGHT)
         if pct > 0 then
-            host.fill_area(tx, b.y1 - 5,
-                math.max(3, math.floor(tw * pct / 100 + 0.5)), 3, ui.DARK)
+            host.fill_area(tx, b.y1 - 9,
+                math.max(3, math.floor(tw * pct / 100 + 0.5)), 5, ui.DARK)
         end
     end
     -- выделение («синхронизировать отмеченные») — рамка карточки
@@ -310,12 +379,10 @@ function Menu:paint()
         ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.BLACK)
     host.draw_text(CLOSE_ZONE, 0, w - CLOSE_ZONE - ui.MARGIN, ui.HEADER_H,
         tostring(self.title or ""), ui.ALIGN_LEFT + ui.VALIGN_MIDDLE, ui.BLACK)
-    -- полоса-переключатель вида / «← Назад» (если заданы)
-    self._toggle_zones = nil
+    -- полоса-тулбар: «← Выход» (левая треть) / «Сортировка» (центр) /
+    -- «Вид: …» (правая треть) — зоны накрывают шапку и верхний статус
+    self._toggle_zones = paint_toolbar(self)
     local top_extra = body_top_offset(self)
-    if top_extra > 0 then
-        self._toggle_zones = paint_toggle(self)
-    end
     -- разметка и срез текущей страницы
     local blocks, npages = self:layout()
     if (self._page or 1) > npages then self._page = npages end
@@ -413,11 +480,16 @@ function Menu:paint()
 end
 
 function Menu:handle_tap(x, y)
-    -- полоса-переключатель: «← Назад» (id=4) и сам переключатель (id=5)
+    -- тулбар: «← Выход» (id=4), «Сортировка» (id=6), «Вид» (id=5); зоны
+    -- начинаются от y=0 — тап в шапке/верхнем статусе над кнопкой её жмёт
     for _, z in ipairs(self._toggle_zones or {}) do
         if x >= z.x0 and x <= z.x1 and y >= z.y0 and y <= z.y1 then
-            if z.id == 4 and self.back and self.back.callback then
-                self.back.callback()
+            if z.id == 4 then
+                local cb = self.back and self.back.callback
+                if not cb and self.close_callback then cb = self.close_callback end
+                if cb then cb() end
+            elseif z.id == 6 and self.sort and self.sort.callback then
+                self.sort.callback()
             elseif z.id == 5 and self.toggle and self.toggle.callback then
                 self.toggle.callback()
             end
