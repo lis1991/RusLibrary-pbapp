@@ -10,8 +10,11 @@ card_page_fetch/card_page_pool) и host.draw_image_data держит тольк�
 {cache}/{workId}/cover.img остаётся — это не кеш карточек, а заготовка
 для встраивания обложки в FB2 (файл книги — не оперативка).
 
-Формат — jpeg/png/gif/bmp по магическим байтам; webp НЕ отдаём:
-прошивка webp не декодирует, а CDN перекодирует по format=jpeg
+Формат — jpeg/png/gif/bmp по магическим байтам; webp пропускается только
+если хост умеет его декодировать (host.webp_to_png, вендоренная libwebp:
+карточки рисуют через draw_image_data, FB2 — через ensureEmbeddable).
+На старом бинаре (Lua обновлён без пересборки) — прежнее поведение:
+webp НЕ отдаём, CDN перекодирует по format=jpeg
 (ATImageConv.adaptImageUrl делает это автоматически).
 
 Функции:
@@ -38,6 +41,13 @@ local host = require("host") -- журнал этапов докачки (at_cov
 
 local ATCovers = {}
 
+-- Возможность хоста: webp декодируется вендоренной libwebp (webp_conv.c).
+-- На старом бинаре функции нет — Lua-обновление без пересборки ничего
+-- не ломает: карточки честно рисуют заглушку, как раньше.
+local function webp_ok()
+    return type(host) == "table" and type(host.webp_to_png) == "function"
+end
+
 function ATCovers.fetch(url)
     if not url or url == "" then return nil end
     local ok, Client = pcall(require, "AuthorTodayClient")
@@ -45,7 +55,8 @@ function ATCovers.fetch(url)
     local download = Client:downloadImage(url)
     if not download.ok or not download.data then return nil end
     local mime = ATImageConv.sniffMime(download.data)
-    if not mime or mime == "image/webp" then return nil end
+    if not mime then return nil end
+    if mime == "image/webp" and not webp_ok() then return nil end
     return download.data
 end
 
@@ -61,7 +72,7 @@ function ATCovers.fetch_card(card)
     if card.cover_path then
         local data = Storage:readFile(card.cover_path)
         local mime = data and ATImageConv.sniffMime(data) or nil
-        if mime and mime ~= "image/webp" then return data end
+        if mime and (mime ~= "image/webp" or webp_ok()) then return data end
         host.log("at_covers: локальной обложки нет (",
             tostring(card.cover_id), ")")
     end
@@ -88,13 +99,21 @@ end
 --[[ Вставить обложку в FB2-строку. Правила схемы: <coverpage> идёт внутри
 <title-info> до <sequence>/<lang>; <binary> — перед закрывающим
 </FictionBook>. Возвращает НОВУЮ строку или nil, если вставлять нечего:
-xml не похож на FB2, <coverpage> уже есть, нет title-info, данные webp
-(прошивка его не покажет). ]]
+xml не похож на FB2, <coverpage> уже есть, нет title-info, данные webp,
+которые нечем конвертировать (host.webp_to_png нет — прошивка webp
+в FB2 не покажет).
+]]
 function ATCovers.injectFb2Cover(xml, data, mime)
     if type(xml) ~= "string" or type(data) ~= "string" or #data == 0 then
         return nil
     end
-    if mime == "image/webp" then return nil end -- прошивка webp не покажет
+    if mime == "image/webp" then
+        -- конвертация webp → PNG силами C-хоста (вендоренная libwebp);
+        -- возможности нет — прежний отказ, FB2 без обложки
+        local conv = ATImageConv.ensureEmbeddable(data, mime)
+        if not conv.converted then return nil end
+        data, mime = conv.data, conv.mime
+    end
     if xml:find("<FictionBook", 1, true) == nil
         or xml:find("<coverpage", 1, true) ~= nil then
         return nil

@@ -8,7 +8,11 @@
 
 **C-хост (`host/`)** — небольшой бинарь для PocketBook, который запускается прошивкой и исполняет весь интерфейс:
 
-- `main.c` — цикл событий InkView, рисование, декодирование картинок через декодеры прошивки (`LoadImageToFormat`/`LoadJPEG`/`LoadPNGStretch`);
+- `main.c` — цикл событий InkView, рисование, декодирование картинок через декодеры прошивки (`LoadImageToFormat`/`LoadJPEG`/`LoadPNGStretch`); webp сюда не попадает — прошивка его не берёт, для него отдельный путь;
+- `webp_conv.c` — декод WebP вендоренной libwebp (только декод, вендорится статически, как SQLite — `make webp` / шаг CI). Два выхода:
+  - **карточки**: `draw_image_data` для webp-данных вызывает `webp_decode_bitmap(data, len, w, h)` — декод СРАЗУ в 8-битный серый битмап в размер ячейки (`use_scaling`, полный RGBA-буфер не выделяется: обложка 1540x2200 обходится ~30 КБ вместо ~13 МБ), прозрачность — композит на белый, временный файл не нужен. Память под битмап — прошивочный `NewBitmapWithFormat` (dlsym), fallback — ручная сборка `ibitmap`;
+  - **FB2**: `host.webp_to_png(data, max_dim)` — PNG (RGBA, без потерь). Deflate — `compress2` через dlsym, если в процессе есть zlib; иначе stored-блоки (несжатый, но валидный PNG). CRC32/Adler32 считаются сами, зависимости от libz нет;
+  - Lua-слой проверяет наличие `host.webp_to_png` перед webp-ветками (ATCovers, yb_covers, ATImageConv): Lua можно обновить без пересборки бинаря — старое поведение сохранится.
 - `http.c` — вся сеть на libcurl (статическая, с mbedTLS и zlib);
 - `pbdb.c` — доступ к системной базе PocketBook (SQLite, `explorer-3.db`) для двустороннего моста прогресса чтения;
 - `crashlog.c` — общий журнал приложения;
@@ -58,6 +62,7 @@ return {
 ```sh
 make luajit  PBSDK=<путь к SDK-B288>   # LuaJIT 2.1 для ARM (клон + кросс-сборка)
 make sqlite                            # SQLite-амальгамация (скачивает)
+make webp                              # libwebp 1.5.0, только декод (скачивает)
 PBSDK=<путь к SDK-B288> make pb        # кросс-компиляция C-хоста
 PBSDK=<путь к SDK-B288> make package   # ruslibrary.zip
 ```
@@ -72,7 +77,8 @@ PBSDK=<путь к SDK-B288> make package   # ruslibrary.zip
 
 - **Смоук** (на ПК, LuaJIT): `luajit tests/smoke_test.lua` — проверки клиента Author.Today, мостов к C-хосту, тулбара и карточек, клиентов Яндекс Книг (REST v5 + мобильные витрины), ЛитРес и WB Книг;
 - **E2E обложек**: `luajit tests/at_covers_e2e.lua` — сквозная проверка на настоящих байтах обложки (`fixtures/at_cover_real.jpeg`);
-- `make desktop-check` — синтаксис C-хоста.
+- **webp-поддержка Lua-слоя**: `luajit tests/webp_support_test.lua` — гейт `host.webp_to_png` (новый бинарь/старый), конвертация для FB2, приём webp-обложек карточками (`fixtures/tiny_real.webp`). Сам декод libwebp проверяется настольным прогоном C-части (обе ветки deflate — zlib и stored — сверены с PIL пиксель-в-пиксель);
+- `make desktop-check` — синтаксис C-хоста (включая `webp_conv.c`; без скачанной libwebp компилируется через `__has_include` с ручными объявлениями API).
 
 ## Обновление Lua-кода на устройстве без пересборки
 

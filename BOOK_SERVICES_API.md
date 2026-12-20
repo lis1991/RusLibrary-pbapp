@@ -115,7 +115,9 @@ REST v5 (анонимно, `x-verified: live 2026-12-20`):
 Обложки — только webp:
 `https://books-basket-{NN}.wbbasket.ru/vol0/cover/p/{id}/max.webp`,
 шард `NN` — из `basket_id`, с ВЕДУЩИМ НУЛЁМ (`books-basket-01`). Прошивка
-PocketBook webp не декодирует — в модуле списки рисуются простым видом.
+PocketBook webp не декодирует — приложение вендорит libwebp (только декод)
+в C-хост и рисует webp-обложки само; вид-карточек для WB пока не включён,
+списки рисуются простым видом.
 `platform_type` — ТОЛЬКО ЦЕЛОЕ (ALL=0, MOBILE=1, WEB=2, IOS=3, ANDROID=4);
 строка "WEB" даёт `bad_request: strconv.Atoi`. Скачивание контента
 (ридер-контур) исследованием сознательно не покрывался — в модуле его нет.

@@ -41,28 +41,51 @@ SQLITE_URL ?= https://sqlite.org/2025/sqlite-amalgamation-3500400.zip
 SQLITE_DIR ?= ../sqlite-amalgamation-3500400
 SQLITE_C   := $(SQLITE_DIR)/sqlite3.c
 
+# libwebp (декод WebP для обложек/картинок — прошивка webp не берёт):
+# make webp скачивает исходники, копирует заглушку config.h и компилирует
+# ТОЛЬКО декод-сабсет (src/dec + src/dsp/src/utils без кодировщиков)
+# прямо в бинарь хоста, как sqlite. host/webp_conv.c зовёт его API.
+WEBP_URL  ?= https://github.com/webmproject/libwebp/archive/refs/tags/v1.5.0.tar.gz
+WEBP_DIR  ?= ../libwebp-1.5.0
+# Энкодерные файлы (enc*, lossless_enc*, cost*, ssim* и в utils
+# bit_writer/huffman_encode/quant_levels) декодеру не нужны — они дали бы
+# сотни КБ впустую. NEON/SSE/MIPS-варианты компилируются сами: без
+# соответствующих флагов компилятора эти файлы пустые. Фильтр по BASENAME
+# (filter-out с одним %; несколько % в шаблонах make не поддерживает),
+# затем возврат полного пути через addprefix.
+WEBP_DSP_BASE := $(notdir $(wildcard $(WEBP_DIR)/src/dsp/*.c))
+WEBP_DSP      := $(addprefix $(WEBP_DIR)/src/dsp/,$(filter-out enc.c enc_%.c lossless_enc%.c ssim%.c cost%.c,$(WEBP_DSP_BASE)))
+WEBP_UTL_BASE := $(notdir $(wildcard $(WEBP_DIR)/src/utils/*.c))
+WEBP_UTL      := $(addprefix $(WEBP_DIR)/src/utils/,$(filter-out bit_writer%.c huffman_encode%.c quant_levels_utils%.c,$(WEBP_UTL_BASE)))
+WEBP_C        := $(wildcard $(WEBP_DIR)/src/dec/*.c) $(WEBP_DSP) $(WEBP_UTL)
+
 CURL_DIR  ?= /usr/local/pocketbook-curl
 
 CFLAGS    := -O2 -Wall -std=gnu99 \
-             -DAT_DEFAULT_DATA_DIR=\"$(DATA_DIR)\" \
-             -DAT_APP_DIR=\"/mnt/ext1/$(APP_DIR)\" \
-             -I$(LUAJIT_INC) -I$(SQLITE_DIR) $(SDK_INCS)
+	     -DAT_DEFAULT_DATA_DIR=\"$(DATA_DIR)\" \
+	     -DAT_APP_DIR=\"/mnt/ext1/$(APP_DIR)\" \
+	     -I$(LUAJIT_INC) -I$(SQLITE_DIR) \
+	     -I$(WEBP_DIR) -I$(WEBP_DIR)/src $(SDK_INCS)
 LDFLAGS   := -o $(APP_NAME) \
-             $(LUAJIT_A) -lm -ldl -lpthread \
-             $(SDK_LIBS) -linkview -ljpeg -lpthread -lm -ldl \
-             -L$(CURL_DIR)/lib -lcurl
+	     $(LUAJIT_A) -lm -ldl -lpthread \
+	     $(SDK_LIBS) -linkview -ljpeg -lpthread -lm -ldl \
+	     -L$(CURL_DIR)/lib -lcurl
 
 # ------------------------------------------------------------------
 
-.PHONY: pb package desktop-check luajit sqlite clean
+.PHONY: pb package desktop-check luajit sqlite webp clean
 
 pb: | $(APP_NAME)
 	@test -n "$(PBSDK)" || { echo "ОШИБКА: укажите PBSDK=<путь к SDK-B288> (или используйте docker-образ из форка pocketbook-coolreader)"; exit 1; }
+	@test -f "$(WEBP_DIR)/src/webp/config.h" || { echo "ОШИБКА: нет libwebp — сначала 'make webp' (декод WebP для обложек)"; exit 1; }
 	@echo "OK"
 
-$(APP_NAME): host/main.c host/http.c host/pbdb.c host/crashlog.c host/inkview_stub.h $(SQLITE_C)
+$(APP_NAME): host/main.c host/http.c host/pbdb.c host/crashlog.c host/webp_conv.c \
+             host/inkview_stub.h $(SQLITE_C) $(WEBP_C)
 	@test -n "$(PBSDK)" || { echo "ОШИБКА: укажите PBSDK=<путь к SDK-B288>"; exit 1; }
-	$(CC) $(CFLAGS) host/main.c host/http.c host/pbdb.c host/crashlog.c $(SQLITE_C) $(LDFLAGS)
+	@test -f "$(WEBP_DIR)/src/dec/webp_dec.c" || { echo "ОШИБКА: нет libwebp — сначала 'make webp' (декод WebP для обложек)"; exit 1; }
+	$(CC) $(CFLAGS) host/main.c host/http.c host/pbdb.c host/crashlog.c \
+	        host/webp_conv.c $(WEBP_C) $(SQLITE_C) $(LDFLAGS)
 	@echo "OK: $(APP_NAME) собран"
 
 # LuaJIT 2.1 для ARM: стандартная кросс-сборка LuaJIT (HOST_CC — хостовый gcc).
@@ -101,6 +124,18 @@ sqlite:
 	curl -fsSL --retry 3 -o /tmp/sqlite-amalgamation.zip "$(SQLITE_URL)"
 	unzip -q -o /tmp/sqlite-amalgamation.zip -d $(SQLITE_DIR)/..
 
+# libwebp: релизный тарбол 1.5.0; собираем только декод (см. WEBP_C выше).
+# Репозиторий libwebp не содержит config.h (его генерирует configure) —
+# копируем заглушку host/webp_config.h: все фичи-макросы опциональны,
+# дефолт — портируемый C без SIMD (NEON/SSE включаются компилятором сами).
+webp:
+	curl -fsSL --retry 3 -o /tmp/libwebp.tgz "$(WEBP_URL)"
+	rm -rf $(WEBP_DIR) && mkdir -p $(WEBP_DIR)
+	tar -xzf /tmp/libwebp.tgz -C $(WEBP_DIR) --strip-components=1
+	cp host/webp_config.h $(WEBP_DIR)/src/webp/config.h
+	test -f $(WEBP_DIR)/src/dec/webp_dec.c
+	test -f $(WEBP_DIR)/src/webp/config.h
+
 # Проверка синтаксиса на ПК без PocketBook SDK: подставной inkview_stub.h,
 # настоящие заголовки LuaJIT, libcurl и SQLite.
 #   make desktop-check LUAJIT_INC=<src LuaJIT> CURL_INC=<include curl> [SQLITE_DIR=<амальгамация>]
@@ -108,7 +143,8 @@ desktop-check:
 	gcc -fsyntax-only -std=gnu99 -Wall -DAT_HOST_DESKTOP \
 	        -DAT_DEFAULT_DATA_DIR="\"$(DATA_DIR)\"" -DAT_APP_DIR="\"/mnt/ext1/$(APP_DIR)\"" \
 	        -I$(LUAJIT_INC) -I$(CURL_INC) -I$(SQLITE_DIR) \
-	        host/main.c host/http.c host/pbdb.c host/crashlog.c
+	        -I$(WEBP_DIR) -I$(WEBP_DIR)/src \
+	        host/main.c host/http.c host/pbdb.c host/crashlog.c host/webp_conv.c
 	@echo "OK: синтаксис C-хоста корректен"
 
 clean:

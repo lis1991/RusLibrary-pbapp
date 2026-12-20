@@ -10,11 +10,14 @@ ATImageConv.lua — подготовка изображений Author.Today к 
        - параметр format=webp из URL вырезается;
        - заголовок Accept: image/jpeg,image/png,*/*;q=0.8.
   2) если сервер всё-таки отдал webp (порт FB2Image.convert, canvas-декод):
-       в браузере оригинал рисует картинку на canvas и перекодирует в JPEG;
-       в KOReader вместо canvas декодируем через libwebp
-       (ui/renderimage → BlitBuffer) и перекодируем в PNG (bb:writePNG) —
-       JPEG-энкодера в KOReader нет, зато PNG отображается всеми читалками.
-       При неудаче конвертации картинка оставляется как есть (свежие сборки
+       в KOReader оригинал рисуется на canvas и перекодируется в JPEG;
+       у нас два пути вместо canvas:
+       а) C-хост Rus.Library: host.webp_to_png(data, max_dim) —
+          декод вендоренной libwebp (host/webp_conv.c) и PNG-энкодер в C;
+       б) в KOReader (ui/renderimage → BlitBuffer) и перекодирование в PNG
+          (bb:writePNG) — JPEG-энкодера в KOReader нет, зато PNG
+          отображается всеми читалками.
+       При неудаче обоих путей картинка оставляется как есть (свежие сборки
        KOReader читают webp в FB2 и без конвертации).
 
 Формат скачанного файла определяется по магическим байтам (sniffMime):
@@ -22,12 +25,17 @@ ATImageConv.lua — подготовка изображений Author.Today к 
 изображения в книге на сайте».
 
 adaptImageUrl/sniffMime/isWebp чистые и тестируются офлайн; convertToPng
-работает только внутри KOReader (проверяется через pcall).
+работает в C-хосте Rus.Library и внутри KOReader (проверяется через pcall).
 ]]
 
-local ATImageConv = { VERSION = "1.0.0" }
+local ATImageConv = { VERSION = "1.0.1" }
 
 ATImageConv.IMAGE_ACCEPT = "image/jpeg,image/png,*/*;q=0.8"
+
+-- Ограничение длинной стороны PNG при встраивании в FB2: страницы ридера
+-- ~758 px, картинки AT не больше ~1200 px — 800 хватает с запасом и не
+-- раздувает книгу (PNG без zlib-дефлята хранится stored-блоками).
+ATImageConv.PNG_MAX_DIM = 800
 
 -- ------------------------------------------------------------------
 -- Чистые функции (тестируются офлайн)
@@ -83,13 +91,26 @@ function ATImageConv.adaptImageUrl(url)
     return base .. "?" .. table.concat(params, "&")
 end
 
--- ------------------------------------------------------------------
--- Конвертация webp → PNG (только внутри KOReader)
+-- Конвертация webp → PNG (C-хост Rus.Library и KOReader)
 -- ------------------------------------------------------------------
 
--- Декодирует webp через KOReader (libwebp/mupdf) и кодирует в PNG-файл.
--- Возвращает байты PNG или nil.
-local function convertToPng(data, tmp_dir)
+-- Путь а: наш C-хост (host/webp_conv.c) — вендоренная libwebp + PNG-энкодер.
+-- В KOReader модуля host нет (pcall), в тестах host-мок может не иметь
+-- webp_to_png (проверка типа) — в обоих случаях честно возвращаем nil.
+local function hostWebpToPng(data, max_dim)
+    local ok_host, host_mod = pcall(require, "host")
+    if not ok_host or type(host_mod) ~= "table"
+        or type(host_mod.webp_to_png) ~= "function" then
+        return nil
+    end
+    local ok_png, png = pcall(host_mod.webp_to_png, data, max_dim or 0)
+    if ok_png and type(png) == "string" and #png > 0 then return png end
+    return nil
+end
+
+-- Путь б: KOReader (libwebp/mupdf через ui/renderimage) + bb:writePNG.
+-- Декодирует webp и кодирует в PNG-файл. Возвращает байты PNG или nil.
+local function koreaderToPng(data, tmp_dir)
     local ok, RenderImage = pcall(require, "ui/renderimage")
     if not ok or not RenderImage then return nil end
 
@@ -132,23 +153,24 @@ local function convertToPng(data, tmp_dir)
     return png
 end
 
---[[
-Готовит скачанные байты к встраиванию в FB2.
+--[[ Готовит скачанные байты к встраиванию в FB2.
 Возвращает { data = …, mime = …, converted = bool }.
   - формат уточняется по магическим байтам;
-  - webp конвертируется в PNG (порты FB2Image.convert); при неудаче
-    возвращается исходная картинка.
+  - webp конвертируется в PNG (сначала C-хост, затем KOReader-путь);
+    при неудаче обоих возвращается исходная картинка.
 ]]
 function ATImageConv.ensureEmbeddable(data, mime, tmp_dir)
     local sniffed = ATImageConv.sniffMime(data) or mime or "image/jpeg"
     if sniffed ~= "image/webp" then
         return { data = data, mime = sniffed, converted = false }
     end
-    local png = convertToPng(data, tmp_dir)
+    local png = hostWebpToPng(data, ATImageConv.PNG_MAX_DIM)
+        or koreaderToPng(data, tmp_dir)
     if png then
         return { data = png, mime = "image/png", converted = true }
     end
-    -- конвертация недоступна (вне KOReader) или не удалась: оставляем как есть
+    -- конвертация недоступна (вне C-хоста и KOReader) или не удалась:
+    -- оставляем как есть
     return { data = data, mime = sniffed, converted = false }
 end
 

@@ -330,6 +330,24 @@ jobs:
           mv sqlite-amalgamation-3500400 sqlite
           test -f sqlite/sqlite3.c && test -f sqlite/sqlite3.h
 
+      - name: Fetch libwebp (декод WebP — прошивка webp не берёт)
+        # Обложки WB — ТОЛЬКО webp (реальные до 1540x2200), Yandex avatars
+        # отдают webp регулярно. Прошивочный LoadImageToFormat webp не
+        # понимает, поэтому вендорим libwebp 1.5.0 (только декод) прямо в
+        # бинарь хоста — как SQLite, одним шагом без системы сборки.
+        # config.h репозиторий не содержит (генерирует configure) — кладём
+        # заглушку host/webp_config.h: все фичи-макросы опциональны.
+        run: |
+          set -e
+          WEBP_VER="1.5.0"
+          curl -fsSL --retry 3 -o webp.tgz \
+            "https://github.com/webmproject/libwebp/archive/refs/tags/v${WEBP_VER}.tar.gz"
+          tar xzf webp.tgz
+          mv "libwebp-${WEBP_VER}" webp
+          cp host/webp_config.h webp/src/webp/config.h
+          test -f webp/src/dec/webp_dec.c
+          test -f webp/src/webp/config.h
+
       - name: Build zlib + mbedTLS + curl (ARM, static)
         # Страховка от зависших сетевых операций: шаг обязан уложиться
         # (штатно ~5-10 мин), иначе падение с внятным таймаутом.
@@ -419,6 +437,7 @@ jobs:
             -I inkview/${INKVIEW_VER} \
             -I 3rdparty/include \
             -I sqlite \
+            -I webp -I webp/src \
             -DAT_APP_DIR=\"/mnt/ext1/applications/${APP}\" \
             -DAT_DEFAULT_DATA_DIR=\"/mnt/ext1/${APP}\""
           mkdir -p build
@@ -428,6 +447,20 @@ jobs:
           # SQLite-амальгамация — отдельный .o: тяжёлый файл (-O2 ~30 сек),
           # линкуется статически как остальные библиотеки.
           "$CC" $CFLAGS_ALL -c sqlite/sqlite3.c -o build/sqlite3.o
+          # libwebp — только декод: энкодерные файлы (enc*, lossless_enc*,
+          # cost*, ssim* и в utils bit_writer/huffman_encode/quant_levels)
+          # декодеру не нужны; NEON/SSE/MIPS-варианты без соответствующих
+          # флагов компилятора пустые. random_utils НУЖЕН (дизеринг
+          # VP8InitRandom), thread_utils НУЖЕН idec. Состав сверен с
+          # настольным прогоном (scripts не в репо): 62 файла.
+          WEBP_LIST="$(ls webp/src/dec/*.c webp/src/dsp/*.c webp/src/utils/*.c \
+            | grep -vE '/(enc|cost|ssim|lossless_enc)' \
+            | grep -vE '/(bit_writer|huffman_encode|quant_levels_utils)')"
+          test "$(echo "$WEBP_LIST" | wc -l)" -ge 60 \
+            || { echo "::error::Список декода libwebp подозрительно мал"; exit 1; }
+          for f in $WEBP_LIST; do
+            "$CC" $CFLAGS_ALL -c "$f" -o "build/webp_$(basename "${f%.c}").o"
+          done
           # Линкуемся со статическими LuaJIT, curl, mbedTLS, zlib и стабом
           # libinkview.so: в бинаре останется DT_NEEDED libinkview.so — его
           # даст прошивка. Статические библиотеки ДО бинарей зависимостей.

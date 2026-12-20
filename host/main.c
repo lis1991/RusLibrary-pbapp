@@ -66,6 +66,15 @@ int l_db_close(lua_State *L);
 int l_db_current_profile(lua_State *L);
 void pbdb_init(lua_State *L);
 
+/* WebP (webp_conv.c): прошивка webp не декодирует — вендоренная libwebp
+ * (только декод; см. make webp). Два выхода: серый битмап в размер ячейки
+ * (draw_image_data) и PNG для встраивания в FB2 (host.webp_to_png). */
+int webp_sniff(const char *data, size_t len);
+ibitmap *webp_decode_bitmap(const char *data, size_t len,
+                            int max_w, int max_h);
+unsigned char *webp_decode_png(const char *data, size_t len,
+                               int max_dim, size_t *out_len);
+
 /* Общий журнал приложения (crashlog.c): <папка данных>/ruslibrary.log — в нём
  * и вехи старта/CRASH/подробный debug, и строки host.log (c_log ниже). */
 void crashlog_install(void);
@@ -333,8 +342,10 @@ static int l_text_height(lua_State *L)
  * БЕЗ коррекций яркости/контраста. Умеет читать только файл, поэтому байты
  * на мгновение пишутся во временный файл /tmp (tmpfs, оперативка; файл
  * удаляется сразу после декодирования — ничего не остаётся). Формат прошивка
- * определяет сама по содержимому (jpeg/png/gif/bmp/tiff); webp отсекаем по
- * магическим байтам заранее — прошивка его не берёт.
+ * определяет сама по содержимому (jpeg/png/gif/bmp/tiff). WebP идёт ДРУГИМ
+ * путём: прошивка его не берёт, поэтому до temp-файла данные отдаются
+ * вендоренной libwebp (webp_conv.c) — декод сразу в серый битмап в размер
+ * ячейки, без временного файла вовсе.
  *
  * ВАЖНО, почему НЕ LoadJPEG(path, w, h, br, co, proportional) как основного
  * декодера: её br и co — это ЯРКОСТЬ и КОНТРАСТ (inkview.h SDK 6.12,
@@ -397,8 +408,8 @@ static ibitmap *decode_image_data(const char *path, const char *data,
                  p_load_bitmap ? "bmp" : "-");
     }
 
-    /* формат — по магическим байтам; webp/неизвестное не декодируем:
-     * прошивка webp не берёт (см. шапку) */
+    /* формат — по магическим байтам; jpeg/png/gif/bmp — прошивочные
+     * декодеры, webp — вендоренная libwebp (ветка ниже) */
     int known = 0;
     if (len >= 3 && data[0] == (char)0xFF && data[1] == (char)0xD8) known = 1;
     else if (len >= 8 && memcmp(data, "\211PNG\r\n\032\n", 8) == 0) known = 1;
@@ -483,6 +494,16 @@ static int l_draw_image_data(lua_State *L)
     }
 
     if (!bm) {
+        if (webp_sniff(data, len)) {
+            /* webp прошивка не берёт — вендоренная libwebp (webp_conv.c):
+             * декод СРАЗУ в серый битмап в размер ячейки (use_scaling,
+             * полный RGBA-буфер не выделяется) и без временного файла;
+             * размер ячейки нужен и для ключа кеша — совпадает */
+            bm = webp_decode_bitmap(data, len, w, h);
+            if (!bm)
+                logmarkf("draw_image_data: webp не декодирован (%u байт)",
+                         (unsigned)len);
+        } else {
         /* декодирование: байты на мгновение — во временный файл /tmp
          * (tmpfs, оперативка), сразу после декодера файл удаляется */
         char tmpl[] = "/tmp/ruslibrary_img_XXXXXX";
@@ -509,6 +530,7 @@ static int l_draw_image_data(lua_State *L)
         bm = decode_image_data(tmpl, data, len, w, h);
         unlink(tmpl); /* файл больше не нужен — decoded остаётся в RAM */
         if (!bm) { lua_pushboolean(L, 0); return 1; }
+        }
 
         slots[next_slot].hash = hash;
         slots[next_slot].w = w;
@@ -554,6 +576,35 @@ static int l_draw_image_data(lua_State *L)
     lua_pushboolean(L, 1);
     return 1;
 }
+
+/* host.webp_to_png(data [, max_dim]) -> строка PNG (RGBA) | nil, err —
+ * декод webp силами вендоренной libwebp. Lua использует для
+ * webp-картинок при встраивании в FB2 (ATImageConv.ensureEmbeddable);
+ * max_dim ограничивает длинную сторону (без увеличения), 0/nil —
+ * исходный размер. PNG хранит альфу; deflate — compress2, если в
+ * процессе есть zlib, иначе stored-блоки (см. webp_conv.c). */
+static int l_webp_to_png(lua_State *L)
+{
+    size_t len = 0, plen = 0;
+    const char *data = luaL_checklstring(L, 1, &len);
+    int max_dim = (int)luaL_optinteger(L, 2, 0);
+    unsigned char *png;
+    if (!webp_sniff(data, len)) {
+        lua_pushnil(L);
+        lua_pushliteral(L, "not webp");
+        return 2;
+    }
+    png = webp_decode_png(data, len, max_dim, &plen);
+    if (!png) {
+        lua_pushnil(L);
+        lua_pushliteral(L, "decode failed");
+        return 2;
+    }
+    lua_pushlstring(L, (const char *)png, plen);
+    free(png);
+    return 1;
+}
+
 /* host.update(mode) — mode: "full" | "partial" | "hq" */
 static int l_update(lua_State *L)
 {
@@ -1225,6 +1276,7 @@ static int handler(int type, int par1, int par2)
                     { "draw_text",     l_draw_text },
                     { "text_height",   l_text_height },
                     { "draw_image_data", l_draw_image_data },
+                    { "webp_to_png",     l_webp_to_png },
                     { "update",        l_update },
                     { "update_done",   l_update_done },
                     { "hourglass",     l_hourglass },
