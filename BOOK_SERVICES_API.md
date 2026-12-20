@@ -119,8 +119,31 @@ PocketBook webp не декодирует — приложение вендор�
 в C-хост и рисует webp-обложки само; вид-карточек для WB пока не включён,
 списки рисуются простым видом.
 `platform_type` — ТОЛЬКО ЦЕЛОЕ (ALL=0, MOBILE=1, WEB=2, IOS=3, ANDROID=4);
-строка "WEB" даёт `bad_request: strconv.Atoi`. Скачивание контента
-(ридер-контур) исследованием сознательно не покрывался — в модуле его нет.
+строка "WEB" даёт `bad_request: strconv.Atoi`.
+
+### Ридер-контур WB Книг (разведка 2026-12-20, чтение ещё НЕ реализовано)
+
+Веб-ридер books.wildberries.ru/reader — **EPUB.js** поверх file-storage,
+тот же паттерн, что у Яндекс Книг (OPF-публикация + файлы глав, из которых
+можно собрать EPUB у себя):
+
+- фронт: Next.js, бандлы на `books-basket-01.wbbasket.ru/vol0/front-assets/…`;
+  в бандлах — epub.js, стори `BookReaderPage`/`BookReaderSettingsStore`;
+- файлы публикации — `POST https://file-storage.wb.ru/v2/content/book`
+  с телом `{"path": …}`; через антибот-домен работает и прокси
+  `POST https://books.wildberries.ru/api/file-storage/v2/content/book`;
+- первый запрос `{"path": contentPath}` возвращает JSON
+  `{toc, size, content, base_path}` — база публикации и пути к OPF/NCX;
+  дальше ресурсы постами `{"path": base_path + "/" + файл}` (responseType
+  blob). Семпл: `vol{N}/book/{id}/sample/...`; для полных книг префикс тот же
+  (`v2/content/book` — константа из фронтенда; семпл-вариант —
+  `v2/content/book/{id}/sample`);
+- **неизвестное**: формат `contentPath` для полной книги. Он выдаётся только
+  SSR-страницей /reader/{id}, а HTML-страницы держатся антиботом WBaaS за
+  JS-челленджем (токен x_wbaas_token привязан к IP/UA браузера; API-пути
+  при этом проходят с куками из экспорта). Для закрытия вопроса достаточно
+  HAR открытой страницы ридера из браузера — дальше собирается тот же
+  конвейер, что у Яндекс Книг (yb_opf.parse → fetch → EPUB).
 
 ## Общие правила
 

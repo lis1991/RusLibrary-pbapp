@@ -285,6 +285,76 @@ mock_host.fs_mode = function(p)
     return real_fs_mode(p)
 end
 
+-- ----------------------------------------------------------------
+-- Зашифрованное хранилище кук (cookievault, 0016): тот же контракт
+-- host.db_*, своя in-memory таблица. Диспетчер — по тексту SQL, как у
+-- books_settings выше: запросы cookievault фиксированы. do…end — лимит
+-- LuaJIT: 200 локалов main-чанка.
+-- ----------------------------------------------------------------
+do
+local vault_rows = {} -- [service|name|domain] = { service,name,domain,path,expiry,secure,iv,value,updated }
+local real_db_open = mock_host.db_open
+mock_host.db_open = function(path, busy)
+    if tostring(path):find("cookies_vault%.db") then
+        return { vault = true, busy = busy }
+    end
+    return real_db_open(path, busy)
+end
+local real_db_exec = mock_host.db_exec
+mock_host.db_exec = function(h, sql, ...)
+    local params = { ... }
+    if sql:find("INSERT OR REPLACE INTO cookies", 1, true) then
+        vault_rows[table.concat({ params[1], params[2], params[3] }, "|")] = params
+        return 1
+    elseif sql:find("DELETE FROM cookies", 1, true) then
+        local n = 0
+        for k, row in pairs(vault_rows) do
+            if row[1] == params[1] then vault_rows[k] = nil; n = n + 1 end
+        end
+        return n
+    elseif sql:find("CREATE TABLE", 1, true) then
+        return 0
+    end
+    return real_db_exec(h, sql, ...)
+end
+local real_db_query = mock_host.db_query
+mock_host.db_query = function(h, sql, ...)
+    local params = { ... }
+    if sql:find("FROM cookies WHERE service", 1, true) then
+        local out = {}
+        for _, row in pairs(vault_rows) do
+            if row[1] == params[1] then
+                out[#out + 1] = { row[2], row[3], row[4], row[5],
+                    row[6], row[7], row[8], row[9] }
+            end
+        end
+        table.sort(out, function(a, b)
+            return tostring(a[1]) < tostring(b[1])
+        end)
+        return out
+    elseif sql:find("GROUP BY service", 1, true) then
+        local agg, order = {}, {}
+        for _, row in pairs(vault_rows) do
+            local s = row[1]
+            if agg[s] then
+                agg[s][1] = agg[s][1] + 1
+                agg[s][2] = math.max(agg[s][2], row[9])
+            else
+                agg[s] = { 1, row[9] }
+                order[#order + 1] = s
+            end
+        end
+        table.sort(order)
+        local out = {}
+        for _, s in ipairs(order) do
+            out[#out + 1] = { s, agg[s][1], agg[s][2] }
+        end
+        return out
+    end
+    return real_db_query(h, sql, ...)
+end
+end -- do (vault-мок, лимит локалов)
+
 -- маршруты POST-эндпоинтов прогресса/полки — чтобы клиент дошёл до записи
 -- запроса в requests_seen без ретраев
 mock_routes[#mock_routes + 1] = {
@@ -2148,6 +2218,153 @@ check("bs: gql_mobile — неизвестная операция без сет�
 
 end
 smoke_section17()
+
+------------------------------------------------------------------------
+-- 18. Cookievault (шифрованное хранилище кук) + sanitize_ncx (0016).
+-- do…end: лимит LuaJIT — 200 локалов main-чанка, секция не добавляет
+-- локалов верхнего уровня.
+------------------------------------------------------------------------
+
+do
+local function smoke_section18()
+print("-- cookievault (шифрованное хранилище)")
+
+-- 18.1 AES: вектор openssl (ключ/IV/шифртекст зафиксированы байт-в-байт)
+local aes = require("aes_cipher")
+local key = string.char(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31)
+local iv = string.char(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+    29, 30, 31)
+local aes_plain = "LoginCookie=secret_value_12345; x_wbaas_token=abc.def.ghi"
+local aes_ct = aes.cbc_encrypt(aes_plain, key, iv)
+local aes_expect = "\xc9\x86\xb2\xbd\x09\xc8\x29\x92\xca\xe4\x13\x60"
+    .. "\x03\x89\xa7\xdc\x7f\x6e\xb3\xc5\x01\x56\x58\x40\x33\x8c\x5c\x45"
+    .. "\x1b\x14\x2a\xef\x5b\xb6\xbc\x22\x4c\x22\x40\xca\xf6\x51\x17\xb8"
+    .. "\xb3\x00\x11\xc0\x48\x22\x76\xb2\xa7\xf2\xc0\x81\x91\x0f\x2c\xd8"
+    .. "\x9e\x63\x70\x43"
+check("aes_cipher: openssl-вектор AES-256-CBC", aes_ct == aes_expect,
+    "len=" .. #aes_ct)
+local ybaes = require("yb_aes")
+check("aes_cipher: round-trip через yb_aes.cbc_decrypt",
+    ybaes.cbc_decrypt(iv .. aes_ct, key) == aes_plain)
+check("aes_cipher: много-блочный round-trip",
+    ybaes.cbc_decrypt(iv .. aes.cbc_encrypt(("Укрытие — тест "):rep(40),
+        key, iv), key) == ("Укрытие — тест "):rep(40))
+
+-- 18.2 Хранилище: импорт -> шифрование -> экспорт -> удаление
+mock_host.fs_mkdir(TMP .. "/settings")
+local Vault = require("cookievault")
+local sample = table.concat({
+    ".litres.ru\tTRUE\t/\tTRUE\t1798980939\tSID\tsid_secret_123",
+    "www.litres.ru\tFALSE\t/\tFALSE\t1798980939\tf_partition\toff",
+    "www.litres.ru\tFALSE\t/\tFALSE\t0\tTemporarySID\ttemp_cookie",
+}, "\n") .. "\n"
+local imported = Vault.import_text("litres", sample)
+check("vault: импорт 3 кук", imported == 3, tostring(imported))
+check("vault: база создана",
+    mock_host.fs_mode(Vault._vault_path()) == "file",
+    Vault._vault_path())
+check("vault: ключ создан",
+    mock_host.fs_mode(Vault.settings_dir() .. "/vault.key") == "file")
+
+local raw = Vault._debug_raw_rows("litres")
+check("vault: сырые строки — IV hex 32 символа", raw and #raw == 3
+    and #raw[1][6] == 32, raw and #raw)
+local plain_hex = ("sid_secret_123"):gsub(".", function(c)
+    return ("%02x"):format(c:byte())
+end)
+check("vault: значения НЕ открытым текстом (hex+AES)", raw
+    and not raw[1][7]:find(plain_hex, 1, true) and #raw[1][7] >= 32)
+
+local jar = Vault.export_jar("litres")
+local sid_value
+for _, c in ipairs(jar) do
+    if c.name == "SID" then sid_value = c.value end
+end
+check("vault: экспорт расшифровывает SID", sid_value == "sid_secret_123",
+    tostring(sid_value))
+local exp_text = Vault.export_text("litres")
+check("vault: export_text обратно парсится (3 кук)",
+    exp_text and #Vault._parse_netscape(exp_text) == 3)
+
+-- миграция файла с удалением исходника
+local src = TMP .. "/wb_cookies_migration.txt"
+local wf = io.open(src, "wb")
+wf:write("books.wildberries.ru\tTRUE\t/\tTRUE\t1798980939\tx_wbaas_token\twbaas_tok\n"
+    .. "books.wildberries.ru\tTRUE\t/\tTRUE\t1798980939\twbid-sdk-access-token\tjwt_tok\n")
+wf:close()
+local mcount, mdeleted = Vault.migrate_file("wb_books", src)
+check("vault: migrate_file импортировал 2 и удалил файл",
+    mcount == 2 and mdeleted == true
+    and mock_host.fs_mode(src) == nil, tostring(mcount) .. "/" .. tostring(mdeleted))
+
+local svcs = Vault.services()
+local litres_row, wb_row
+for _, s in ipairs(svcs) do
+    if s.service == "litres" then litres_row = s end
+    if s.service == "wb_books" then wb_row = s end
+end
+check("vault: services() видит оба сервиса с счётчиками",
+    litres_row and litres_row.count == 3 and wb_row and wb_row.count == 2)
+
+check("vault: remove() удаляет сервис", Vault.remove("litres") == 3)
+local empty_jar = Vault.export_jar("litres")
+check("vault: после remove() экспорт пуст", type(empty_jar) == "table"
+    and #empty_jar == 0)
+
+-- 18.3 Миграция AT-кук из настроек (открытый текст) в хранилище
+local ATClient = require("AuthorTodayClient")
+local ATStorage = require("AuthorTodayStorage")
+Vault.remove("author_today") -- чистим то, что попало из секций 3/5
+ATClient.cookies = nil
+ATStorage:write("cookies", {
+    ["https://author.today"] = { LoginCookie = "migrated_cookie_42" },
+})
+local at_jar = ATClient:_loadCookies()
+check("vault: AT-jar мигрировал в шифрованное хранилище",
+    at_jar["https://author.today"]
+        and at_jar["https://author.today"].LoginCookie == "migrated_cookie_42",
+    tostring(at_jar["https://author.today"]
+        and at_jar["https://author.today"].LoginCookie))
+local at_rows = Vault._debug_raw_rows("author_today")
+check("vault: AT-куки в базе и не в открытом виде", at_rows and #at_rows >= 1
+    and at_rows[1][7] ~= "migrated_cookie_42")
+local st_cookies = ATStorage:read("cookies")
+local st_empty = not st_cookies or next(st_cookies) == nil
+check("vault: копия в настройках стёрта", st_empty)
+
+-- 18.4 Единое окно импорта: реестр сервисов
+local CookieImport = require("cookieimport")
+check("cookieimport: 4 сервиса в реестре", #CookieImport.SERVICES == 4)
+check("cookieimport: AT требует LoginCookie",
+    CookieImport._service_by_id("author_today").required[1] == "LoginCookie")
+
+-- 18.5 sanitize_ncx: fixtoc-заглушки не попадают в оглавление
+local ybopf = require("yb_opf")
+local ncx_in = plug("yandex/fixtoc.ncx")
+local function count_np(s)
+    local n = 0
+    for _ in s:gmatch("<navPoint%s") do n = n + 1 end
+    return n
+end
+local ncx_out = ybopf.sanitize_ncx(ncx_in, "Укрытие. Книга 1. Иллюзия")
+check("sanitize_ncx: 95 -> 90 точек (5 fixtoc-заглушек удалено)",
+    count_np(ncx_in) == 95 and count_np(ncx_out) == 90,
+    count_np(ncx_out))
+check("sanitize_ncx: метки-имена файлов исчезли",
+    ncx_out:find("ucsj9s75", 1, true) == nil
+        and ncx_out:find("egqbt5j7", 1, true) == nil)
+check("sanitize_ncx: главы сохранились",
+    ncx_out:find("Часть первая. Холстон", 1, true) ~= nil
+        and ncx_out:find("Примечания", 1, true) ~= nil)
+check("sanitize_ncx: docTitle — название книги",
+    ncx_out:find("Укрытие%. Книга 1%. Иллюзия</text>", 1, false) ~= nil)
+check("sanitize_ncx: пустой navMap остаётся как есть",
+    ybopf.sanitize_ncx("<ncx><navMap></navMap></ncx>")
+        == "<ncx><navMap></navMap></ncx>")
+end
+smoke_section18()
+end -- do (лимит локалов main-чанка)
 
 ------------------------------------------------------------------------
 

@@ -23,6 +23,8 @@ local Screen = require("device").screen
 local CenterContainer = require("koshim.container").centercontainer
 
 local WBBooksClient = require("WBBooksClient")
+local Vault = require("cookievault")
+local CookieImport = require("cookieimport")
 
 local ATUtils_ok, ATUtils = pcall(require, "ATUtils")
 
@@ -40,7 +42,22 @@ local function default_cookies_path()
     return DataStorage.getDataDir() .. "/books_wildberries_cookies.txt"
 end
 
+-- старый plain-файл -> шифрованное хранилище (исходник удаляется)
+local function migrate_cookies(s)
+    pcall(Vault.migrate_file, "wb_books",
+        s:readSetting("cookies_path") or default_cookies_path())
+end
+
 local function open_client(s)
+    -- куки — из шифрованного хранилища; нет — старый путь по файлу
+    local ok_text, text = pcall(Vault.export_text, "wb_books")
+    if ok_text and text then
+        return WBBooksClient:new{
+            cookies_text = text,
+            user_agent = s:readSetting("user_agent"),
+            json = ATUtils_ok and ATUtils.json or nil,
+        }
+    end
     return WBBooksClient:new{
         cookies_file = s:readSetting("cookies_path") or default_cookies_path(),
         user_agent = s:readSetting("user_agent"),
@@ -427,7 +444,15 @@ function M.show(o)
             online_flow(s, function(client) M.check_flow(s, client) end)
         end,
     }
+    -- ЕДИНОЕ окно импорта cookies: файл → шифрованное хранилище → удалить
+    items[#items + 1] = {
+        text = "Импорт cookies…",
+        callback = function()
+            CookieImport.show{ service = "wb_books" }
+        end,
+    }
 
+    migrate_cookies(s) -- старый cookies.txt -> хранилище (если есть)
     show_items("WB Книги", items, { back = false })
 end
 

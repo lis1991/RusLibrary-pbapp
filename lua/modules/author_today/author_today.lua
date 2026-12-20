@@ -3961,6 +3961,9 @@ function AuthorToday:loginByCookieFile()
                 showInfo(_("Куки не приняты: ") .. (imported.error or "?"), 6)
                 return
             end
+            -- куки ушли в шифрованное хранилище (cookievault) — открытый
+            -- файл на накопителе больше не нужен
+            os.remove(path)
             Trapper:info(_("Author.Today: проверка веб-сессии…"))
             local result = Client:checkWebSession()
             Trapper:reset()

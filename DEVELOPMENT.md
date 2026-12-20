@@ -100,7 +100,8 @@ Lua-код не требует пересборки: скопируйте сод
 | `<data>/yandex_books_cookies.txt` | вход Яндекс Книг |
 | `<data>/litres_cookies.txt` | вход ЛитРес по cookie-файлу (или логин/пароль → sid в settings) |
 | `<data>/litres/` | скачанные файлы ЛитРес |
-| `<data>/books_wildberries_cookies.txt` | вход WB Книг (антибот WBaaS) |
+| `<data>/settings/cookies_vault.db` | шифрованное хранилище кук ВСЕХ сервисов (sqlite + AES-256, см. «Cookievault») |
+| `<data>/settings/vault.key` | ключ хранилища (32 байта, /dev/urandom) |
 | `<data>/settings/author_today.lua` | настройки модуля AT и шрифт (`font_name`, `font_size`) |
 | `<data>/settings/yandex_books.lua` | `cookies_path`, `download_folder`, `last_book`, `request_delay` |
 | `<data>/settings/litres.lua` | `sid`, `download_folder` |
@@ -118,6 +119,45 @@ tools/                    вспомогательные скрипты
 SYNC_SPEC.md              спецификация синхронизации прогресса чтения
 BOOK_SERVICES_API.md      справочник API Яндекс Книг / ЛитРес / WB Книг
 ```
+
+## Cookievault: шифрованное хранилище кук (0016)
+
+Все импортируемые куки (AT, Яндекс Книги, ЛитРес, WB Книги) живут в одном
+sqlite-файле `{settings}/cookies_vault.db`; исходные cookies.txt после
+импорта удаляются — открытым текстом на накопителе ничего не остаётся.
+
+- **Крипто** — `framework/aes_cipher.lua`: прямой шифр AES-256-CBC + PKCS7
+  (чистый Lua, математика зеркальна проверенному `yb_aes.lua`). Ключ —
+  32 байта из `/dev/urandom`, файл `{settings}/vault.key`. Значение каждой
+  кукис шифруется со своим случайным IV; в базе лежат HEX-строки: биндинг
+  `host.db_*` текстовый (`column_text` + `pushstring` резал бы бинарные
+  значения по `\0`). Имена/домены кук не секрет и не шифруются.
+- **Хранилище** — `framework/cookievault.lua`: `import_text` / `export_text`
+  (Netscape-формат, совместим со всеми клиентами), `services()`, `remove()`,
+  `migrate_file()` (импорт + ОБЯЗАТЕЛЬНОЕ удаление исходника). Схема:
+  `cookies(service, name, domain, path, expiry, secure, iv_hex, value_hex,
+  updated_at, PK(service, name, domain))`. Открывается через `host.db_open`:
+  пустой файл SQLite считается новой базой, CREATE идёт при первом открытии.
+- **Ограничение честности**: ключ лежит рядом с базой (на FAT прав нет,
+  keychain в прошивке тоже). Это шифрование при хранении и защита от
+  копирования одного файла, а не от владельца устройства.
+- **Единое окно** — `framework/cookieimport.lua`: выбор сервиса → путь к
+  выгрузке → проверка (парсинг, домены, обязательные куки: AT —
+  `LoginCookie`, ЛитРес — `SID`, WB — `x_wbaas_token`) → ConfirmBox →
+  импорт + удаление файла. Открывается из корневого меню
+  («Cookies — вход по сайтам…») и из меню модулей (`show{service=...}`).
+- **Клиенты**: YB/WB/ЛитРес берут `cookies_text` из vault (фолбэк — старый
+  файл/настройки, если `host.db_*` недоступен); AT — jar через
+  `AuthorTodayClient:_loadCookies/_persistCookies` (формат jar прежний,
+  разовый перенос из настроек при старте). Миграция старых plain-файлов —
+  `Vault.migrate_file` при открытии модуля.
+- **Тесты**: секция 18 `tests/smoke_test.lua` — вектор openssl (зафиксирован
+  байт-в-байт), round-trip через `yb_aes`, импорт/экспорт/удаление файла,
+  «в базе нет открытого текста», миграция AT из настроек, реестр сервисов;
+  мок `host.db_*` для vault — диспетчер по фиксированным SQL-строкам
+  (см. блок «vault-мок» в smoke_test.lua). Оглавление EPUB: `yb_opf.sanitize_ncx`
+  чистит fixtoc-заглушки серверного NCX (фикстура `tests/fixtures/yandex/fixtoc.ncx`
+  — реальный toc.ncx книги с картинками-титулами).
 
 ## Заметки о совместимости
 

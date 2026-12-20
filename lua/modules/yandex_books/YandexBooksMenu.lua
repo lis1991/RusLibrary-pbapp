@@ -83,6 +83,8 @@ local Catalog = require("YandexBooksCatalog")
 local Rest = require("YandexBooksRest")
 local Covers = require("yb_covers")
 local ybssr = require("yb_ssr")
+local Vault = require("cookievault")
+local CookieImport = require("cookieimport")
 
 local M = { VERSION = "2.5.0" }
 
@@ -96,6 +98,14 @@ end
 
 local function default_cookies_path()
     return DataStorage.getDataDir() .. "/yandex_books_cookies.txt"
+end
+
+-- Старый plain-файл -> шифрованное хранилище (исходник удаляется).
+-- Молча: файла может не быть, хост без db_* — тоже не помеха (клиент
+-- тогда возьмёт файл по пути, как раньше).
+local function migrate_cookies(s)
+    local path = s:readSetting("cookies_path") or default_cookies_path()
+    pcall(Vault.migrate_file, "yandex_books", path)
 end
 
 local function default_download_folder()
@@ -115,10 +125,16 @@ local function ensure_dir(path)
 end
 
 local function open_client(s)
-    local ok, client_or_err = pcall(Client.new, Client, {
-        cookies_path = s:readSetting("cookies_path") or default_cookies_path(),
-        request_delay = tonumber(s:readSetting("request_delay")) or 0,
-    })
+    -- куки — из шифрованного хранилища; нет (или host.db_* недоступен) —
+    -- старый путь по файлу, как до vault
+    local opts = { request_delay = tonumber(s:readSetting("request_delay")) or 0 }
+    local ok_text, text = pcall(Vault.export_text, "yandex_books")
+    if ok_text and text then
+        opts.cookies_text = text
+    else
+        opts.cookies_path = s:readSetting("cookies_path") or default_cookies_path()
+    end
+    local ok, client_or_err = pcall(Client.new, Client, opts)
     if not ok then
         return nil, tostring(client_or_err)
     end
@@ -1363,6 +1379,9 @@ function M.show(o)
     local s = settings()
     local menu, container, busy -- объявлены ДО пунктов: замыкания ссылаются на них
 
+    -- старый cookies.txt (если остался) -> шифрованное хранилище + удалить
+    migrate_cookies(s)
+
     local items = {}
     items[#items + 1] = {
         text = "Закрыть Яндекс Книги",
@@ -1465,36 +1484,12 @@ function M.show(o)
             dialog:onShowKeyboard()
         end,
     }
+    -- ЕДИНОЕ окно импорта cookies (общее для всех сервисов Rus.Library):
+    -- файл → шифрованное хранилище → исходник удаляется
     items[#items + 1] = {
-        text = "Файл cookies: "
-            .. tostring(s:readSetting("cookies_path") or default_cookies_path()),
+        text = "Импорт cookies…",
         callback = function()
-            local dialog
-            dialog = InputDialog:new{
-                title = "Файл cookies (books.yandex.ru)",
-                input = s:readSetting("cookies_path") or default_cookies_path(),
-                description = "Путь к выгрузке cookies.txt из браузера "
-                    .. "(после входа на books.yandex.ru).",
-                buttons = { {
-                    {
-                        text = "Отмена",
-                        callback = function() UIM:close(dialog) end,
-                    },
-                    {
-                        text = "Сохранить",
-                        callback = function()
-                            local value = (dialog:getInputText() or ""):gsub("%s+$", "")
-                            UIM:close(dialog)
-                            if value ~= "" then
-                                s:saveSetting("cookies_path", value)
-                                s:flush()
-                            end
-                        end,
-                    },
-                } },
-            }
-            UIM:show(dialog)
-            dialog:onShowKeyboard()
+            CookieImport.show{ service = "yandex_books" }
         end,
     }
     items[#items + 1] = {

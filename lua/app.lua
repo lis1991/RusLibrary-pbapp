@@ -162,6 +162,22 @@ local function show_root_menu()
         items[#items + 1] = { text = "Модули не найдены (см. settings.lua)",
             callback = function() end }
     end
+    -- Единое окно cookies (общее для всех сервисов): импорт выгрузки из
+    -- браузера -> шифрованное хранилище -> исходный файл удаляется
+    local ok_ci, CookieImport = pcall(require, "cookieimport")
+    if ok_ci then
+        items[#items + 1] = {
+            text = "Cookies — вход по сайтам…",
+            callback = function()
+                local ok, err = pcall(CookieImport.show, {})
+                if not ok then
+                    UIM:show(InfoMessage:new{
+                        text = "Cookies: ошибка открытия\n" .. tostring(err),
+                        timeout = 10 })
+                end
+            end,
+        }
+    end
     items[#items + 1] = {
         text = "Выход",
         callback = function() quit_app() end,

@@ -31,9 +31,12 @@ local ATCovers = require("ATCovers")
 
 local plugin = nil
 
--- Импорт кук из data_dir/cookies.txt при старте. Файл НЕ удаляется:
--- после успешного импорта переименовывается в cookies.imported (раньше
--- его стирали и при ошибке авторизации циклились «скопируй заново»).
+-- Импорт кук из data_dir/cookies.txt при старте. Куки уходят в
+-- шифрованное хранилище (cookievault, через Client:importCookieJar) и
+-- файл УДАЛЯЕТСЯ: открытых кук на накопителе не остаётся. Раньше файл
+-- переименовывался в cookies.imported — стирать начали потому, что
+-- «при ошибке авторизации циклились "скопируй заново"»; теперь хранилище
+-- переживает перезапуски, файл-источник не нужен вовсе.
 local function try_import_cookies()
     local dir = host.data_dir()
     local path = dir .. "/cookies.txt"
@@ -44,9 +47,9 @@ local function try_import_cookies()
     if not text or text == "" then return end
     local result = Client:importCookieJar(text)
     if result.ok then
-        os.rename(path, dir .. "/cookies.imported")
+        os.remove(path)
         host.log("cookie jar imported:", tostring(result.count),
-            "cookies (cookies.txt -> cookies.imported)")
+            "cookies (cookies.txt -> cookievault, файл удалён)")
     else
         host.log("cookie import failed:", tostring(result.error))
     end

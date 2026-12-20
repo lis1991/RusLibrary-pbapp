@@ -25,6 +25,8 @@ local ReaderUI = require("koshim.readerui")
 local NetworkMgr = require("koshim.networkmgr")
 local LuaSettings = require("luasettings")
 local DataStorage = require("datastorage")
+local Vault = require("cookievault")
+local CookieImport = require("cookieimport")
 local Screen = require("device").screen
 local CenterContainer = require("koshim.container").centercontainer
 
@@ -50,7 +52,22 @@ local function default_download_folder()
     return DataStorage.getDataDir() .. "/litres"
 end
 
+-- старый plain-файл -> шифрованное хранилище (исходник удаляется)
+local function migrate_cookies(s)
+    pcall(Vault.migrate_file, "litres",
+        s:readSetting("cookies_path") or default_cookies_path())
+end
+
 local function open_client(s)
+    -- куки — из шифрованного хранилища (SID вытащится из них); нет —
+    -- настройка sid или старый cookies-файл
+    local ok_text, text = pcall(Vault.export_text, "litres")
+    if ok_text and text then
+        return LitresClient:new{
+            cookies_text = text,
+            json = ATUtils_ok and ATUtils.json or nil,
+        }
+    end
     return LitresClient:new{
         sid = s:readSetting("sid"),
         cookies_file = s:readSetting("cookies_path") or default_cookies_path(),
@@ -776,6 +793,14 @@ function M.show(o)
         end,
     }
 
+    items[#items + 1] = {
+        text = "Импорт cookies…",
+        callback = function()
+            CookieImport.show{ service = "litres" }
+        end,
+    }
+
+    migrate_cookies(s) -- старый cookies.txt -> хранилище (если есть)
     show_items("ЛитРес", items, { back = false })
 end
 

@@ -409,6 +409,10 @@ function YBC:download_epub(book_uuid, opts)
     if #opf.spine == 0 then return nil, "Spine пустой" end
     local title = opf.title ~= "" and opf.title or book_uuid
 
+    -- чистка оглавления: точки-заглушки fixtoc (картинки-титулы, копирайт)
+    -- в оглавление не попадают; docTitle — название книги
+    ncx_xml = ybopf.sanitize_ncx(ncx_xml, title)
+
     local entries = {
         { name = "mimetype", data = "application/epub+zip" },
         { name = "META-INF/container.xml", data = con_xml },

@@ -50,18 +50,69 @@ local AuthorTodayClient = {
 -- HTTP-ядро
 -- ------------------------------------------------------------------
 
+-- Куки AT — в шифрованном хранилище (cookievault: sqlite + AES-256);
+-- host.db_* недоступны (нестандартная сборка) — прежнее место, ключ
+-- «cookies» в author_today.lua. Формат jar прежний:
+-- { [WEB_JAR_KEY] = { имя = значение } }.
+local vault_ok, CookieVault = pcall(require, "cookievault")
+
 AuthorTodayClient.cookies = nil   -- domain -> { name = value }
 AuthorTodayClient._last_request = nil
 
+local function vault_jar_load()
+    if not vault_ok then return nil end
+    local ok, rows = pcall(CookieVault.export_jar, "author_today")
+    if not ok or type(rows) ~= "table" or #rows == 0 then return nil end
+    local jar = {}
+    for _, r in ipairs(rows) do
+        -- общий импорт хранит домен "author.today(…)"; jar AT индексируется
+        -- ключом WEB_JAR_KEY — сходятся по подстроке
+        local key = (r.domain or ""):find("author%.today", 1, false)
+            and AuthorTodayClient.WEB_JAR_KEY or (r.domain or "")
+        jar[key] = jar[key] or {}
+        jar[key][r.name] = r.value
+    end
+    return jar
+end
+
+local function vault_jar_save(jar)
+    if not vault_ok then return false end
+    -- jar плоский (имя=значение): домен — ключ jar, остальное — нейтрально
+    local parts = {}
+    for domain, cookies in pairs(jar or {}) do
+        for name, value in pairs(cookies or {}) do
+            parts[#parts + 1] = ("%s\tTRUE\t/\tFALSE\t0\t%s\t%s")
+                :format(domain, name, tostring(value))
+        end
+    end
+    if #parts == 0 then return false end
+    local ok, count = pcall(CookieVault.import_text, "author_today",
+        table.concat(parts, "\n"))
+    return ok and (tonumber(count) or 0) > 0
+end
+
 function AuthorTodayClient:_loadCookies()
     if self.cookies == nil then
-        self.cookies = Storage:read("cookies") or {}
+        self.cookies = vault_jar_load()
     end
+    if self.cookies == nil then
+        self.cookies = Storage:read("cookies")
+    end
+    if self.cookies ~= nil and next(self.cookies) ~= nil then
+        -- разовый перенос из настроек (открытый текст) в шифрованное
+        -- хранилище; из настроек запись стирается
+        if vault_jar_save(self.cookies) then
+            Storage:write("cookies", {})
+        end
+    end
+    self.cookies = self.cookies or {}
     return self.cookies
 end
 
 function AuthorTodayClient:_persistCookies()
-    Storage:write("cookies", self.cookies or {})
+    if not vault_jar_save(self.cookies or {}) then
+        Storage:write("cookies", self.cookies or {})
+    end
 end
 
 -- Разбор строки Set-Cookie (LuaSec склеивает несколько заголовков через ", ").
