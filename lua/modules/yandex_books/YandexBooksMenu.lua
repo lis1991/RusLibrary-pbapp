@@ -514,8 +514,10 @@ local function show_list(title, entries, row_of, on_pick, extra_items, opts)
                     item = brief_to_card_item(row, entry.cover_url,
                         entry.uuid or entry.init_uuid)
                 else
-                    item = { text = row.text, subtitle = row.subtitle,
-                             info = row.info }
+                    -- ПРОСТОЙ ВИД (претензия 2026-12-20, оба модуля): та же
+                    -- карточка БЕЗ обложки и без плейсхолдера — koshim рисует
+                    -- её от левого края, места под обложку не резервирует
+                    item = brief_to_card_item(row, nil, nil)
                 end
             else
                 item = { text = tostring(row) }

@@ -209,7 +209,7 @@ check("e2e: повторная отрисовка страницы сеть не
 -- Тулбар (п.1-6 ТЗ 2026-12-20): в списке AT — «← Выход» (лев. треть) +
 -- «Сортировка» (центр) + «Вид: …» (прав. треть, БЕЗ пояснений); зоны
 -- начинаются от y=0 (шапка и верхний статус продолжают кнопки);
--- строк-дубликатов «← Назад»/«Закрыть Author.Today» в списке больше нет
+-- строк-дубликатов «← Назад»/«Закрыть»/«На главную» в списке больше нет
 check("тулбар: выход/сортировка/вид одной полосой, зоны от y=0",
     type(menu._toggle_zones) == "table" and #menu._toggle_zones == 3
         and menu._toggle_zones[1].id == 4
@@ -219,11 +219,12 @@ check("тулбар: выход/сортировка/вид одной поло�
 local dup_rows_e2e = false
 for _, it in ipairs(menu.item_table) do
     local t = tostring(it.text or "")
-    if t:find("← Назад", 1, true) or t:find("Закрыть Author.Today", 1, true) then
+    if t:find("← Назад", 1, true) or t:find("Закрыть Author.Today", 1, true)
+        or t:find("На главную", 1, true) then
         dup_rows_e2e = true
     end
 end
-check("тулбар: строк-дубликатов «← Назад»/«Закрыть» в списке нет",
+check("тулбар: «← Назад»/«Закрыть»/«На главную» в списке нет",
     dup_rows_e2e == false)
 local seen_exit_e2e, seen_sort_e2e, seen_view_e2e = false, false, false
 for _, r in ipairs(text_log) do

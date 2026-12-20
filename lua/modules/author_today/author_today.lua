@@ -517,16 +517,9 @@ function AuthorToday:renderMenu()
     local entry = self._menu_stack[#self._menu_stack]
 
     local items = {}
-    if #self._menu_stack > 1 then
-        -- по требованию пользователя: в каждом меню, кроме главного, есть
-        -- кнопка возврата на главную страницу плагина. «← Назад» из строки
-        -- пунктов переехало в тулбар (полоса под шапкой, как в списках
-        -- Яндекс Книг) — строка-дубликат больше не нужна.
-        items[#items + 1] = {
-            text = _("На главную"),
-            callback = function() self:showMainMenu() end,
-        }
-    end
+    -- «На главную» убрана абсолютно везде (претензия 2026-12-20): тулбарный
+    -- «← Выход» поднимает на уровень выше, в корне закрывает модуль —
+    -- отдельной строки-дубликата больше не нужно.
 
     local ok, built = pcall(entry.build, self)
     if not ok or type(built) ~= "table" then
@@ -1295,14 +1288,6 @@ function AuthorToday:effectiveSortDir(sort_key)
         and "desc" or "asc"
 end
 
--- Подпись строки «Сортировка: …» в меню библиотеки.
-function AuthorToday:sortLabel()
-    local lib = self:ensureLibraryState()
-    local dir = self:effectiveSortDir(lib.sort)
-    return T(_("%1 — %2"), SORT_LABELS[lib.sort] or lib.sort,
-        dir == "desc" and _("по убыванию") or _("по возрастанию"))
-end
-
 -- Подменю «Полка»: выбор возвращает в меню библиотеки (radioItems → popMenu).
 function AuthorToday:buildShelfItems()
     local lib = self:ensureLibraryState()
@@ -1315,21 +1300,68 @@ function AuthorToday:buildShelfItems()
     }, lib.filter, function(value) lib.filter = value self:saveLibraryView() end)
 end
 
--- Подменю «Сортировка»: ключ и направление (по возрастанию/по убыванию).
+-- Окно «Сортировка» (претензия 2026-12-20, фото 152344): КАЖДЫЙ параметр,
+-- у которого есть список значений, открывается в СВОЁМ вложенном окне
+-- (радио-список: выбор → popMenu обратно сюда, подписи перечитываются).
+-- Фильтры завершённости/формы/жанра переехали сюда из меню библиотеки
+-- («фильтры улетают в сортировку»); окно одинаково открывается тулбаром
+-- меню библиотеки, списка книг и подборок.
 function AuthorToday:buildSortItems()
     local lib = self:ensureLibraryState()
     local items = {}
-    items[#items + 1] = infoItem(_("Ключ:"))
-    for _, item in ipairs(self:radioItems(sortEntries(), lib.sort,
-        function(value) lib.sort = value self:saveLibraryView() end)) do
-        items[#items + 1] = item
-    end
-    items[#items + 1] = infoItem(_("Направление: для дат — «новые/старые сверху», для названий и авторов — Я→А / А→Я."))
-    for _, item in ipairs(self:radioItems({
-        { value = "desc", label = _("По убыванию") },
-        { value = "asc", label = _("По возрастанию") },
-    }, self:effectiveSortDir(lib.sort), function(value) lib.sort_dir = value self:saveLibraryView() end)) do
-        items[#items + 1] = item
+    items[#items + 1] = {
+        text = T(_("Ключ: %1"), SORT_LABELS[lib.sort] or lib.sort),
+        callback = function()
+            self:openSubmenu(_("Ключ сортировки"), function()
+                return self:radioItems(sortEntries(), lib.sort,
+                    function(value) lib.sort = value self:saveLibraryView() end)
+            end)
+        end,
+    }
+    items[#items + 1] = {
+        text = T(_("Направление: %1"),
+            self:effectiveSortDir(lib.sort) == "desc"
+                and _("по убыванию") or _("по возрастанию")),
+        callback = function()
+            self:openSubmenu(_("Направление сортировки"), function()
+                return self:radioItems({
+                    { value = "desc", label = _("По убыванию") },
+                    { value = "asc", label = _("По возрастанию") },
+                }, self:effectiveSortDir(lib.sort),
+                    function(value) lib.sort_dir = value self:saveLibraryView() end)
+            end)
+        end,
+    }
+    -- фильтры (те же вложенные окна, что раньше были строками меню библиотеки)
+    items[#items + 1] = {
+        text = T(_("Статус: %1"), lib.filter_status == nil and _("все")
+            or STATUS_LABELS[lib.filter_status]),
+        callback = function()
+            self:openSubmenu(_("Фильтр по завершённости"), self.buildStatusFilterItems)
+        end,
+    }
+    -- форма и жанр приходят с мобильного API; строк не видно только когда
+    -- веб-сессии нет вовсе (как раньше в меню библиотеки)
+    if not Storage:read("web_mode") or (Storage:read("user_name") or "") ~= "" then
+        items[#items + 1] = {
+            text = T(_("Форма: %1"), lib.filter_form
+                and tostring(workFormLabel(lib.filter_form) or lib.filter_form)
+                or _("любая")),
+            callback = function()
+                self:openSubmenu(_("Фильтр по форме"), self.buildFormFilterItems)
+            end,
+        }
+        local genre_label = _("любой")
+        if lib.filter_genre then
+            local titles = genreTitlesById()
+            genre_label = titles[lib.filter_genre] or tostring(lib.filter_genre)
+        end
+        items[#items + 1] = {
+            text = T(_("Жанр: %1"), genre_label),
+            callback = function()
+                self:openSubmenu(_("Фильтр по жанру"), self.buildGenreFilterItems)
+            end,
+        }
     end
     return items
 end
@@ -1527,42 +1559,9 @@ function AuthorToday:buildLibraryItems()
             self:openSubmenu(_("Полка библиотеки"), self.buildShelfItems)
         end,
     }
-    items[#items + 1] = {
-        text = T(_("Сортировка: %1"), self:sortLabel()),
-        callback = function()
-            self:openSubmenu(_("Сортировка"), self.buildSortItems)
-        end,
-    }
-    items[#items + 1] = {
-        text = T(_("Статус: %1"), lib.filter_status == nil and _("все")
-            or STATUS_LABELS[lib.filter_status]),
-        callback = function()
-            self:openSubmenu(_("Фильтр по завершённости"), self.buildStatusFilterItems)
-        end,
-    }
-    -- форма и жанр приходят с мобильного API: при входе по паролю/токену —
-    -- всегда, в cookie-режиме — тоже (Bearer выдаётся по кукам одним
-    -- запросом); строк не видно только когда веб-сессии нет вовсе
-    if not Storage:read("web_mode") or (Storage:read("user_name") or "") ~= "" then
-        items[#items + 1] = {
-            text = T(_("Форма: %1"), lib.filter_form
-                and tostring(workFormLabel(lib.filter_form) or lib.filter_form) or _("любая")),
-            callback = function()
-                self:openSubmenu(_("Фильтр по форме"), self.buildFormFilterItems)
-            end,
-        }
-        local genre_label = _("любой")
-        if lib.filter_genre then
-            local titles = genreTitlesById()
-            genre_label = titles[lib.filter_genre] or tostring(lib.filter_genre)
-        end
-        items[#items + 1] = {
-            text = T(_("Жанр: %1"), genre_label),
-            callback = function()
-                self:openSubmenu(_("Фильтр по жанру"), self.buildGenreFilterItems)
-            end,
-        }
-    end
+    -- сортировка и фильтры (статус/форма/жанр) переехали в окно «Сортировка»
+    -- тулбара (по требованию пользователя — фото 2026-12-20): здесь их строк
+    -- больше нет, окно открывается кнопкой тулбара и из списка книг
     items[#items + 1] = {
         text = lib.query and T(_("Поиск: «%1» (нажмите, чтобы изменить)"), lib.query)
             or _("Поиск по названию / автору / циклу"),
@@ -1643,13 +1642,44 @@ function AuthorToday:libraryViewToggleLabel()
 end
 
 -- Кнопка «Сортировка» тулбара (п.5 ТЗ): одно слово, по нажатию —
--- универсальное окно настройки сортировки (радио-список ключей +
--- направление). Окно общее для всех списков AT; варианты зависят от места
--- применения (у библиотеки — SORT_KEYS, у подборок — свои).
+-- универсальное окно настройки сортировки (параметры в своих вложенных
+-- окнах). Окно общее для всех списков AT; варианты зависят от места
+-- применения (у библиотеки — ключ+направление+фильтры, у подборок — свои).
 function AuthorToday:librarySortButton()
     return { callback = function()
         self:openSubmenu(_("Сортировка"), self.buildSortItems)
     end }
+end
+
+-- Вид списков с сайта (цикл, произведения автора, подборка, скачанные):
+-- один на все такие списки, хранится отдельно от вида библиотеки
+-- (row_list_view). По умолчанию «list» — простой вид, та же карточка
+-- без обложки; «cards» — с обложками.
+function AuthorToday:rowListView()
+    return Storage:read("row_list_view") == "cards" and "cards" or "list"
+end
+
+function AuthorToday:toggleRowListView()
+    Storage:write("row_list_view",
+        self:rowListView() == "cards" and "list" or "cards")
+    self:refreshMenu()
+end
+
+function AuthorToday:rowViewToggleLabel()
+    if self:rowListView() == "cards" then
+        return _("Вид: обложки")
+    end
+    return _("Вид: список")
+end
+
+-- Тулбар окна списка с сайта: переключатель вида (есть у всех списков
+-- книг — претензия 2026-12-20 «в любых списках») + докачка обложек.
+-- Виду «обложки» нужен пул и fetch — всегда общий, как в библиотеке.
+function AuthorToday:rowListToggle()
+    return {
+        text = function() return self:rowViewToggleLabel() end,
+        callback = function() self:toggleRowListView() end,
+    }
 end
 
 -- Переключить вид списка (список ⟷ карточки с обложками). Вид одного
@@ -1682,44 +1712,35 @@ function AuthorToday:openLibraryList()
           end })
 end
 
--- Строка одной книги в списке библиотеки: отметка, «скачана», полка,
--- онгоинг, дата — тоже ТРИ строки (название / автор / статусы), как в
--- окнах циклов и подборок (см. workRowMenuItem).
-function AuthorToday:buildLibraryBookRow(view, selected)
-    local work_id = tostring(view.id)
-    local downloaded = Storage:getWork(work_id)
-    local title = view.title or work_id
-    local parts = {}
+-- Финансовый индикатор (претензия 2026-12-20, фото 151746: «бесплатно»
+-- было у всех подряд): куплено → «куплено»; не куплено → ЦЕНА ПОКУПКИ
+-- («цена: 149 руб.»); изначально бесплатная → «бесплатно»; ничего не
+-- известно → слота нет вовсе. Источники: манифест (price/is_paid — снимок
+-- details при скачивании/синке; is_paid = платная И НЕ купленная,
+-- paidNotOwned) и, если сервер прислал их прямо в списке библиотеки,
+-- isPurchased/price. «Статус покупки — везде»: работает и для скачанных,
+-- и для строк, где цена пришла с сервером.
+local function moneyBadge(view, downloaded)
+    local price = tonumber(view.price)
+    local paid_not_owned = view.is_paid
     if downloaded then
-        parts[#parts + 1] = _("скачана")
-        if downloaded.is_paid then parts[#parts + 1] = "₽" end
+        -- манифест точнее: снимок details на момент скачивания/синхронизации
+        price = tonumber(downloaded.price) or price
+        paid_not_owned = downloaded.is_paid
     end
-    local shelf = shelfShortLabel(view.inLibraryState)
-    if shelf then parts[#parts + 1] = shelf end
-    if view.isFinished == false then parts[#parts + 1] = _("онгоинг") end
-    local server_progress = tonumber(view.lastChapterProgress)
-    if server_progress and server_progress > 0 then
-        parts[#parts + 1] = T(_("сервер: %1%"), math.floor(server_progress))
+    local purchased = view.isPurchased == true
+    if downloaded and price ~= nil and price > 0 and paid_not_owned == false then
+        -- is_paid=false у ПЛАТНОЙ книги = куплена (paidNotOwned был ложью)
+        purchased = true
     end
-    local updated = formatIsoDate(view.lastUpdateTime or view.lastModificationTime)
-    if updated then parts[#parts + 1] = T(_("обн. %1"), updated) end
-    return {
-        text = (selected[work_id] and "[v] " or "[   ] ") .. title,
-        subtitle = (view.authorFIO and view.authorFIO ~= "") and view.authorFIO or nil,
-        info = #parts > 0 and table.concat(parts, " • ") or nil,
-        callback = function()
-            self:openSubmenu(authorTitleLabel(view.authorFIO, title, work_id),
-                function()
-                    return self:buildLibraryWorkItems(view)
-                end)
-        end,
-    }
+    if purchased then return _("куплено") end
+    if price == nil then return nil end
+    if price == 0 then return _("бесплатно") end
+    return T(_("цена: %1 руб."), price)
 end
 
 -- Словесные статусы карточки ОДНОЙ строкой через «|» (п.9 ТЗ, по скетчу
--- «ЗАВЕРШЕНА | ЧИТАЮ | КУПЛЕНО»): завершение | полка | финансовый
--- индикатор. Финансовый индикатор честен: куплено/бесплатно известно
--- только для скачанной книги (is_paid из манифеста), у остальных слота нет.
+-- «ЗАВЕРШЕНА | ЧИТАЮ | КУПЛЕНО»): завершение | полка | финансовый индикатор.
 local function cardStatusBadges(view, downloaded)
     local parts = {}
     if view.isFinished == true then
@@ -1729,23 +1750,17 @@ local function cardStatusBadges(view, downloaded)
     end
     local shelf = shelfShortLabel(view.inLibraryState)
     if shelf then parts[#parts + 1] = shelf end
-    if downloaded then
-        parts[#parts + 1] = downloaded.is_paid and _("куплено") or _("бесплатно")
-    end
+    local money = moneyBadge(view, downloaded)
+    if money then parts[#parts + 1] = money end
     return #parts > 0 and table.concat(parts, " | ") or nil
 end
 
--- Карточка книги в виде с обложками — по скетчу пользователя («наскальная
--- живопись» как ТЗ): обложка слева (байты докачивает пул меню, только
--- оперативка; нет адреса/сети — инициал названия), справа — название,
--- автор, словесные статусы через «|»; нижняя строка — слоты: стрелка
--- «скачана»/плейсхолдер, «✓» синхронизирована / «!» на сервере новее /
--- плейсхолдер, дата обновления на сервере, разница объёма («+80,00к зн.»);
--- под ней — полоса прогресса чтения. Сравнение дат — метки ISO,
--- лексическое сравнение. Тап открывает то же меню книги, что и строка.
-function AuthorToday:buildLibraryBookCard(view, selected)
+-- Общая карточка книги для ВСЕХ списков (библиотека, циклы, произведения
+-- автора, подборки, скачанные) — по ТЗ 2026-12-20. with_cover=false —
+-- ПРОСТОЙ ВИД: та же карточка без обложки и без плейсхолдера, текст от
+-- левого края (рисует koshim/menu.lua). with_cover=true — вид-обложки.
+function AuthorToday:cardForWork(view, downloaded, with_cover)
     local work_id = tostring(view.id)
-    local downloaded = Storage:getWork(work_id)
     local synced, new_chapters
     if downloaded then
         synced = downloaded.last_sync ~= nil
@@ -1758,8 +1773,7 @@ function AuthorToday:buildLibraryBookCard(view, selected)
     end
     -- разница объёма сервера и скачанного файла (п.11 ТЗ): «+80,00к зн.» —
     -- масштаб как у sizeLabel (formatCharCount). Локальный объём — сумма
-    -- textLength глав манифеста; серверный — size из списка библиотеки
-    -- (если кеш собран без size — разницы нет и слот остаётся пустым).
+    -- textLength глав манифеста; серверный — size (если нет — слот пуст).
     local size_label
     if downloaded then
         local server_size = tonumber(view.size)
@@ -1772,32 +1786,43 @@ function AuthorToday:buildLibraryBookCard(view, selected)
                 .. formatCharCount(math.abs(server_size - local_size))
         end
     end
+    -- прогресс: серверный (список библиотеки) или наш push (манифест)
     local server_progress = tonumber(view.lastChapterProgress)
+        or tonumber(view.pushed_percent)
+    return {
+        -- обложка — только в оперативке: ключ пула и адрес докачки; адрес —
+        -- из данных списка (кеш библиотеки/парсер страницы) или из манифеста,
+        -- запасной источник без сети — cover.img скачанной книги
+        -- (cover_path, см. ATCovers.fetch_card); with_cover=false — всё nil:
+        -- простой вид без обложки и без плейсхолдера
+        cover_id = with_cover and work_id or nil,
+        cover_url = with_cover
+            and (view.coverUrl or (downloaded and downloaded.cover_url) or nil)
+            or nil,
+        cover_path = with_cover and downloaded
+            and Storage:getWorkCacheDir(work_id) .. "/cover.img" or nil,
+        author = (view.authorFIO and view.authorFIO ~= "")
+            and view.authorFIO or _("автор не указан"),
+        badges = cardStatusBadges(view, downloaded),
+        downloaded = downloaded ~= nil,
+        synced = synced,
+        new_chapters = new_chapters,
+        date = shortDate(view.lastUpdateTime or view.lastModificationTime),
+        size_label = size_label,
+        progress = server_progress and server_progress > 0
+            and math.floor(server_progress) or nil,
+    }
+end
+
+-- Карточка книги в виде с обложками (библиотека). Тап открывает то же
+-- меню книги, что и строка списка.
+function AuthorToday:buildLibraryBookCard(view, selected, with_cover)
+    local work_id = tostring(view.id)
+    local card = self:cardForWork(view, Storage:getWork(work_id), with_cover)
+    card.selected = selected[work_id] or nil
     return {
         text = view.title or work_id,
-        card = {
-            -- обложка — только в оперативке: ключ пула и адрес докачки;
-            -- адрес — из кеша библиотеки или из манифеста (пишется сборкой
-            -- из details.coverUrl; для старых книг появится при первом
-            -- синке), запасной источник без сети — cover.img скачанной
-            -- книги (cover_path, см. ATCovers.fetch_card)
-            cover_id = work_id,
-            cover_url = view.coverUrl
-                or (downloaded and downloaded.cover_url) or nil,
-            cover_path = downloaded
-                and Storage:getWorkCacheDir(work_id) .. "/cover.img" or nil,
-            author = (view.authorFIO and view.authorFIO ~= "")
-                and view.authorFIO or _("автор не указан"),
-            badges = cardStatusBadges(view, downloaded),
-            downloaded = downloaded ~= nil,
-            synced = synced,
-            new_chapters = new_chapters,
-            date = shortDate(view.lastUpdateTime or view.lastModificationTime),
-            size_label = size_label,
-            progress = server_progress and server_progress > 0
-                and math.floor(server_progress) or nil,
-            selected = selected[work_id] or nil,
-        },
+        card = card,
         callback = function()
             self:openSubmenu(authorTitleLabel(view.authorFIO, view.title, work_id),
                 function()
@@ -1828,12 +1853,12 @@ function AuthorToday:buildLibraryListItems()
         return items
     end
     local as_cards = lib.view == "cards"
+    -- ОБА вида — карточки (ТЗ/претензия 2026-12-20): «обложки» — с
+    -- обложкой, «список» — ТА ЖЕ карточка без обложки и без плейсхолдера,
+    -- текст от левого края (рисует koshim/menu.lua). Прежние 3-строчные
+    -- строки книг в списках больше не используются.
     for _, view in ipairs(shown) do
-        if as_cards then
-            items[#items + 1] = self:buildLibraryBookCard(view, selected)
-        else
-            items[#items + 1] = self:buildLibraryBookRow(view, selected)
-        end
+        items[#items + 1] = self:buildLibraryBookCard(view, selected, as_cards)
     end
     return items
 end
@@ -2317,12 +2342,11 @@ local function sortCollectionRows(rows, sort_value)
     return sorted
 end
 
--- Строка одного списка («окно цикла/подборки/произведений автора»):
--- тап открывает меню книги с действиями библиотеки. По требованию
--- пользователя книга в списках — ТРИ строки: название, автор, объём
--- (поля text/subtitle/info рисует koshim/menu.lua блоком с тонким
--- разделителем), а не «Автор — Название • объём» одной рвущейся строкой.
-function AuthorToday:workRowMenuItem(row, prefix)
+-- Карточка книги для списков с сайта («окно цикла/подборки/произведений
+-- автора»): тап открывает меню книги с действиями библиотеки. Данные
+-- строки сайта (id/название/автор/обложка/статусы) маппятся в общую
+-- карточку cardForWork; prefix («1. ») сохраняет порядок цикла в названии.
+function AuthorToday:workRowCardItem(row, prefix, with_cover)
     local lib_work = {
         id = row.id,
         title = row.title,
@@ -2331,45 +2355,37 @@ function AuthorToday:workRowMenuItem(row, prefix)
         isFinished = row.isFinished,
         lastUpdateTime = row.lastUpdateTime or row.update_time,
         lastChapterProgress = row.lastChapterProgress,
+        size = row.size,
+        coverUrl = row.cover_url,
+        price = row.price,
+        isPurchased = row.isPurchased,
     }
-    local parts = {}
-    local manifest_row = Storage:getWork(tostring(row.id))
-    if manifest_row then
-        parts[#parts + 1] = _("скачана")
-        -- скачанная, но не купленная платная книга = ознакомительный фрагмент
-        -- (по требованию пользователя — короткий значок, ₽ есть в шрифте)
-        if manifest_row.is_paid then parts[#parts + 1] = "₽" end
-    end
-    local shelf = shelfShortLabel(lib_work.inLibraryState)
-    if shelf then parts[#parts + 1] = shelf end
-    if lib_work.isFinished == false then parts[#parts + 1] = _("онгоинг") end
-    -- объём в двух форматах (знаки человеко-читаемо + а.л.)
-    if row.size then
-        parts[#parts + 1] = sizeLabel(row.size, row.sheets) or tostring(row.size)
-    end
+    local work_id = tostring(row.id)
     return {
         text = (prefix or "") .. tostring(lib_work.title or row.id),
-        subtitle = (lib_work.authorFIO and lib_work.authorFIO ~= "")
-            and lib_work.authorFIO or nil,
-        info = #parts > 0 and table.concat(parts, " • ") or nil,
+        card = self:cardForWork(lib_work, Storage:getWork(work_id), with_cover),
         callback = function()
-            self:openSubmenu(lib_work.title or tostring(row.id), function()
+            self:openSubmenu(lib_work.title or work_id, function()
                 return self:buildLibraryWorkItems(lib_work)
             end)
         end,
     }
 end
 
--- Список строк книг с «Загрузить ещё» (страницы сайта отдают по ~20 книг).
+-- Список карточек книг с «Загрузить ещё» (страницы сайта отдают по ~20
+-- книг). Вид — общий для всех списков сайта (претензия 2026-12-20:
+-- «в любых списках книг»): «обложки» — с обложкой, «список» — та же
+-- карточка БЕЗ обложки и без плейсхолдера; переключатель — в тулбаре окна.
 local function buildRowListItems(rows, state, plugin)
     local items = {}
     if #rows == 0 then
         items[#items + 1] = infoItem(_("Список пуст."))
     end
+    local with_cover = plugin:rowListView() == "cards"
     for _, row in ipairs(rows) do
         local prefix = ""
         if row.order then prefix = row.order .. ". " end
-        items[#items + 1] = plugin:workRowMenuItem(row, prefix)
+        items[#items + 1] = plugin:workRowCardItem(row, prefix, with_cover)
     end
     if state and state.next_page and state.load_more then
         items[#items + 1] = {
@@ -2737,6 +2753,12 @@ function AuthorToday:openCycleWindow(series_id, series_title, current_work_id)
                 end
                 return items
             end,
+            list_opts = {
+                toggle = self:rowListToggle(),
+                card_page_fetch = function(card)
+                    return ATCovers.fetch_card(card)
+                end,
+            },
         }
     end)
 end
@@ -2896,7 +2918,11 @@ function AuthorToday:openCollectionWindow(collection_id)
                     return self:radioItems(COLLECTION_SORTS, state.sort,
                         function(value) state.sort = value end)
                 end)
-            end } },
+            end },
+              toggle = self:rowListToggle(),
+              card_page_fetch = function(card)
+                  return ATCovers.fetch_card(card)
+              end },
         }
     end)
 end
@@ -3087,7 +3113,12 @@ function AuthorToday:buildAuthorItems(profile, login)
                 }
                 self:openSubmenu(_("Произведения автора"), function()
                     return buildRowListItems(state.rows, state, self)
-                end)
+                end, {
+                    toggle = self:rowListToggle(),
+                    card_page_fetch = function(card)
+                        return ATCovers.fetch_card(card)
+                    end,
+                })
             end)
         end,
     }
@@ -3195,11 +3226,20 @@ function AuthorToday:buildAuthorLibraryItems(login)
                             sub_items[#sub_items + 1] = infoItem(
                                 _("Список пуст — возможно, библиотека закрыта настройками приватности."))
                         end
+                        -- тот же принцип, что во всех списках книг (претензия
+                        -- 2026-12-20): карточки, «обложки»/простой вид тумблером
+                        local with_cover = self:rowListView() == "cards"
                         for _, work in ipairs(works) do
-                            sub_items[#sub_items + 1] = self:workRowMenuItem(work)
+                            sub_items[#sub_items + 1] =
+                                self:workRowCardItem(work, nil, with_cover)
                         end
                         return sub_items
-                    end)
+                    end, {
+                        toggle = self:rowListToggle(),
+                        card_page_fetch = function(card)
+                            return ATCovers.fetch_card(card)
+                        end,
+                    })
                 end)
             end,
         }
@@ -3213,7 +3253,11 @@ end
 
 function AuthorToday:showDownloadedBooks()
     -- openSubmenu, а не showMenu: стек сохраняется, «← Назад» ведёт в корень
-    self:openSubmenu(_("Скачанные книги"), self.buildDownloadedItems)
+    self:openSubmenu(_("Скачанные книги"), self.buildDownloadedItems,
+        { toggle = self:rowListToggle(),
+          card_page_fetch = function(card)
+              return ATCovers.fetch_card(card)
+          end })
 end
 
 function AuthorToday:buildDownloadedItems()
@@ -3223,36 +3267,39 @@ function AuthorToday:buildDownloadedItems()
         items[#items + 1] = infoItem(_("Скачанных книг пока нет — используйте «Моя библиотека» или «Скачать книгу по URL/ID»"))
         return items
     end
-    -- Тот же вид, что в списках циклов/подборок/библиотеки (по требованию
-    -- пользователя): книга = 3 строки — название, автор, состояния; между
-    -- книгами тонкая линия (рисует koshim/menu.lua по полям subtitle/info).
-    -- Объёма в знаках в манифесте нет (API его при скачивании не отдаёт),
-    -- третья строка — то, что реально хранится: полка, главы, серверный
-    -- прогресс, дата синхронизации.
+    -- ОБА вида — карточки, как во ВСЕХ списках книг (претензия 2026-12-20):
+    -- «обложки» — обложка из манифеста (адрес с последнего синка) или
+    -- cover.img кеша; «список» — та же карточка БЕЗ обложки. Прогресс —
+    -- полоса (pushed_percent); факты, которых нет в общей схеме статусов
+    -- (главы, дата синхронизации), — card.lines под статусами.
     -- имя `_` занято gettext: переменная цикла не должна её затенять
     -- (внутри цикла вызываются `_(...)` — см. infoItem в начале файла)
+    local with_cover = self:rowListView() == "cards"
     for work_index, work in ipairs(works) do
         local title = tostring(work.title or work.id)
-        local parts = {}
-        -- скачанная платная некупленная книга — ознакомительный фрагмент (₽)
-        if work.is_paid then parts[#parts + 1] = "₽" end
-        local shelf = shelfShortLabel(work.in_library_state)
-        if shelf then parts[#parts + 1] = shelf end
+        local view = {
+            id = work.id,
+            title = work.title,
+            authorFIO = work.author,
+            inLibraryState = work.in_library_state,
+            isFinished = work.is_finished,
+            lastUpdateTime = work.last_modification_time,
+            lastChapterProgress = work.pushed_percent,
+            size = work.size,
+            price = work.price,
+            is_paid = work.is_paid,
+        }
+        local card = self:cardForWork(view, work, with_cover)
+        local lines = {}
         if work.chapters and #work.chapters > 0 then
-            parts[#parts + 1] = T(_("глав: %1"), #work.chapters)
-        end
-        if work.pushed_percent and work.pushed_percent > 0 then
-            parts[#parts + 1] = T(_("сервер: %1%"), math.floor(work.pushed_percent))
-        end
-        if work.size then
-            parts[#parts + 1] = sizeLabel(work.size, work.sheets) or tostring(work.size)
+            lines[#lines + 1] = T(_("глав: %1"), #work.chapters)
         end
         local synced = formatIsoDate(work.last_sync)
-        if synced then parts[#parts + 1] = T(_("синх. %1"), synced) end
+        if synced then lines[#lines + 1] = T(_("синх. %1"), synced) end
+        card.lines = #lines > 0 and lines or nil
         items[#items + 1] = {
             text = title,
-            subtitle = (work.author and work.author ~= "") and work.author or nil,
-            info = #parts > 0 and table.concat(parts, " • ") or nil,
+            card = card,
             callback = function()
                 self:openSubmenu(title, function()
                     return self:buildDownloadedWorkItems(work)

@@ -945,20 +945,42 @@ check("cards: п.7 — короткое название: автор поджа�
     y_short25 ~= nil and y_long25 ~= nil
         and (y_long25 - y_short25) == line_h25,
     tostring(y_short25) .. "/" .. tostring(y_long25) .. "/" .. tostring(line_h25))
+-- простой вид (претензия 2026-12-20): карточка без источников обложки —
+-- текст от левого поля, плейсхолдер обложки не рисуется
+local function title_x_for(cover_id)
+    for i = 1, #mock_state.draw_text_pos do mock_state.draw_text_pos[i] = nil end
+    local m = MenuSketch:new{ title = "Т", item_table = {
+        { text = "Название", callback = function() end,
+          card = cover_id and { cover_id = cover_id, author = "А" }
+              or { author = "А" } } } }
+    m:paint()
+    for _, r in ipairs(mock_state.draw_text_pos) do
+        if r.text == "Название" then return r.x end
+    end
+    return nil
+end
+local x_nocover25 = title_x_for(nil)
+local x_cover25 = title_x_for("c1")
+check("cards: простой вид — текст от левого поля, с обложкой — правее",
+    x_nocover25 == ui25.MARGIN and x_cover25 ~= nil
+        and x_cover25 > x_nocover25,
+    tostring(x_nocover25) .. "/" .. tostring(x_cover25))
 end -- do (e3)
 
--- e) main.lua: книга в списках = поля text/subtitle/info, не «• строка»
--- (класс плагина — author_today.lua; main.lua — дескриптор загрузки
--- { name, title, init, show } без методов меню)
+-- e) main.lua: книга в списках (цикл/подборка/автор) = общая карточка
+-- cardForWork (класс плагина — author_today.lua; main.lua — дескриптор
+-- загрузки { name, title, init, show } без методов меню)
 local AuthorToday25 = require("author_today")
 local plugin25 = AuthorToday25:new()
-local row25 = plugin25:workRowMenuItem(
-    { id = 1, title = "Книга", author = "Автор", size = 100000 }, nil)
-check("main: строка книги — название/автор/объём отдельными полями",
-    row25.text == "Книга" and row25.subtitle == "Автор"
-        and type(row25.info) == "string" and row25.info:find("100,00к", 1, true) ~= nil
+local row25 = plugin25:workRowCardItem(
+    { id = 1, title = "Книга", author = "Автор", size = 100000 }, nil, false)
+check("main: карточка книги из списка — cardForWork, простой вид без обложки",
+    row25.text == "Книга" and type(row25.card) == "table"
+        and row25.card.cover_id == nil and row25.card.cover_url == nil
+        and row25.card.cover_path == nil
+        and row25.card.author == "Автор"
         and type(row25.callback) == "function",
-    tostring(row25.info))
+    tostring(row25.card))
 
 -- f) вид библиотеки сохраняется и восстанавливается
 local lib25 = plugin25:ensureLibraryState()
@@ -987,9 +1009,13 @@ Storage:write("library_cache", { works = {
 }, cached_at = os.time() })
 Storage:write("library_view", { view = "list" })
 local list_items25 = AuthorToday25:new():buildLibraryListItems()
-check("библиотека: вид «список» — строки без card",
-    #list_items25 == 2 and list_items25[1].card == nil
-        and list_items25[1].subtitle == "Автор")
+check("библиотека: вид «список» — ТА ЖЕ карточка без обложки и плейсхолдера",
+    #list_items25 == 2 and type(list_items25[1].card) == "table"
+        and list_items25[1].card.cover_id == nil
+        and list_items25[1].card.cover_url == nil
+        and list_items25[1].card.cover_path == nil
+        and list_items25[1].card.author == "Автор"
+        and tostring(list_items25[1].card.badges):find("читаю", 1, true) ~= nil)
 Storage:write("library_view", { view = "cards" })
 local card_rows25 = AuthorToday25:new():buildLibraryListItems()
 check("библиотека: вид «карточки» — поле card (ключ+адрес обложки) у каждой",
@@ -1071,18 +1097,22 @@ Storage:removeWork(504)
 Storage:write("library_view", {})
 end -- do (f4)
 
--- f5) карточка по скетчу 2026-12-20 (п.9-11 ТЗ): словесные статусы ОДНОЙ
--- строкой через «|» (завершение | полка | финансовый индикатор), слоты
--- ↓/✓/!, разница объёма сервера и скачанного файла «+80,00к зн.»
+-- f5) карточка по претензиям 2026-12-20: статусы ОДНОЙ строкой через «|»,
+-- финансовый индикатор = куплено / цена покупки / бесплатно (не «бесплатно»
+-- всем!), разница объёма «+80,00к зн.»
 do
 Storage:saveWork({ id = 505, title = "Статусная", author = "Автор Пять",
     path = TMP .. "/505.fb2", chapters = { { id = 1 } },
-    is_paid = true, last_sync = os.time(),
+    is_paid = true, price = 149, last_sync = os.time(),
     last_modification_time = "2026-12-01T10:00:00Z" })
 Storage:saveWork({ id = 506, title = "Свежая на сервере",
     author = "Автор Шесть", path = TMP .. "/506.fb2",
     chapters = { { id = 1, textLength = 100000 } },
-    is_paid = false, last_sync = os.time(),
+    is_paid = false, price = 0, last_sync = os.time(),
+    last_modification_time = "2026-12-01T10:00:00Z" })
+Storage:saveWork({ id = 508, title = "Купленная", author = "Автор Восемь",
+    path = TMP .. "/508.fb2", chapters = { { id = 1 } },
+    is_paid = false, price = 249, last_sync = os.time(),
     last_modification_time = "2026-12-01T10:00:00Z" })
 Storage:write("library_cache", { works = {
     { id = 505, title = "Статусная", authorFIO = "Автор Пять",
@@ -1093,19 +1123,29 @@ Storage:write("library_cache", { works = {
       lastUpdateTime = "2026-12-11T10:00:00Z" },
     { id = 507, title = "Не скачана", authorFIO = "Автор Семь",
       isFinished = nil },
+    { id = 508, title = "Купленная", authorFIO = "Автор Восемь",
+      inLibraryState = "Reading", isFinished = true },
+    { id = 509, title = "Цена с сервера", authorFIO = "Автор Девять",
+      isFinished = true, price = 99 },
 }, cached_at = os.time() })
 Storage:write("library_view", { view = "cards" })
 local by_title_f5 = {}
 for _, it in ipairs(AuthorToday25:new():buildLibraryListItems()) do
     if it.card then by_title_f5[tostring(it.text)] = it.card end
 end
-check("обложки: статусы одной строкой через | (завершена|читаю|куплено)",
-    by_title_f5["Статусная"].badges == "завершена | читаю | куплено",
+check("обложки: статусы одной строкой через | (завершена|читаю|цена)",
+    by_title_f5["Статусная"].badges == "завершена | читаю | цена: 149 руб.",
     tostring(by_title_f5["Статусная"].badges))
-check("обложки: онгоинг | отложено | бесплатно — для свежей на сервере",
+check("обложки: изначально бесплатная — «бесплатно» (price=0)",
     by_title_f5["Свежая на сервере"].badges == "онгоинг | отложено | бесплатно",
     tostring(by_title_f5["Свежая на сервере"].badges))
-check("обложки: у не скачанной нет ложных статусов (деньги неизвестны)",
+check("обложки: купленная платная — «куплено» (is_paid=false, price>0)",
+    by_title_f5["Купленная"].badges == "завершена | читаю | куплено",
+    tostring(by_title_f5["Купленная"].badges))
+check("обложки: не купленная платная — ЦЕНА ПОКУПКИ от сервера",
+    by_title_f5["Цена с сервера"].badges == "завершена | цена: 99 руб.",
+    tostring(by_title_f5["Цена с сервера"].badges))
+check("обложки: у не скачанной без данных о цене слота денег нет",
     by_title_f5["Не скачана"].badges == nil
         and by_title_f5["Не скачана"].downloaded == false)
 check("обложки: разница объёма — +80,00к зн. (масштаб как у sizeLabel)",
@@ -1120,8 +1160,61 @@ check("обложки: слоты синка — ✓ актуальная, ! с�
         and by_title_f5["Свежая на сервере"].synced == false)
 Storage:removeWork(505)
 Storage:removeWork(506)
+Storage:removeWork(508)
 Storage:write("library_view", {})
 end -- do (f5)
+
+-- f6) претензии 2026-12-20: окно «Сортировка» — параметры в своих вложенных
+-- окнах; фильтры (статус/форма/жанр) переехали сюда из меню библиотеки;
+-- «На главную» убрана; вид списков с сайта (row_list_view)
+do
+local sort_items25 = AuthorToday25:new():buildSortItems()
+local texts25 = {}
+for _, it in ipairs(sort_items25) do texts25[tostring(it.text)] = it end
+check("сортировка: Ключ/Направление/Статус/Форма/Жанр — вложенные окна",
+    texts25["Ключ: по последним прочитанным"] ~= nil
+        and type(texts25["Ключ: по последним прочитанным"].callback) == "function"
+        and texts25["Направление: по убыванию"] ~= nil
+        and texts25["Статус: все"] ~= nil
+        and texts25["Форма: любая"] ~= nil
+        and texts25["Жанр: любой"] ~= nil,
+    tostring(#sort_items25))
+local radio_inside25 = false
+for _, it in ipairs(sort_items25) do
+    if tostring(it.text):find("●", 1, true) then radio_inside25 = true end
+end
+check("сортировка: радиострок в самом окне больше нет (каждое — в своём окне)",
+    radio_inside25 == false)
+local lib_rows25 = AuthorToday25:new():buildLibraryItems()
+local moved25, polka25, na_glavnuyu25 = true, false, false
+for _, it in ipairs(lib_rows25) do
+    local t = tostring(it.text or "")
+    if t:find("Сортировка:", 1, true) or t:find("Статус: ", 1, true)
+        or t:find("Форма: ", 1, true) or t:find("Жанр: ", 1, true) then
+        moved25 = false
+    end
+    if t:find("Полка: ", 1, true) then polka25 = true end
+    if t:find("На главную", 1, true) then na_glavnuyu25 = true end
+end
+check("библиотека: строк сортировки/фильтров больше нет, полка осталась",
+    moved25 and polka25 and not na_glavnuyu25)
+check("списки сайта: вид по умолчанию — простой (та же карточка без обложки)",
+    AuthorToday25:new():rowListView() == "list"
+        and AuthorToday25:new():rowViewToggleLabel() == "Вид: список")
+Storage:write("row_list_view", "cards")
+check("списки сайта: подпись «Вид: обложки» после переключения",
+    AuthorToday25:new():rowViewToggleLabel() == "Вид: обложки")
+local row_card25 = plugin25:workRowCardItem(
+    { id = 42, title = "Ряд", author = "Автор Ряда",
+      cover_url = "https://cm.author.today/x.jpg", isFinished = false,
+      inLibraryState = "Reading" }, "2. ", true)
+check("списки сайта: карточка строки — обложка, префикс порядка, статусы «|»",
+    row_card25.text == "2. Ряд"
+        and row_card25.card.cover_id == "42"
+        and row_card25.card.cover_url == "https://cm.author.today/x.jpg"
+        and tostring(row_card25.card.badges):find("|", 1, true) ~= nil)
+Storage:write("row_list_view", {})
+end -- do (f6)
 local lib_menu25 = AuthorToday25:new():buildLibraryItems()
 local mass_marks25 = false
 for _, it in ipairs(lib_menu25) do
@@ -1133,20 +1226,25 @@ end
 check("библиотека: массовые отметки («Отметить показанные», «Снять все отметки») убраны",
     mass_marks25 == false)
 
--- g) скачанные книги — тот же вид в 3 строки
+-- g) скачанные книги — карточки, как во всех списках (претензия 2026-12-20)
 Storage:saveWork({ id = 777, title = "Скачанная", author = "Писатель",
     path = "/tmp/x.fb2", in_library_state = "Reading",
     chapters = { { id = 1 }, { id = 2 }, { id = 3 } },
     pushed_percent = 42.4, last_sync = 1764000000 })
+Storage:write("row_list_view", "list")
 local dl25 = plugin25:buildDownloadedItems()
 local dl_row = dl25[#dl25]
-check("main: скачанная книга — название/автор/состояния отдельными полями",
-    dl_row.text == "Скачанная" and dl_row.subtitle == "Писатель"
-        and type(dl_row.info) == "string"
-        and dl_row.info:find("глав: 3", 1, true) ~= nil
-        and dl_row.info:find("сервер: 42%", 1, true) ~= nil
+check("main: скачанная книга — карточка простого вида с манифестными строками",
+    dl_row.text == "Скачанная" and type(dl_row.card) == "table"
+        and dl_row.card.cover_id == nil and dl_row.card.cover_url == nil
+        and dl_row.card.author == "Писатель"
+        and dl_row.card.downloaded == true
+        and type(dl_row.card.lines) == "table"
+        and tostring(dl_row.card.lines[1]):find("глав: 3", 1, true) ~= nil
+        and dl_row.card.progress == 42
         and type(dl_row.callback) == "function",
-    tostring(dl_row.info))
+    tostring(dl_row.card and dl_row.card.lines))
+Storage:write("row_list_view", {})
 Storage:removeWork(777)
 
 -- h) платные книги: качаются только доступные главы (по требованию
@@ -1207,21 +1305,18 @@ check("pay: экран способов — цена, баланс, подпис
         and tostring(method_items[3].text):find("с баланса", 1, true) ~= nil,
     tostring(method_items[3] and method_items[3].text))
 
--- j) скачанный платный фрагмент помечается значком ₽ (не длинной фразой)
+-- j) скачанный платный фрагмент: статус покупки в статусах карточки
+-- («цена: 179 руб.» вместо значка ₽ — претензия 2026-12-20 «статус покупки
+-- везде»); строки-дубликаты (buildLibraryBookRow) удалены — оба вида карточки
 Storage:saveWork({ id = 888, title = "Платный фрагмент", author = "Автор",
     path = "/tmp/y.fb2", is_paid = true, price = 179, in_library_state = "Reading" })
 local frag25 = plugin25:buildDownloadedItems()
 local frag_row = frag25[#frag25]
-check("main: скачанный фрагмент — значок ₽ в начале строки состояний",
-    frag_row.info ~= nil and tostring(frag_row.info):find("₽", 1, true) == 1
-        and tostring(frag_row.info):find("читаю", 1, true) ~= nil,
-    tostring(frag_row.info))
-local lib_row25 = plugin25:buildLibraryBookRow(
-    { id = 888, title = "Платный фрагмент", authorFIO = "Автор" }, {})
-check("main: библиотека — фрагмент помечен ₽ после «скачана»",
-    lib_row25.info ~= nil
-        and tostring(lib_row25.info):find("скачана • ₽", 1, true) ~= nil,
-    tostring(lib_row25.info))
+check("main: скачанный фрагмент — «цена: 179 руб.» в статусах карточки",
+    frag_row.card ~= nil
+        and tostring(frag_row.card.badges):find("цена: 179 руб.", 1, true) ~= nil
+        and tostring(frag_row.card.badges):find("читаю", 1, true) ~= nil,
+    tostring(frag_row.card and frag_row.card.badges))
 Storage:removeWork(888)
 
 -- l) карточка библиотеки по скетчу: птичка синхронизации (last_sync),
@@ -1780,9 +1875,12 @@ check("yb: список библиотеки — тулбар: выход/сор
         and yb_menu25._toggle_zones[2].id == 6
         and yb_menu25._toggle_zones[3].id == 5
         and yb_menu25.back ~= nil and yb_menu25.back.text == "← Выход")
-check("yb: строки книг на месте (название/автор)",
+check("yb: строки книг — карточки простого вида (без обложки, автор в card)",
     yb_menu25.item_table[2].text == "Книга А"
-        and yb_menu25.item_table[2].subtitle == "Автор А")
+        and type(yb_menu25.item_table[2].card) == "table"
+        and yb_menu25.item_table[2].card.cover_id == nil
+        and yb_menu25.item_table[2].card.cover_url == nil
+        and yb_menu25.item_table[2].card.author == "Автор А")
 check("yb: сеть при показе списка без cover_url не дёргалась (1 запрос gql)",
     gql_calls25 == 1)
 -- карточки скетча: маппинг строки в card (птичка/точка/дата/прогресс —
