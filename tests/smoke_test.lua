@@ -328,7 +328,14 @@ mock_host.db_query = function(h, sql, ...)
                     row[6], row[7], row[8], row[9] }
             end
         end
+        -- как настоящий ORDER BY domain, name в cookievault.export_jar:
+        -- одна и та же кук может лежать в двух доменах (файловый импорт
+        -- «.author.today», jar-обновление «https://author.today») — при
+        -- слиянии в vault_jar_load побеждает последняя строка
         table.sort(out, function(a, b)
+            if tostring(a[2]) ~= tostring(b[2]) then
+                return tostring(a[2]) < tostring(b[2])
+            end
             return tostring(a[1]) < tostring(b[1])
         end)
         return out
@@ -2573,6 +2580,60 @@ end
 check("vault: после перезаписи LoginCookie жива (перемиграция)",
     dead_lc == "rescued_from_storage", tostring(dead_lc))
 
+-- 18.3d JSON-выгрузка расширения браузера («Cookie-Editor»/«EditThisCookie»):
+-- единое окно и vault.import_text принимают JSON — массив, одиночный объект
+-- и обёртку {"cookies":[…]}; expirationDate дробный -> floor, сессионная кук
+-- без срока -> 0, таб внутри значения живёт (JSON несёт строки как есть)
+Vault.remove("author_today")
+local ce_json = '[{"name":"LoginCookie","value":"json_sess_42","domain":".author.today",'
+    .. '"path":"/","secure":true,"httpOnly":true,"expirationDate":1798980939.5},'
+    .. '{"name":"TemporarySID","value":"tab\\tval","domain":".author.today",'
+    .. '"path":"/","secure":false,"session":true},'
+    .. '{"name":"f_partition","value":"off","domain":".litres.ru"}]'
+local jcount = Vault.import_text("author_today", ce_json)
+check("vault: JSON-выгрузка импортирована (3 кук)", jcount == 3, tostring(jcount))
+local jjar = Vault.export_jar("author_today")
+local jmap, jexp = {}, {}
+for _, c in ipairs(jjar or {}) do jmap[c.name] = c.value; jexp[c.name] = c.expiry end
+check("vault: JSON — LoginCookie расшифрован", jmap.LoginCookie == "json_sess_42",
+    tostring(jmap.LoginCookie))
+check("vault: JSON — expirationDate дробный -> floor",
+    jexp.LoginCookie == 1798980939, tostring(jexp.LoginCookie))
+check("vault: JSON — сессионная без срока -> expiry 0",
+    jexp.TemporarySID == 0, tostring(jexp.TemporarySID))
+check("vault: JSON — таб в значении не режется", jmap.TemporarySID == "tab\tval",
+    tostring(jmap.TemporarySID))
+local jpath = TMP .. "/ce_export.json"
+local jf = io.open(jpath, "wb")
+jf:write(ce_json)
+jf:close()
+local CI = require("cookieimport")
+local jcheck, jerr = CI._inspect_file(jpath, "author_today")
+check("cookieimport: JSON-файл принимается окном импорта (3 кук, без warn)",
+    jcheck and jcheck.count == 3 and not jcheck.warn,
+    tostring(jcheck and jcheck.count) .. "/" .. tostring(jerr))
+os.remove(jpath)
+check("vault: JSON-обёртка {cookies:[…]}",
+    Vault.import_text("author_today",
+        '{"cookies":[{"name":"LoginCookie","value":"wrapped","domain":".author.today"}]}')
+        == 1)
+check("vault: JSON-одиночная кук-выгрузка",
+    Vault.import_text("author_today",
+        '{"name":"LoginCookie","value":"single","domain":".author.today"}') == 1)
+local wrap_jar = Vault.export_jar("author_today")
+local wrap_val
+for _, c in ipairs(wrap_jar or {}) do
+    if c.name == "LoginCookie" then wrap_val = c.value end
+end
+check("vault: последний JSON-импорт перезаписал строку (PK service,name,domain)",
+    wrap_val == "single", tostring(wrap_val))
+ATClient.cookies = nil
+check("AT: importCookieJar принимает JSON",
+    ATClient:importCookieJar(ce_json).ok == true)
+ATClient.cookies = nil
+local at_json_pull = ATClient:_loadCookies()["https://author.today"] or {}
+check("AT: JSON-куки дотянулись из vault",
+    at_json_pull.LoginCookie == "json_sess_42", tostring(at_json_pull.LoginCookie))
 
 -- 18.4 Единое окно импорта: реестр сервисов
 local CookieImport = require("cookieimport")

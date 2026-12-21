@@ -39,8 +39,8 @@ local SERVICES = {
         domains = { "author.today" },
         required = { "LoginCookie" },
         hint = "Войдите на author.today в браузере компьютера, выгрузите "
-            .. "cookies.txt (расширение «Get cookies.txt») и скопируйте файл "
-            .. "на читалку.",
+            .. "cookies.txt (расширение «Get cookies.txt») или JSON-выгрузку "
+            .. "(«Cookie-Editor») и скопируйте файл на читалку.",
     },
     {
         id = "yandex_books", title = "Яндекс Книги",
@@ -178,11 +178,12 @@ local function inspect_file(path, service)
     if not text or text == "" then
         return nil, "Файл пустой:\n" .. path
     end
-    local jar = Vault._parse_netscape(text)
+    local jar = Vault.parse_cookie_file(text)
     if #jar == 0 then
         return nil, "Не удалось разобрать ни одной кукис-строки.\n"
             .. "Ожидается выгрузка Netscape cookies.txt (расширение "
-            .. "«Get cookies.txt» / «EditThisCookie»).\n\nФайл:\n" .. path
+            .. "«Get cookies.txt» / «EditThisCookie») или JSON-выгрузка "
+            .. "(«Cookie-Editor»).\n\nФайл:\n" .. path
     end
     local svc = service_by_id(service)
     local warn
@@ -220,6 +221,7 @@ local function inspect_file(path, service)
     end
     return { jar = jar, count = #jar, warn = warn }, nil
 end
+M._inspect_file = inspect_file -- для тестов
 
 -- Импорт одного файла с удалением исходника (после подтверждения)
 local function import_flow(parent, service, path)

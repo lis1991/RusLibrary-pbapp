@@ -230,11 +230,77 @@ local function parse_netscape(text)
 end
 M._parse_netscape = parse_netscape
 
--- import_text(service, netscape_text) -> count | nil, err
+-- JSON-выгрузка расширения браузера («Cookie-Editor», «EditThisCookie»,
+-- «Get cookies.txt LOCALLY»): массив { name, value, domain, path, secure,
+-- expirationDate|expiry|expires, session } — или одиночный объект, или
+-- {"cookies":[…]}: у выгрузок бывает и обёртка. Декодер — ATUtils.json
+-- (уже в package.path на устройстве, см. app.lua) или любой модуль с
+-- .decode. Возвращает тот же список строк, что parse_netscape, либо nil
+-- (не JSON / кук нет) — тогда вызывающий падает в Netscape-разбор.
+local function parse_json_cookies(text)
+    local trimmed = (text or ""):match("^%s*(.-)%s*$")
+    if trimmed:sub(1, 1) ~= "[" and trimmed:sub(1, 1) ~= "{" then
+        return nil
+    end
+    local decoders = {}
+    local ok_at, at = pcall(require, "ATUtils")
+    if ok_at and type(at) == "table" and type(at.json) == "table"
+        and type(at.json.decode) == "function" then
+        decoders[#decoders + 1] = at.json.decode
+    end
+    for _, name in ipairs({ "json", "dkjson", "cjson" }) do
+        local ok_m, m = pcall(require, name)
+        if ok_m and type(m) == "table" and type(m.decode) == "function" then
+            decoders[#decoders + 1] = m.decode
+        end
+    end
+    local data
+    for _, dec in ipairs(decoders) do
+        local okd, decoded = pcall(dec, trimmed)
+        if okd then data = decoded break end
+    end
+    if type(data) ~= "table" then return nil end
+    if type(data.cookies) == "table" then data = data.cookies end
+    if type(data.name) == "string" and data.value ~= nil
+        and type(data.domain) == "string" then
+        data = { data } -- одиночная кук-выгрузка { name, value, domain }
+    end
+    if type(data) ~= "table" or #data == 0 then return nil end
+    local out = {}
+    for _, e in ipairs(data) do
+        if type(e) == "table" and type(e.name) == "string" and e.value ~= nil
+            and type(e.domain) == "string" and e.domain ~= "" then
+            out[#out + 1] = {
+                domain = e.domain,
+                path = tostring(e.path or "/"),
+                secure = e.secure == true,
+                -- Cookie-Editor отдаёт expirationDate дробным числом секунд;
+                -- сессионная кук без срока — expiry 0 (всегда активна)
+                expiry = math.floor(tonumber(
+                    e.expirationDate or e.expiry or e.expires) or 0),
+                name = e.name,
+                value = tostring(e.value),
+            }
+        end
+    end
+    if #out == 0 then return nil end
+    return out
+end
+M._parse_json = parse_json_cookies
+
+-- parse_cookie_file(text) — общий вход окон импорта: JSON-выгрузка ИЛИ
+-- Netscape cookies.txt.
+function M.parse_cookie_file(text)
+    return parse_json_cookies(text) or parse_netscape(text)
+end
+
+-- import_text(service, text) -> count | nil, err
+-- text — Netscape cookies.txt или JSON-выгрузка расширения браузера.
 function M.import_text(service, text)
-    local jar = parse_netscape(text)
+    local jar = parse_json_cookies(text) or parse_netscape(text)
     if type(jar) ~= "table" or #jar == 0 then
-        return nil, "в файле нет разобранных кук (ожидался Netscape cookies.txt)"
+        return nil, "в файле нет разобранных кук (ожидался Netscape "
+            .. "cookies.txt или JSON-выгрузка расширения «Cookie-Editor»)"
     end
     local db, err = open_db()
     if not db then return nil, err end

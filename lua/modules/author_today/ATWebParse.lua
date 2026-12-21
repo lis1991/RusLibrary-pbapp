@@ -66,7 +66,9 @@ function ATWebParse.parseCookieJar(text)
     local trimmed = ATUtils.trim(text)
 
     if trimmed:sub(1, 1) == "[" then
-        -- формат JSON: массив { name, value, domain }
+        -- формат JSON: массив { name, value, domain } — выгрузка расширения
+        -- браузера («Cookie-Editor» и т.п.). Пустое значение сохраняется:
+        -- верность импорту (та же политика, что в Netscape-разборе)
         local decoded, _, err = ATUtils.json.decode(trimmed)
         if type(decoded) ~= "table" then
             return { ok = false, error = "Не удалось разобрать JSON: " .. tostring(err) }
@@ -75,11 +77,8 @@ function ATWebParse.parseCookieJar(text)
             if type(entry) == "table" and type(entry.name) == "string" and entry.value ~= nil then
                 local domain = tostring(entry.domain or "")
                 if domain:find(SITE_DOMAIN, 1, true) then
-                    local value = tostring(entry.value)
-                    if value ~= "" then
-                        cookies[entry.name] = value
-                        count = count + 1
-                    end
+                    cookies[entry.name] = tostring(entry.value)
+                    count = count + 1
                 end
             end
         end
