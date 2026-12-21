@@ -626,6 +626,11 @@ jobs:
           fi
           # Лаунчер: applications/<APP>.app выбирает payload по ABI
           # (host/pbapp.sh); system/bin/<APP>.app — обёртка на него.
+          # stage/system/bin создаём ЗДЕСЬ: download-artifact приносит
+          # только stage/applications/<APP>/, а cp промежуточные каталоги
+          # не создаёт (прогон №61: "cp: cannot create regular file
+          # 'stage/system/bin/ruslibrary.app': No such file or directory").
+          mkdir -p "stage/system/bin"
           cp host/pbapp.sh "stage/applications/${APP}.app"
           cp host/pbapp-system.sh "stage/system/bin/${APP}.app"
           chmod +x "stage/applications/${APP}.app" "stage/system/bin/${APP}.app"
