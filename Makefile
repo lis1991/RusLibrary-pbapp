@@ -102,19 +102,25 @@ luajit:
 
 # Пакет: applications/<имя>/ + system/bin/<имя>.app — формат, совпадающий
 # с пакетами KOReader и форка кулредера (распаковка в корень /mnt/ext1).
+# v14: вход applications/<имя>.app — ЛАУНЧЕР (host/pbapp.sh), который
+# выбирает payload по float-ABI (ruslibrary-softfp / ruslibrary-hardfloat,
+# пробный запуск --abi-probe). Локальная сборка даёт один бинарь
+# (SDK-B288 — softfp) — launcher работает и с ним, и с универсальным
+# набором из CI; system/bin/<имя>.app — host/pbapp-system.sh.
 package: $(APP_NAME)
 	@rm -rf stage
 	@mkdir -p stage/$(APP_DIR)/lua stage/system/bin
 	cp $(APP_NAME) stage/$(APP_DIR)/
+	cp host/pbapp.sh stage/applications/$(APP_NAME).app
+	cp host/pbapp-system.sh stage/system/bin/$(APP_NAME).app
 	# Весь каталог lua/ целиком — как в CI (cp -a lua/.): не только *.lua
 	# и shim/, но и поставляемые шрифты FreeSans.ttf / UnifontExMono.ttf
 	# (ui.lua открывает их полным путём <exec_dir>/lua/...).
 	cp -a lua/. stage/$(APP_DIR)/lua/
 	@if [ -f ca-cert.pem ]; then cp ca-cert.pem stage/$(APP_DIR)/; \
 	else echo "ВНИМАНИЕ: нет ca-cert.pem — HTTPS будет работать без проверки цепочки (см. README)"; fi
-	printf '#!/bin/sh\ncd /mnt/ext1/%s\n./%s\n' "$(APP_DIR)" "$(APP_NAME)" \
-	        > stage/system/bin/$(APP_NAME).app
-	chmod +x stage/system/bin/$(APP_NAME).app stage/$(APP_DIR)/$(APP_NAME)
+	chmod +x stage/applications/$(APP_NAME).app stage/system/bin/$(APP_NAME).app \
+	        stage/$(APP_DIR)/$(APP_NAME)
 	cd stage && zip -r ../$(APP_NAME).zip applications system
 	@echo "OK: $(APP_NAME).zip — распаковать в корень /mnt/ext1"
 

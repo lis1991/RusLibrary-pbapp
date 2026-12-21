@@ -52,7 +52,8 @@ return {
 
 Сборка идёт вручную: вкладка **Actions → «PocketBook build (manual)» → Run workflow**.
 
-- `target` — одна цель за прогон: `softfp` (по умолчанию — большинство устройств) или `hardfloat` (совсем новые прошивки). Цели несовместимы: приложение динамически линкуется с `libinkview.so` прошивки, у softfp- и hardfloat-библиотек разный float-ABI. За один прогон собирается только выбранная цель.
+- `target` — `universal` (по умолчанию) собирает ОБА payload за один прогон (матрица softfp + hardfloat) и пакует ОДИН ZIP, который ставится на любую читалку; `softfp` или `hardfloat` — только выбранное ABI (отладка). Цели несовместимы: приложение динамически линкуется с `libinkview.so` прошивки, у softfp- и hardfloat-библиотек разный float-ABI — поэтому payload'ов два, а не один общий бинарь.
+- Универсальный пакет устроен как у YBX («один app — два payload»): `applications/ruslibrary.app` — shell-лаунчер `host/pbapp.sh`, который пробным запуском с `--abi-probe` (ответ «abi-ok», добавлен в `main.c` до `InkViewMain`) выбирает между `applications/ruslibrary/ruslibrary-softfp` и `ruslibrary-hardfloat`; бинарь чужого ABI падает ещё на загрузке библиотек, до `main()`. `system/bin/ruslibrary.app` — обёртка `host/pbapp-system.sh`. Каталог Lua (`exec_dir`) в `main.c` берётся первым существующим из `<dirname>/<base>` и `dirname(/proc/self/exe)` — раскладка payload'ов внутри каталога приложения обрабатывается автоматически. Для справки: KOReader делает иначе — два отдельных ZIP под каждое ABI (jobs `pocketbook`/`pocketbookhf`).
 - Результат — ZIP: артефакт на странице прогона и релиз на вкладке Releases (rolling-релиз, тег `continuous_N`, ассеты перезаписываются).
 
 Внутри workflow: docker-образ `koreader/kopb`, тулчейны koxtoolchain, LuaJIT 2.1 (тот же коммит, что пиннит koreader-base), заголовок и стаб inkview из `koreader/pocketbook-inkview` (SDK 6.12, каталог `612`), статические zlib 1.3.1 + mbedTLS 3.5.2 + curl 8.6.0 и SQLite-амальгамация. Подробности и история фиксов — в шапке `.github/workflows/pocketbook-build.yml`.
@@ -169,4 +170,4 @@ sqlite-файле `{settings}/cookies_vault.db`; исходные cookies.txt п
   `make desktop-check` этот пропуск НЕ ловит (0017: webp_conv.c упал в CI
   на ARM именно поэтому).
 - Заголовок SDK 6.12: используйте только функции, доступные в целевой прошивке. При проблемах на старых устройствах смените `INKVIEW_VER` на 610/611 (каталоги есть в pocketbook-inkview).
-- Сборки softfp и hardfloat взаимно несовместимы (см. «Сборка»).
+- Сборки softfp и hardfloat взаимно несовместимы (см. «Сборка»): один бинарь на оба ABI сделать нельзя, поэтому universal-пакет несёт ДВА payload (`ruslibrary-softfp`, `ruslibrary-hardfloat`) и лаунчер `host/pbapp.sh`, выбирающий нужный пробным запуском `--abi-probe`.

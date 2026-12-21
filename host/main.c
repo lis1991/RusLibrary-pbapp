@@ -200,6 +200,7 @@ static void exec_dir_of(char *out, size_t n)
     char *base, *slash;
     size_t bl;
     ssize_t len;
+    struct stat st;
 
     len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (len <= 0) { snprintf(out, n, "."); return; }
@@ -214,6 +215,20 @@ static void exec_dir_of(char *out, size_t n)
 
     snprintf(dir, sizeof(dir), "%s", exe);
     snprintf(out, n, "%s/%s", dirname(dir), base);
+
+    /* Универсальный пакет (v14): бинарь — payload ruslibrary-softfp /
+     * ruslibrary-hardfloat ВНУТРИ applications/ruslibrary/, рядом lua/.
+     * Тогда <dirname>/<base> указывает на …/ruslibrary/ruslibrary-softfp —
+     * путь, которого нет (это имя самого файла). Берём первый СУЩЕСТВУЮЩИЙ
+     * каталог из двух кандидатов: старое правило и просто dirname(exe) —
+     * там лежит lua/. Для прежних раскладок (бинарь applications/имя.app
+     * или applications/ruslibrary/ruslibrary) старый кандидат существует,
+     * поведение не меняется; у Makefile-раскладки выбирается dirname, где
+     * package.path находит lua/. */
+    if (stat(out, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        snprintf(dir, sizeof(dir), "%s", exe);
+        snprintf(out, n, "%s", dirname(dir));
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1431,7 +1446,17 @@ static int handler(int type, int par1, int par2)
 
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    int i;
+    /* Проба ABI (универсальный пакет, v14 — см. host/pbapp.sh): лаунчер
+     * запускает payload с --abi-probe. Бинарь ЧУЖОГО float-ABI не доходит
+     * сюда вовсе (ld.so откажется грузить библиотеки чужого ABI), свой
+     * отвечает «abi-ok» и мгновенно выходит — экран и сеть не трогаются. */
+    for (i = 1; i < argc; ++i)
+        if (strcmp(argv[i], "--abi-probe") == 0) {
+            fputs("abi-ok\n", stdout);
+            return 0;
+        }
+
     /* Диагностика "Crash" на устройстве: вехи старта + сигнальные
      * обработчики -> <папка данных>/ruslibrary.log (см. crashlog.c).
      * Файла нет вовсе = бинарь не дошёл до main() (ошибка загрузки). */

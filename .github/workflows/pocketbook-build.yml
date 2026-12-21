@@ -4,10 +4,13 @@
 #
 # Куда положить:  .github/workflows/pocketbook-build.yml
 # Как запустить:  ТОЛЬКО вручную: вкладка Actions -> "PocketBook build (manual)"
-#                 -> Run workflow -> target=softfp (по умолчанию) -> Run.
+#                 -> Run workflow -> target=universal (по умолчанию) -> Run.
 #                 Автозапусков нет вовсе: push-триггер удалён (v8).
-# Результат:      артефакт ZIP. Распаковать в КОРЕНЬ накопителя читалки:
-#                 появится applications/<APP>.app и applications/<APP>/ (Lua-код).
+# Результат:      ОДИН универсальный ZIP (v14): payload softfp + hardfloat,
+#                 лаунчер сам выбирает нужный — ставится на любую читалку.
+#                 Распаковать в КОРЕНЬ накопителя: появятся
+#                 applications/<APP>.app (лаунчер) и applications/<APP>/
+#                 (payload'ы + Lua-код).
 #
 # Ожидаемая структура репозитория:
 #   host/*.c, host/*.h  — C-хост: InkViewMain(handler) + встроенная LuaJIT VM
@@ -166,6 +169,24 @@
 #   SUBTASKCLOSE + запуск нового (иконка всегда холодный старт);
 #   карточка в переключателе задач = реактивация существующего (95+FOREGROUND).
 #
+# v14 — универсальный пакет «один ZIP на любые PocketBook» (запрос
+#   пользователя: как YBX — один app с двумя payload). Прошивки двух
+#   float-ABI несовместимы, объединить в один бинарь нельзя (динамическая
+#   линковка с libinkview.so прошивки), поэтому:
+#   1. matrix [softfp, hardfloat]: payload собирается ДВАЖДЫ и кладётся в
+#      пакет ВНУТРИ applications/ruslibrary/ под именами
+#      ruslibrary-softfp / ruslibrary-hardfloat (артефакт payload-<target>);
+#   2. job package: из артефактов + lua/ + host/pbapp.sh собирается ОДИН
+#      ZIP: applications/ruslibrary.app — ЛАУНЧЕР (выбор payload пробным
+#      запуском --abi-probe: бинарь чужого ABI падает ещё на ld.so, свой
+#      отвечает «abi-ok» до InkViewMain и получает exec — main.c),
+#      system/bin/ruslibrary.app — host/pbapp-system.sh;
+#   3. exec_dir в main.c: если <dirname>/<base> не каталог, берём
+#      dirname(exe) — payload лежит ВНУТРИ каталога приложения.
+#   Для справки: KOReader собирает те же два ABI ОТДЕЛЬНЫМИ jobs
+#   (pocketbook / pocketbookhf в .ci/build_jobs.yml) и раздаёт ПО
+#   ОТДЕЛЬНЫМ ZIP; один app с двумя payload — подход YBX/pbchess.
+#
 # Осознанные отличия от KOReader:
 #   - LuaJIT собирается ванильный, без патчей KOReader: Lua-код плагина
 #     совместим с LuaJIT 5.1 как есть.
@@ -183,16 +204,17 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        # За прогон собирается ТОЛЬКО выбранная цель (одна, не обе).
-        # Ваше устройство — softfp (подтверждено crash-логом): можно всегда
-        # оставлять значение по умолчанию и hardfloat не трогать.
-        description: 'Цель сборки: одна за прогон (ваше устройство — softfp)'
+        # universal — ОБА payload в одном ZIP (по умолчанию): ставится на
+        # любую читалку, лаунчер сам выбирает нужный бинарь при запуске.
+        # softfp/hardfloat — только выбранное ABI (отладка одного таргета).
+        description: 'universal — один ZIP на любые PocketBook; иначе только выбранное ABI'
         type: choice
         required: true
-        default: softfp
+        default: universal
         options:
-          - softfp      # arm-pocketbook-linux-gnueabi, glibc <= 2.5 — большинство устройств
-          - hardfloat   # arm-pocketbookhf-linux-gnueabihf, glibc <= 2.41 — новые прошивки
+          - universal    # оба payload + лаунчер (host/pbapp.sh)
+          - softfp       # arm-pocketbook-linux-gnueabi, glibc <= 2.5 — большинство устройств
+          - hardfloat    # arm-pocketbookhf-linux-gnueabihf, glibc <= 2.41 — новые прошивки
       strip:
         description: 'Стрипать бинарь после линковки'
         type: boolean
@@ -203,7 +225,14 @@ on:
 
 jobs:
   build:
-    name: ruslibrary
+    # v14: payload собирается ДВАЖДЫ (softfp и hardfloat) — матрица.
+    # При inputs.target=softfp/hardfloat вторая ветка пропускается.
+    name: ruslibrary-${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [softfp, hardfloat]
+    if: ${{ inputs.target == 'universal' || inputs.target == matrix.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     container:
@@ -229,9 +258,7 @@ jobs:
       - name: Resolve inputs
         id: inp
         run: |
-          target="${{ inputs.target }}"
           strip="${{ inputs.strip }}"
-          echo "target=${target:-softfp}" >> "$GITHUB_OUTPUT"
           echo "strip=${strip:-true}"  >> "$GITHUB_OUTPUT"
 
       - name: Precheck repo layout
@@ -258,7 +285,7 @@ jobs:
         id: tc
         run: |
           set -e
-          case "${{ steps.inp.outputs.target }}" in
+          case "${{ matrix.target }}" in
             softfp)
               # koreader-base/Makefile.defs: TARGET=pocketbook
               chost=arm-pocketbook-linux-gnueabi
@@ -270,7 +297,7 @@ jobs:
               chost=arm-pocketbookhf-linux-gnueabihf
               cflags="-march=armv8.2-a -mfloat-abi=hard -mthumb -mcpu=cortex-a55"
               ;;
-            *) echo "::error::Неизвестный target: ${{ steps.inp.outputs.target }}"; exit 1 ;;
+            *) echo "::error::Неизвестный target: ${{ matrix.target }}"; exit 1 ;;
           esac
           TC_BIN="/opt/x-tools/${chost}/bin"
           test -x "${TC_BIN}/${chost}-gcc" \
@@ -498,15 +525,69 @@ jobs:
             exit 1
           fi
 
-      - name: Package ZIP (applications/ в корне, как в KOReader)
-        env:
-          TARGET: ${{ steps.inp.outputs.target }}
+      - name: Stage payload (без ZIP — универсальный пакет соберёт job package)
+        # Бинарь БЕЗ суффикса .app: в универсальном пакете оба payload
+        # лежат ВНУТРИ applications/ruslibrary/ (exec_dir в main.c выберет
+        # dirname(exe), т.к. <dirname>/<base> — путь несуществующий).
         run: |
           set -e
           mkdir -p "stage/applications/${APP}"
-          cp "build/${APP}.app" stage/applications/
-          # Lua-код рядом с бинарем; C-хост должен находить его через
-          # /proc/self/exe (каталог applications/<APP>/ рядом с .app).
+          cp "build/${APP}.app" "stage/applications/${APP}/${APP}-${{ matrix.target }}"
+          ls -lh "stage/applications/${APP}/"
+
+      - name: Upload payload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: payload-${{ matrix.target }}
+          path: stage/applications/${{ env.APP }}/${{ env.APP }}-${{ matrix.target }}
+          if-no-files-found: error
+
+  package:
+    # Сборка ОДНОГО универсального ZIP из payload-артефактов обеих матричных
+    # веток: applications/ruslibrary.app — лаунчер host/pbapp.sh, внутри
+    # каталога — оба payload + lua/ + icon.bmp + ca-cert.pem.
+    name: universal ZIP + release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: koreader/kopb:6.0.0-22.04
+      options: --user root
+    defaults:
+      run:
+        shell: bash
+    env:
+      APP: ruslibrary
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install zip if missing
+        run: |
+          APT_OPTS="-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2"
+          command -v zip >/dev/null 2>&1 \
+            || { apt-get update -qq $APT_OPTS && apt-get install -y -qq $APT_OPTS zip; }
+
+      - name: Download payloads (обе матричные ветки или одна)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: payload-*
+          path: stage/applications/${{ env.APP }}/
+          merge-multiple: true
+
+      - name: Package universal ZIP (applications/ в корне, как в KOReader)
+        run: |
+          set -e
+          ls -lh "stage/applications/${APP}"
+          # хотя бы один payload обязан прийти из build
+          { [ -f "stage/applications/${APP}/${APP}-softfp" ] \
+            || [ -f "stage/applications/${APP}/${APP}-hardfloat" ]; } \
+            || { echo "::error::Payload-артефакты не найдены"; exit 1; }
+          # Исполнимый бит payload-ов: после download-artifact не гарантирован
+          chmod +x "stage/applications/${APP}/${APP}"-softfp \
+                   "stage/applications/${APP}/${APP}"-hardfloat 2>/dev/null || true
+          # Lua-код рядом с бинарями; C-хост находит его через /proc/self/exe
           cp -a lua/. "stage/applications/${APP}/"
           # Иконка задачи: LoadBitmap()+SetTaskParameters() на EVT_INIT (main.c)
           if [ -f assets/icon.bmp ]; then
@@ -520,22 +601,27 @@ jobs:
           else
             echo "::warning::Нет ca-cert.pem в корне репо — HTTPS будет работать без проверки цепочки (MVP-режим http.c)"
           fi
+          # Лаунчер: applications/<APP>.app выбирает payload по ABI
+          # (host/pbapp.sh); system/bin/<APP>.app — обёртка на него.
+          cp host/pbapp.sh "stage/applications/${APP}.app"
+          cp host/pbapp-system.sh "stage/system/bin/${APP}.app"
+          chmod +x "stage/applications/${APP}.app" "stage/system/bin/${APP}.app"
           SHORT_SHA="${GITHUB_SHA::7}"
           mkdir -p dist
-          ( cd stage && zip -qr "../dist/${APP}-pb-${{ github.run_number }}-${SHORT_SHA}-${TARGET}.zip" applications )
+          ( cd stage && zip -qr "../dist/${APP}-pb-${{ github.run_number }}-${SHORT_SHA}-${{ inputs.target }}.zip" applications system )
           ls -lh dist/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.APP }}-pocketbook-${{ steps.inp.outputs.target }}
+          name: ${{ env.APP }}-pocketbook-${{ inputs.target }}
           path: dist/*
           if-no-files-found: error
 
       - name: Publish to Releases (rolling tag "continuous")
         # ZIP появляется и в Releases (вкладка репо, постоянный адрес),
         # и на странице прогона (артефакт). Ассеты с тем же именем
-        # перезаписываются; сборки softfp/hardfloat различаются суффиксом.
+        # перезаписываются; universal ставится на ЛЮБУЮ читалку.
         uses: softprops/action-gh-release@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -544,7 +630,7 @@ jobs:
           name: 'RusLibrary — commit ${{ github.run_number }}'
           body: |
             Автосборка №${{ github.run_number }}, commit ${{ github.sha }}.
-            Цель: ${{ steps.inp.outputs.target }}.
+            Пакет: universal (payload softfp + hardfloat в одном ZIP, лаунчер выбирает нужный при запуске) — ставится на любую PocketBook-читалку.
             ZIP распаковать в КОРЕНЬ накопителя читалки (появится applications/ruslibrary.app и applications/ruslibrary/).
           files: dist/*.zip
           fail_on_unmatched_files: true
