@@ -224,15 +224,38 @@ on:
   # на этой форме, при пуше ничего не происходит.
 
 jobs:
+  # ВАЖНО: контекст matrix НЕ существует в if: на уровне job (GitHub
+  # Actions: "Unrecognized named-value: 'matrix'") — он появляется только
+  # внутри шагов и в strategy. Поэтому список целей считает этот job и
+  # отдаёт его build'у через needs.<id>.outputs -> fromJSON.
+  cfg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.sel.outputs.matrix }}
+    steps:
+      - name: Select matrix
+        id: sel
+        shell: bash
+        run: |
+          # inputs.target — choice (universal|softfp|hardfloat): формы запуска
+          # не позволят ввести иное; иначе — защитный отказ с понятной ошибкой.
+          case "${{ inputs.target }}" in
+            universal) echo 'matrix={"target":["softfp","hardfloat"]}' >> "$GITHUB_OUTPUT" ;;
+            softfp)    echo 'matrix={"target":["softfp"]}' >> "$GITHUB_OUTPUT" ;;
+            hardfloat) echo 'matrix={"target":["hardfloat"]}' >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Неизвестный target: ${{ inputs.target }}"; exit 1 ;;
+          esac
+
   build:
     # v14: payload собирается ДВАЖДЫ (softfp и hardfloat) — матрица.
-    # При inputs.target=softfp/hardfloat вторая ветка пропускается.
+    # При inputs.target=softfp/hardfloat вторая ветка ВЫЧИТЫВАЕТСЯ из
+    # матрицы заранее (см. job cfg) — не запускается вовсе.
+    needs: cfg
     name: ruslibrary-${{ matrix.target }}
     strategy:
       fail-fast: false
-      matrix:
-        target: [softfp, hardfloat]
-    if: ${{ inputs.target == 'universal' || inputs.target == matrix.target }}
+      matrix: ${{ fromJSON(needs.cfg.outputs.matrix) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     container:
