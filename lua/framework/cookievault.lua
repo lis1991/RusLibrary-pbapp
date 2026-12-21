@@ -17,6 +17,7 @@ sqlite3, как pbdb) + ключ {settings}/vault.key (32 случайных б�
 
 API:
   import_text(service, text)  -> count | nil, err   — Netscape cookies.txt
+  import_jar(service, jar)    -> count | nil, err   — прямая запись jar-таблицы
   export_text(service)        -> text | nil         — для клиентов модулей
   services()                  -> { {service,count,oldest}, … }
   remove(service)             -> count | nil, err
@@ -30,6 +31,16 @@ API:
 local M = {}
 
 local ok_data, DataStorage = pcall(require, "datastorage")
+
+-- Журнал хоста (ruslibrary.log): vault молчал даже когда данные в базе
+-- становились нечитаемыми (PB632 2026-12-21: строки есть, значения не
+-- расшифровываются — пользователь видит «база есть, не дотягивается»).
+local function vlog(...)
+    local ok_host, host = pcall(require, "host")
+    if ok_host and type(host.log) == "function" then
+        host.log("vault:", ...)
+    end
+end
 
 local SERVICE_TITLES = {
     author_today = "Author.Today",
@@ -90,6 +101,7 @@ end
 
 local function ensure_key()
     local f = io.open(key_path(), "rb")
+    local had_key = f ~= nil
     if f then
         local hex = f:read("*l") or ""
         f:close()
@@ -99,6 +111,10 @@ local function ensure_key()
                 return string.char(tonumber(cc, 16))
             end))
         end
+        -- Ключ есть, но нечитаем: перегенерация оставит строки в базе
+        -- навсегда нерасшифровываемыми — сказать прямо, а не молчать.
+        vlog("ключ", key_path(), "повреждён (" .. #bin
+            .. " байт) — строки в базе НЕ расшифровать, нужен повторный импорт кук")
     end
     local raw = read_urandom(32) or fallback_key()
     local hex = (raw:gsub(".", function(c)
@@ -110,6 +126,9 @@ local function ensure_key()
     end
     mk:write(hex, "\n")
     mk:close()
+    -- Новый ключ при живой базе = старые строки мертвы. При самом первом
+    -- запуске (базы ещё нет) строка безвредна.
+    vlog("ключ", had_key and "пересоздан" or "создан", "—", key_path())
     return raw
 end
 
@@ -241,6 +260,40 @@ function M.import_text(service, text)
         if eerr then return nil, "db_exec(INSERT): " .. tostring(eerr) end
         count = count + 1
     end
+    return count
+end
+
+-- import_jar(service, jar) -> count | nil, err
+-- jar = { [domain] = { имя = значение } } — прямая запись строк в базу.
+-- Клиенты раньше гоняли jar через Netscape-текст (import_text), и значения
+-- с табом/переносом резались парсером строк, пустые — терялись (репро
+-- 2026-12-21: "a\tb" -> "a", "a\nb" -> "a", "" -> кук нет). Здесь значение
+-- уходит в базу как есть.
+function M.import_jar(service, jar)
+    local db, err = open_db()
+    if not db then return nil, err end
+    local key, kerr = ensure_key()
+    if not key then return nil, kerr end
+    local aes_ok, aes = pcall(require, "aes_cipher")
+    if not aes_ok then return nil, "aes_cipher: " .. tostring(aes) end
+    local host = require("host")
+    local now = os.time()
+    local count = 0
+    for domain, cookies in pairs(jar or {}) do
+        for name, value in pairs(cookies or {}) do
+            local iv = read_urandom(16) or fallback_key():sub(1, 16)
+            local enc = aes.cbc_encrypt(tostring(value or ""), key, iv)
+            local _, eerr = host.db_exec(db,
+                "INSERT OR REPLACE INTO cookies (service,name,domain,path,expiry,"
+                    .. "secure,iv_hex,value_hex,updated_at) "
+                    .. "VALUES (?,?,?,?,?,?,?,?,?)",
+                service, tostring(name), tostring(domain), "/",
+                0, 1, to_hex(iv), to_hex(enc), now)
+            if eerr then return nil, "db_exec(INSERT): " .. tostring(eerr) end
+            count = count + 1
+        end
+    end
+    if count == 0 then return nil, "в jar нет кук" end
     return count
 end
 

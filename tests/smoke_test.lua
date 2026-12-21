@@ -2530,6 +2530,50 @@ local st_cookies = ATStorage:read("cookies")
 local st_empty = not st_cookies or next(st_cookies) == nil
 check("vault: копия в настройках стёрта", st_empty)
 
+-- 18.3b Прямая запись import_jar: значения с \t/\n/пустые — БЕЗ порчи.
+-- Раньше jar гонялся через Netscape-текст и парсер резал значения по табу/
+-- переносу ("a\tb" -> "a", "a\nb" -> "a"), пустые терялись (репро 2026-12-21).
+Vault.remove("author_today")
+local direct = Vault.import_jar("author_today", {
+    ["https://author.today"] = {
+        LoginCookie = "tab\tvalue", multiline = "a\nb", empty = "",
+    },
+})
+check("vault: import_jar 3 кук (таб/перенос/пусто)", direct == 3, tostring(direct))
+local djar = Vault.export_jar("author_today")
+local dmap = {}
+for _, c in ipairs(djar or {}) do dmap[c.name] = c.value end
+check("vault: import_jar — таб не порчен", dmap.LoginCookie == "tab\tvalue",
+    tostring(dmap.LoginCookie))
+check("vault: import_jar — перенос не порчен", dmap.multiline == "a\nb",
+    tostring(dmap.multiline))
+check("vault: import_jar — пустое значение живо", dmap.empty == "",
+    tostring(dmap.empty))
+
+-- 18.3c Ключ потерян (power-off сразу после импорта: vault.key не дожил,
+-- строки в базе остались): export отдаёт строки с value=nil, клиент
+-- vault_jar_load обязан вернуть nil — иначе пустой non-nil jar съедает
+-- fallback в Storage и куки теряются молча (PB632 2026-12-21).
+os.remove(Vault.settings_dir() .. "/vault.key") -- ключ «пропал»
+ATStorage:write("cookies", {
+    ["https://author.today"] = { LoginCookie = "rescued_from_storage" },
+})
+ATClient.cookies = nil
+local rescued = ATClient:_loadCookies()["https://author.today"] or {}
+check("vault: потерянный ключ — fallback в Storage спасает старый jar",
+    rescued.LoginCookie == "rescued_from_storage",
+    tostring(rescued.LoginCookie))
+local dead_rows = Vault.export_jar("author_today")
+local dead_lc
+for _, c in ipairs(dead_rows or {}) do
+    if c.name == "LoginCookie" then dead_lc = c.value end
+end
+-- мёртвые строки с другими именами остаются (PK не совпадает) — важна
+-- именно LoginCookie: перезаписана новым ключом при перемиграции
+check("vault: после перезаписи LoginCookie жива (перемиграция)",
+    dead_lc == "rescued_from_storage", tostring(dead_lc))
+
+
 -- 18.4 Единое окно импорта: реестр сервисов
 local CookieImport = require("cookieimport")
 check("cookieimport: 4 сервиса в реестре", #CookieImport.SERVICES == 4)

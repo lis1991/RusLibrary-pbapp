@@ -62,33 +62,53 @@ AuthorTodayClient._last_request = nil
 local function vault_jar_load()
     if not vault_ok then return nil end
     local ok, rows = pcall(CookieVault.export_jar, "author_today")
-    if not ok or type(rows) ~= "table" or #rows == 0 then return nil end
+    if not ok then
+        atlog("vault: экспорт не удался:", tostring(rows))
+        return nil
+    end
+    if type(rows) ~= "table" or #rows == 0 then return nil end
     local jar = {}
+    local n_ok, n_bad = 0, 0
     for _, r in ipairs(rows) do
         -- общий импорт хранит домен "author.today(…)"; jar AT индексируется
         -- ключом WEB_JAR_KEY — сходятся по подстроке
         local key = (r.domain or ""):find("author%.today", 1, false)
             and AuthorTodayClient.WEB_JAR_KEY or (r.domain or "")
         jar[key] = jar[key] or {}
-        jar[key][r.name] = r.value
+        if r.value ~= nil then
+            jar[key][r.name] = r.value
+            n_ok = n_ok + 1
+        else
+            n_bad = n_bad + 1
+        end
+    end
+    -- Строки в базе есть, а значений нет — ключ vault.key сменился/потерян
+    -- (PB632 2026-12-21: «база есть, куки не дотягиваются»; power-off сразу
+    -- после импорта не даёт записи ключа дожить до перезагрузки). Раньше
+    -- здесь возвращался jar {[WEB_JAR_KEY] = {}} — он НЕ nil и съедал
+    -- fallback в Storage, оставляя клиента без кук молча.
+    if n_ok == 0 then
+        atlog("vault: кук в базе", #rows, ", расшифровалось 0 — ключ потерян/",
+            "сменён, нужен повторный импорт кук")
+        return nil
+    end
+    if n_bad > 0 then
+        atlog("vault: кук в базе", #rows, ", расшифровалось", n_ok,
+            "— битые строки пропущены")
     end
     return jar
 end
 
 local function vault_jar_save(jar)
     if not vault_ok then return false end
-    -- jar плоский (имя=значение): домен — ключ jar, остальное — нейтрально
-    local parts = {}
-    for domain, cookies in pairs(jar or {}) do
-        for name, value in pairs(cookies or {}) do
-            parts[#parts + 1] = ("%s\tTRUE\t/\tFALSE\t0\t%s\t%s")
-                :format(domain, name, tostring(value))
-        end
+    -- Прямая запись jar-таблицы: через Netscape-текст значения с табом/
+    -- переносом резались парсером, пустые терялись.
+    local ok, count = pcall(CookieVault.import_jar, "author_today", jar)
+    if not ok then
+        atlog("vault: запись не удалась:", tostring(count))
+        return false
     end
-    if #parts == 0 then return false end
-    local ok, count = pcall(CookieVault.import_text, "author_today",
-        table.concat(parts, "\n"))
-    return ok and (tonumber(count) or 0) > 0
+    return (tonumber(count) or 0) > 0
 end
 
 function AuthorTodayClient:_loadCookies()

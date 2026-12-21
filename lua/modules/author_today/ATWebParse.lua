@@ -45,9 +45,12 @@ local function parseNetscapeLine(line)
     local domain, name = fields[1], fields[6]
     if not domain or not name or name == "" then return nil end
     if not domain:find(SITE_DOMAIN, 1, true) then return nil end
-    local value = ATUtils.trim(fields[7])
-    if value == "" then return nil end
-    return name, value
+    -- Значение — ВСЁ после 6-го таба до конца строки: в куках бывает таб
+    -- (репро 2026-12-21: "a\tb" резалось до "a"). trim не нужен — буфер
+    -- обмена/выгрузка браузера табов после значения не дают, а лишний
+    -- trim ломал бы значение, кончающееся пробелом. Пустое значение —
+    -- сохраняется как есть (верность импорту).
+    return name, table.concat(fields, "\t", 7)
 end
 
 --[[
