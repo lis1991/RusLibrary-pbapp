@@ -3978,26 +3978,19 @@ function AuthorToday:loginByCookieFile()
         end)
     end
 
-    local chooser_ok, PathChooser = pcall(require, "ui/widget/pathchooser")
-    if chooser_ok and PathChooser then
-        local ok_shown = pcall(function()
-            UIManager:show(PathChooser:new{
-                title = _("Выберите файл кук author.today"),
-                select_file = true,
-                select_directory = false,
-                onConfirm = function(chosen)
-                    importFromFile(chosen)
-                end,
-            })
-        end)
-        if ok_shown then return end
-    end
-
-    -- запасной вариант: ввод пути к файлу вручную
-    showInputDialog(_("Путь к файлу кук author.today"), "", "например /mnt/ext1/cookies.txt", nil, function(value)
-        local path = ATUtils.trim(value or "")
-        if path ~= "" then importFromFile(path) end
-    end)
+    -- общий пикер выгрузок (cookieimport — тот же, что в едином окне
+    -- импорта): список *.txt/*.json каталога данных, свежие сверху;
+    -- ручной ввод пути — пунктом списка, вводить имя с памяти не нужно.
+    -- pathchooser KOReader убран: модуль используется только в автономном
+    -- приложении, где этого виджета нет (koplugin его не подключает)
+    local CookieImport = require("cookieimport")
+    CookieImport.choose_file{
+        title = _("Файл кук author.today"),
+        manual_hint = _("Путь к выгрузке cookies.txt / JSON на читалке."),
+        on_pick = function(path)
+            importFromFile(path)
+        end,
+    }
 end
 
 function AuthorToday:editDownloadFolder()

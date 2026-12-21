@@ -2491,16 +2491,19 @@ local exp_text = Vault.export_text("litres")
 check("vault: export_text обратно парсится (3 кук)",
     exp_text and #Vault._parse_netscape(exp_text) == 3)
 
--- миграция файла с удалением исходника
-local src = TMP .. "/wb_cookies_migration.txt"
+-- ручной импорт файла (путь окна Cookies): import_text + удаление исходника
+local src = TMP .. "/wb_cookies_manual.txt"
 local wf = io.open(src, "wb")
 wf:write("books.wildberries.ru\tTRUE\t/\tTRUE\t1798980939\tx_wbaas_token\twbaas_tok\n"
     .. "books.wildberries.ru\tTRUE\t/\tTRUE\t1798980939\twbid-sdk-access-token\tjwt_tok\n")
 wf:close()
-local mcount, mdeleted = Vault.migrate_file("wb_books", src)
-check("vault: migrate_file импортировал 2 и удалил файл",
-    mcount == 2 and mdeleted == true
-    and mock_host.fs_mode(src) == nil, tostring(mcount) .. "/" .. tostring(mdeleted))
+local mf = io.open(src, "rb")
+local mtext = mf and mf:read("*a") or ""
+if mf then mf:close() end
+local mcount = Vault.import_text("wb_books", mtext)
+os.remove(src)
+check("vault: import_text импортировал 2, исходник удалён",
+    mcount == 2 and mock_host.fs_mode(src) == nil, tostring(mcount))
 
 local svcs = Vault.services()
 local litres_row, wb_row
@@ -2640,6 +2643,59 @@ local CookieImport = require("cookieimport")
 check("cookieimport: 4 сервиса в реестре", #CookieImport.SERVICES == 4)
 check("cookieimport: AT требует LoginCookie",
     CookieImport._service_by_id("author_today").required[1] == "LoginCookie")
+
+-- 18.4.1 Автопоиск выгрузок *.txt/*.json в каталоге данных: выбор файла
+-- списком вместо ввода имени с памяти (имя выгрузки заранее не известно)
+local CDUMP = TMP .. "/cookie_dumps"
+os.execute("rm -rf '" .. CDUMP .. "'; mkdir -p '" .. CDUMP .. "/folder.json'")
+local function wdump(name, data, mtime)
+    local p = CDUMP .. "/" .. name
+    local f = io.open(p, "wb")
+    f:write(data or "x")
+    f:close()
+    if mtime then os.execute("touch -d '" .. mtime .. "' '" .. p .. "'") end
+    return p
+end
+wdump("dump_old.txt", "# Netscape HTTP Cookie File", "2026-12-01 10:00")
+wdump("author.today (2026-12-21).json", ce_json, "2026-12-21 12:00")
+wdump("DUMP.TXT", "anything", "2026-12-20 09:00")
+wdump("notes.log", "log line")       -- не выгрузка: расширение .log
+wdump(".hidden.json", "{}")          -- скрытые не предлагаем
+wdump("page_dump.html", "<html>")    -- дампы разметки — не cookies
+local dumps = CI.candidate_files(CDUMP)
+local dnames = {}
+for _, d in ipairs(dumps) do dnames[#dnames + 1] = d.name end
+local djoined = table.concat(dnames, "\n")
+check("cookieimport: автопоиск — .txt/.json найдены, регистр не важен",
+    #dumps == 3, table.concat(dnames, ", "))
+check("cookieimport: автопоиск — свежие сверху",
+    (dumps[1] and dumps[1].name) == "author.today (2026-12-21).json"
+        and (dumps[3] and dumps[3].name) == "dump_old.txt",
+    table.concat(dnames, " | "))
+check("cookieimport: автопоиск — служебные пропущены (log/html/каталог/dotfile)",
+    not djoined:find("notes%.log") and not djoined:find("page_dump")
+        and not djoined:find("folder%.json") and not djoined:find("hidden"),
+    djoined)
+check("cookieimport: автопоиск — полный путь и размер файла",
+    (dumps[1] and dumps[1].path) == CDUMP .. "/author.today (2026-12-21).json"
+        and (dumps[1] and dumps[1].size or 0) > 0)
+check("cookieimport: автопоиск без аргумента — каталог данных по умолчанию",
+    type(CI.candidate_files()) == "table")
+local picked, refreshed
+local pitems = CI._picker_items(dumps, {
+    on_pick = function(p) picked = p end,
+}, function() refreshed = true end)
+check("cookieimport: пикер — файлы сверху + ручной ввод + обновить",
+    #pitems == 5 and pitems[4].text == "Указать путь вручную…"
+        and pitems[5].text == "Обновить список",
+    tostring(#pitems))
+pitems[1].callback()
+check("cookieimport: пикер — выбор файла -> on_pick(полный путь)",
+    picked == CDUMP .. "/author.today (2026-12-21).json", tostring(picked))
+pitems[5].callback()
+check("cookieimport: пикер — «Обновить список» перезапускает скан",
+    refreshed == true)
+os.execute("rm -rf '" .. CDUMP .. "'")
 
 -- 18.5 sanitize_ncx: fixtoc-заглушки не попадают в оглавление
 local ybopf = require("yb_opf")

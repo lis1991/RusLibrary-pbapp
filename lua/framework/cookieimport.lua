@@ -166,6 +166,133 @@ local function show_confirm(text, on_ok)
 end
 
 -- ------------------------------------------------------------------
+-- Автопоиск выгрузок *.txt / *.json в каталоге данных
+-- ------------------------------------------------------------------
+-- Пользователь не обязан помнить точное имя файла выгрузки: cookies.txt —
+-- только пример, реальные имена у расширений свои («Get cookies.txt
+-- LOCALLY» пишет имя сайта, «Cookie-Editor» — дату и т.п.). Сканируем
+-- каталог данных (на устройстве /mnt/ext1/ruslibrary — папка ruslibrary
+-- на накопителе, видном с компьютера как диск: D:\ruslibrary и т.п.) и
+-- показываем найденное списком, свежие сверху.
+
+-- Хост: на устройстве — глобальная таблица от C-хоста, в тестах —
+-- package.loaded["host"] (мок). Учтены оба способа.
+local function host_tbl()
+    if type(host) == "table" then return host end
+    local ok, h = pcall(require, "host")
+    if ok and type(h) == "table" then return h end
+    return nil
+end
+
+-- Дата/время в списках (пикер, хранилище) — один формат на всё окно
+local function fmt_dt(epoch)
+    return os.date("%d.%m.%Y %H:%M", epoch)
+end
+
+local function candidate_files(dir)
+    local h = host_tbl()
+    if not (h and type(h.fs_list) == "function") then return {} end
+    if not dir and type(h.data_dir) == "function" then
+        dir = h.data_dir()
+    end
+    if not dir then return {} end
+    local names = h.fs_list(dir)
+    if not names then return {} end
+    local files = {}
+    for _, name in ipairs(names) do
+        local low = name:lower()
+        if name:sub(1, 1) ~= "."
+            and (low:sub(-4) == ".txt" or low:sub(-5) == ".json") then
+            local path = dir .. "/" .. name
+            -- fs_mode: "file" | "directory" | nil — контракт
+            -- lfs.attributes(path, "mode"), его держат и C-хост, и мок
+            if h.fs_mode and h.fs_mode(path) == "file" then
+                files[#files + 1] = {
+                    name = name,
+                    path = path,
+                    mtime = tonumber(h.fs_mtime and h.fs_mtime(path)) or 0,
+                    size = tonumber(h.fs_size and h.fs_size(path)) or 0,
+                }
+            end
+        end
+    end
+    table.sort(files, function(a, b)
+        if a.mtime ~= b.mtime then return a.mtime > b.mtime end
+        return a.name < b.name
+    end)
+    return files
+end
+M.candidate_files = candidate_files
+
+-- ------------------------------------------------------------------
+-- Выбор файла выгрузки: список найденного + ручной ввод + обновление
+-- ------------------------------------------------------------------
+-- Элементы списка — отдельная функция (юнит-тесты): порядок «файлы
+-- (свежие сверху) → ручной ввод → обновление списка».
+local function picker_items(files, o, refresh)
+    local items = {}
+    for _, f in ipairs(files) do
+        local when = f.mtime > 0 and fmt_dt(f.mtime) or "дата неизвестна"
+        local kb = math.floor((f.size or 0) / 1024 + 0.5)
+        items[#items + 1] = {
+            text = ("%s — %s, %s"):format(f.name, when,
+                kb > 0 and kb .. " КБ" or "< 1 КБ"),
+            callback = function()
+                if o.on_pick then o.on_pick(f.path) end
+            end,
+        }
+    end
+    items[#items + 1] = {
+        text = "Указать путь вручную…",
+        callback = function()
+            show_dialog{
+                title = o.title or "Путь к файлу выгрузки",
+                input = o.manual_default or "",
+                description = o.manual_hint,
+                ok_text = "Выбрать",
+                on_ok = function(value)
+                    if value ~= "" and o.on_pick then o.on_pick(value) end
+                end,
+            }
+        end,
+    }
+    items[#items + 1] = {
+        text = "Обновить список",
+        callback = refresh,
+    }
+    return items
+end
+M._picker_items = picker_items
+
+-- Окно выбора файла выгрузки cookies. o:
+--   title          — заголовок окна;
+--   manual_default — начальное значение ручного ввода пути;
+--   manual_hint    — подсказка в ручном вводе;
+--   on_pick(path)  — что делать с выбранным файлом.
+-- После открытия o._container = контейнер окна: path_screen передаёт его
+-- в import_flow, чтобы после успешного импорта закрыть окно выбора.
+function M.choose_file(o)
+    o = o or {}
+    local h = host_tbl()
+    local dir = h and type(h.data_dir) == "function" and h.data_dir()
+    local files = candidate_files(dir)
+    local container
+    local items = picker_items(files, o, function()
+        if container then pop(container) end
+        M.choose_file(o)
+    end)
+    container = show_list(o.title or "Файл выгрузки cookies", items)
+    o._container = container
+    if #files == 0 then
+        show_info("В папке нет файлов *.txt / *.json:\n" .. tostring(dir)
+            .. "\n\nСкопируйте выгрузку cookies на читалку в эту папку "
+            .. "(с компьютера она видна как каталог ruslibrary на накопителе) "
+            .. "и выберите «Обновить список», либо укажите путь вручную.", 14)
+    end
+    return container
+end
+
+-- ------------------------------------------------------------------
 -- Проверка файла перед импортом -> { ok, lines, warn, error }
 -- ------------------------------------------------------------------
 local function inspect_file(path, service)
@@ -280,8 +407,7 @@ function M.show(o)
         end
         local items = {}
         for _, row in ipairs(rows) do
-            local when = row.updated_at > 0 and os.date("%d.%m.%Y %H:%M",
-                row.updated_at) or "?"
+            local when = row.updated_at > 0 and fmt_dt(row.updated_at) or "?"
             items[#items + 1] = {
                 text = ("%s — кук: %d (обновлено %s)"):format(
                     row.title, row.count, when),
@@ -304,21 +430,21 @@ function M.show(o)
 
     local function path_screen(parent, service)
         local svc = service_by_id(service)
-        local default = Vault.default_file_path(service)
-        show_dialog{
+        -- автопоиск: показываем выгрузки *.txt/*.json из каталога данных
+        -- списком (свежие сверху) — вводить имя файла с памяти не нужно;
+        -- ручной ввод остался пунктом «Указать путь вручную…»
+        local opts = {
             title = "Файл cookies — " .. (svc and svc.title or service),
-            input = default,
-            description = "Путь к выгрузке cookies.txt на читалке.\n\n"
+            manual_default = Vault.default_file_path(service),
+            manual_hint = "Путь к выгрузке cookies.txt на читалке.\n\n"
                 .. (svc and svc.hint or ""),
-            ok_text = "Импорт",
-            on_ok = function(value)
-                if value == "" then
-                    show_info("Путь пустой — импорт отменён.", 6)
-                    return
-                end
-                import_flow(parent, service, value)
+            on_pick = function(path)
+                -- успешный импорт закрывает окно выбора (opts._container):
+                -- под ним остаётся корневое меню, где видно «Хранилище»
+                import_flow(opts._container or parent, service, path)
             end,
         }
+        M.choose_file(opts)
     end
 
     local function service_screen(parent)
@@ -364,10 +490,14 @@ function M.show(o)
                 .. Vault._vault_path()
                 .. "\n\nЗначения каждой кукис шифруются AES-256 со своим "
                 .. "случайным IV; ключ — в settings/vault.key.\n\n"
+                .. "Окно импорта само находит выгрузки *.txt и *.json "
+                .. "в папке данных (ruslibrary на накопителе) — имя файла "
+                .. "не важно, свежие показываются сверху.\n\n"
                 .. "После импорта исходный cookies.txt удаляется: открытых "
-                .. "паролей на накопителе не остаётся.\n\nСтарые файлы "
-                .. "модулей (yandex_books_cookies.txt и т.п.) переносится "
-                .. "в хранилище при старте — тоже с удалением.", 14)
+                .. "паролей на накопителе не остаётся.\n\nИмпорт — только "
+                .. "по вашему выбору: какой файл, какому сервису и когда — "
+                .. "решаете вы. Ничего не подхватывается само; старые файлы "
+                .. "с прежними именами видны в том же списке.", 14)
         end,
     }
 

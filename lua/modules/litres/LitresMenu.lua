@@ -59,12 +59,6 @@ local function default_download_folder()
     return DataStorage.getDataDir() .. "/litres"
 end
 
--- старый plain-файл -> шифрованное хранилище (исходник удаляется)
-local function migrate_cookies(s)
-    pcall(Vault.migrate_file, "litres",
-        s:readSetting("cookies_path") or default_cookies_path())
-end
-
 local function open_client(s)
     -- куки — из шифрованного хранилища (SID вытащится из них); нет —
     -- настройка sid или старый cookies-файл
@@ -945,7 +939,6 @@ function M.show(o)
         end,
     }
 
-    migrate_cookies(s) -- старый cookies.txt -> хранилище (если есть)
     show_items("ЛитРес", items, { back = false })
 end
 

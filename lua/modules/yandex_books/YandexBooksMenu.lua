@@ -100,14 +100,6 @@ local function default_cookies_path()
     return DataStorage.getDataDir() .. "/yandex_books_cookies.txt"
 end
 
--- Старый plain-файл -> шифрованное хранилище (исходник удаляется).
--- Молча: файла может не быть, хост без db_* — тоже не помеха (клиент
--- тогда возьмёт файл по пути, как раньше).
-local function migrate_cookies(s)
-    local path = s:readSetting("cookies_path") or default_cookies_path()
-    pcall(Vault.migrate_file, "yandex_books", path)
-end
-
 local function default_download_folder()
     return DataStorage.getDataDir() .. "/yandex_books"
 end
@@ -1378,9 +1370,6 @@ function M.show(o)
     o = o or {}
     local s = settings()
     local menu, container, busy -- объявлены ДО пунктов: замыкания ссылаются на них
-
-    -- старый cookies.txt (если остался) -> шифрованное хранилище + удалить
-    migrate_cookies(s)
 
     local items = {}
     items[#items + 1] = {

@@ -24,36 +24,11 @@ app.lua без изменений логики):
 ]]
 local host = require("host")
 local AuthorToday = require("author_today")
-local Client = require("AuthorTodayClient")
 local Storage = require("AuthorTodayStorage")
 local PBProgress = require("pb_progress")
 local ATCovers = require("ATCovers")
 
 local plugin = nil
-
--- Импорт кук из data_dir/cookies.txt при старте. Куки уходят в
--- шифрованное хранилище (cookievault, через Client:importCookieJar) и
--- файл УДАЛЯЕТСЯ: открытых кук на накопителе не остаётся. Раньше файл
--- переименовывался в cookies.imported — стирать начали потому, что
--- «при ошибке авторизации циклились "скопируй заново"»; теперь хранилище
--- переживает перезапуски, файл-источник не нужен вовсе.
-local function try_import_cookies()
-    local dir = host.data_dir()
-    local path = dir .. "/cookies.txt"
-    local file = io.open(path, "r")
-    if not file then return end
-    local text = file:read("*a")
-    file:close()
-    if not text or text == "" then return end
-    local result = Client:importCookieJar(text)
-    if result.ok then
-        os.remove(path)
-        host.log("cookie jar imported:", tostring(result.count),
-            "cookies (cookies.txt -> cookievault, файл удалён)")
-    else
-        host.log("cookie import failed:", tostring(result.error))
-    end
-end
 
 --[[ Двусторонний мост прогресса чтения с системной базой PocketBook
 (explorer-3.db, books_settings): после движка плагина (сервер ↔ sidecar,
@@ -176,7 +151,6 @@ local M = {
     title = "Author.Today",
 
     init = function()
-        try_import_cookies()
         plugin = AuthorToday:new()
         install_progress_bridge(plugin)
         install_cover_bridge(plugin)

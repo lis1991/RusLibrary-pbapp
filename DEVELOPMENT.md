@@ -98,7 +98,7 @@ Lua-код не требует пересборки: скопируйте сод
 |---|---|
 | `<data>/author.today/` | скачанные FB2 (по умолчанию; меняется настройкой `download_folder`) |
 | `<data>/yandex_books/` | скачанные EPUB (настройка `download_folder` в `settings/yandex_books.lua`) |
-| `<data>/cookies.txt` → `cookies.imported` | вход Author.Today по cookie-файлу |
+| `<data>/*.txt`, `<data>/*.json` (любое имя) | выгрузки кук: единое окно показывает их списком (cookieimport, свежие сверху); у AT самая свежая подходит при старте — импорт в vault и удаление файла (`main.lua` try_import_cookies) |
 | `<data>/yandex_books_cookies.txt` | вход Яндекс Книг |
 | `<data>/litres_cookies.txt` | вход ЛитРес по cookie-файлу (или логин/пароль → sid в settings) |
 | `<data>/litres/` | скачанные файлы ЛитРес |

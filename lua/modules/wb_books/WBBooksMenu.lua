@@ -58,12 +58,6 @@ local function default_cookies_path()
     return DataStorage.getDataDir() .. "/books_wildberries_cookies.txt"
 end
 
--- старый plain-файл -> шифрованное хранилище (исходник удаляется)
-local function migrate_cookies(s)
-    pcall(Vault.migrate_file, "wb_books",
-        s:readSetting("cookies_path") or default_cookies_path())
-end
-
 local function open_client(s)
     -- куки — из шифрованного хранилища; нет — старый путь по файлу
     local ok_text, text = pcall(Vault.export_text, "wb_books")
@@ -767,7 +761,6 @@ function M.show(o)
         end,
     }
 
-    migrate_cookies(s) -- старый cookies.txt -> хранилище (если есть)
     show_items("WB Книги", items, { back = false })
 end
 

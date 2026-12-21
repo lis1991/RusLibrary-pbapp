@@ -21,9 +21,6 @@ API:
   export_text(service)        -> text | nil         — для клиентов модулей
   services()                  -> { {service,count,oldest}, … }
   remove(service)             -> count | nil, err
-  migrate_file(service, path) -> count, deleted | nil, err
-        файл читается, кукис уходят в vault, ИСХОДНИК УДАЛЯЕТСЯ
-  migrate_known_files()       — все стандартные файлы всех сервисов
 
 Сервисы (идентификаторы совпадают с id модулей в settings.lua):
   author_today, yandex_books, litres, wb_books
@@ -458,26 +455,7 @@ function M.remove(service)
     return n
 end
 
--- ------------------------------------------------------------------
--- Импорт из файла с ОБЯЗАТЕЛЬНЫМ удалением исходника
--- ------------------------------------------------------------------
--- -> count, deleted | nil, err
-function M.migrate_file(service, path)
-    local f = io.open(path, "rb")
-    if not f then
-        return nil, "файл не найден: " .. tostring(path)
-    end
-    local text = f:read("*a")
-    f:close()
-    local count, err = M.import_text(service, text)
-    if not count then
-        return nil, err .. " (файл " .. tostring(path) .. " НЕ удалён)"
-    end
-    os.remove(path)
-    return count, true
-end
-
--- Стандартные места старых plain-файлов: мигрируются при старте модулей.
+-- Имена старых plain-файлов: путь по умолчанию для ручного ввода.
 M.DEFAULT_FILES = {
     author_today = "at_cookies.txt",
     yandex_books = "yandex_books_cookies.txt",
@@ -487,28 +465,6 @@ M.DEFAULT_FILES = {
 
 function M.default_file_path(service)
     return M.data_dir() .. "/" .. (M.DEFAULT_FILES[service] or "cookies.txt")
-end
-
--- -> { service=imported_count, … }, { service=deleted, … } (молча)
-function M.migrate_known_files(extra_paths)
-    local imported, deleted = {}, {}
-    local paths = extra_paths or {}
-    for service, file in pairs(M.DEFAULT_FILES) do
-        paths[service] = paths[service] or M.default_file_path(service)
-    end
-    for service, path in pairs(paths) do
-        if path and io.open(path, "rb") then
-            local count, err = M.migrate_file(service, path)
-            if count then
-                imported[service] = count
-                deleted[service] = true
-            else
-                imported[service] = nil
-                deleted[service] = tostring(err)
-            end
-        end
-    end
-    return imported, deleted
 end
 
 return M
