@@ -2150,6 +2150,109 @@ check("bs: ЛитРес file_link — ретрай с подписью Drm3-Key"
     and bs_link.link == "https://cdn.example/file" and bs_link_calls == 2,
     bs_link.error or ("calls=" .. bs_link_calls))
 
+-- 17.6.1. ЛитРес личный контур (HAR сайта v1-v4 2026-12-20): «Мои книги»
+-- (курсор after не перекодируется), вкладка «Читаю», autobookmark,
+-- «прочитана» (PUT finish), бейдж прогресса списка
+mock_routes[#mock_routes + 1] = {
+    pattern = "foundation/api/users/me$",
+    response = function()
+        return 200, {},
+            '{"status":200,"error":null,"payload":{"data":{"id":36987954,'
+            .. '"login":"smoke@test"}}}'
+    end,
+}
+local bs_my_url
+mock_routes[#mock_routes + 1] = {
+    pattern = "foundation/api/users/me/arts%?",
+    response = function(url)
+        bs_my_url = url
+        return 200, {},
+            '{"status":200,"error":null,"payload":{"pagination":{"next_page"'
+            .. ':"/api/users/me/arts?limit=24&after=PmR0OjIwMTYtMDctMzEgMjA6'
+            .. 'MTE6MTF%2BaTo3MDEyNDI3"},"data":[{"id":644805,"title":"Девятый"'
+            .. ',"read_percent":82,"is_finished":false,"purchased_at":'
+            .. '"2016-08-01T13:49:01","prices":{"final_price":369.0,'
+            .. '"currency":"RUB"},"persons":[{"full_name":"А. Каменистый",'
+            .. '"role":"author"}]}]}}'
+    end,
+}
+local bs_my = bs_lit:my_arts("purchased", {})
+check("bs: ЛитРес «Мои книги» — список с личными полями", bs_my.ok
+    and #bs_my.data == 1 and bs_my.data[1].read_percent == 82
+    and bs_my.data[1].purchased_at ~= nil,
+    bs_my.error or "?")
+check("bs: ЛитРес «Мои книги» — курсор after из next_page",
+    bs_my.next_after ~= nil
+        and bs_my.next_after:find("%2B", 1, true) ~= nil,
+    tostring(bs_my.next_after))
+local bs_more = bs_lit:my_arts("purchased", { after = bs_my.next_after })
+check("bs: ЛитРес «Мои книги» — after НЕ перекодирован повторно (%2B, не %252B)",
+    bs_more.ok and bs_my_url ~= nil
+        and bs_my_url:find("after=PmR0OjIwMTYtMDctMzEgMjA6MTE6MTF%2BaTo3MDEyNDI3",
+            1, true) ~= nil
+        and bs_my_url:find("%252B", 1, true) == nil,
+    bs_my_url or "?")
+
+local bs_ip_url
+mock_routes[#mock_routes + 1] = {
+    pattern = "foundation/api/users/me/arts/in%-progress",
+    response = function(url)
+        bs_ip_url = url
+        return 200, {},
+            '{"status":200,"error":null,"payload":{"pagination":{},"data":'
+            .. '[{"id":17086721,"title":"Хроники","read_percent":82,'
+            .. '"is_finished":false}]}}'
+    end,
+}
+local bs_ip = bs_lit:my_arts("in_progress", {})
+check("bs: ЛитРес вкладка «Читаю» — art_groups=0&limit=10 в URL", bs_ip.ok
+    and bs_ip.data[1].read_percent == 82
+    and bs_ip_url:find("arts/in-progress?art_groups=0&limit=10", 1, true)
+        ~= nil,
+    bs_ip.error or (bs_ip_url or "?"))
+
+local bs_prog_url
+mock_routes[#mock_routes + 1] = {
+    pattern = "fb3/autobookmark",
+    response = function(url)
+        bs_prog_url = url
+        return 200, {},
+            '{"status":200,"error":null,"payload":{"data":{"id":'
+            .. '"bd80b33a-7b1b-4cce-9d4f-db42a65b6c47","xpointer":"/1/3/42/1.314"'
+            .. ',"is_epub":false,"percent":66.0,"created_at":"2019-11-28T13:08:20"}}}'
+    end,
+}
+local bs_prog = bs_lit:progress(6113315)
+check("bs: ЛитРес прогресс — autobookmark percent 66.0, is_epub=false в URL",
+    bs_prog.ok and bs_prog.data.percent == 66.0
+        and bs_prog.data.xpointer ~= nil
+        and bs_prog_url:find("is_epub=false", 1, true) ~= nil,
+    bs_prog.error or (bs_prog_url or "?"))
+
+local bs_fin_url, bs_fin_method
+mock_routes[#mock_routes + 1] = {
+    pattern = "arts/6113315/finish",
+    response = function(url, method)
+        bs_fin_url, bs_fin_method = url, method
+        return 204, {}, ""
+    end,
+}
+local bs_fin = bs_lit:finish(6113315)
+check("bs: ЛитРес «прочитана» — PUT /users/{id}/arts/{art}/finish → 204",
+    bs_fin.ok and bs_fin_url ~= nil
+        and bs_fin_url:find("/users/36987954/arts/6113315/finish", 1, true)
+            ~= nil
+        and bs_fin_method == "PUT",
+    tostring(bs_fin_url) .. " / " .. tostring(bs_fin_method))
+
+local LitresMenuBS = require("LitresMenu")
+check("bs: ЛитРес бейдж прогресса — Читаю/Прочитана/нет",
+    LitresMenuBS.progress_badge{ read_percent = 82 } == "Читаю 82%"
+        and LitresMenuBS.progress_badge{
+            read_percent = 99, is_finished = true } == "Прочитана"
+        and LitresMenuBS.progress_badge{ read_percent = 0 } == nil,
+    tostring(LitresMenuBS.progress_badge{ read_percent = 82 }))
+
 -- 17.7. WB Книги: антибот-498 человеческим текстом, POST тела поиска,
 -- ids повторами, шард обложки с ведущим нулём
 local WBClientBS = require("WBBooksClient")

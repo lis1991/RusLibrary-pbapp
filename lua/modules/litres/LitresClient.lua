@@ -18,7 +18,16 @@ LitresClient.lua — клиент ЛитРес (foundation JSON API) для Rus.
   - файлы книги: GET /arts/{id}/files → список; ссылка —
     GET /arts/files/{file_id}/link (без подписи может быть 422: подпись
     timestamp:md5 берём из заголовка Drm3-Key ответа GET /arts/{id});
-    по подписанной ссылке CDN качается АНОНИМНО (куки не отправлять).
+    по подписанной ссылке CDN качается АНОНИМНО (куки не отправлять);
+  - личный контур (HAR сайта v1-v4 2026-12-20): «Мои книги» —
+    GET /users/me/arts?limit=24 (+ вкладки in-progress/finished/archive);
+    пагинация КУРСОРНАЯ — pagination.next_page содержит after=…,
+    курсор передаётся КАК ЕСТЬ (повторное кодирование ломает %2B);
+    в карточках списков лежат личные поля read_percent (0..100),
+    is_finished, purchased_at, my_art_status; позиция чтения —
+    GET /users/me/arts/{art}/fb3/autobookmark?is_epub=false
+    (percent 0..100, дробный; xpointer); «прочитана» —
+    PUT /users/{user_id}/arts/{art}/finish → 204 (id — из /users/me).
 
 Использование — только со своим аккаунтом, для личных нужд. Транспорт
 инъецируется (opts.https) — смок-тест гоняет клиент без сети.
@@ -421,6 +430,105 @@ end
 -- не покрывает — см. BOOK_SERVICES_API.md).
 function M:me()
     return self:apiGET("/users/me/detailed", {})
+end
+
+-- id пользователя: GET /users/me → payload.data.id — нужен для PUT finish.
+-- Кешируется: аккаунт в сессии не меняется.
+function M:me_id()
+    if self._user_id then
+        return { ok = true, id = self._user_id }
+    end
+    local resp = self:apiGET("/users/me", {})
+    if not resp.ok or type(resp.data) ~= "table" then
+        return { ok = false, error = resp.error or "в ответе нет профиля" }
+    end
+    if not tonumber(resp.data.id) then
+        return { ok = false, error = "в профиле нет id" }
+    end
+    self._user_id = resp.data.id
+    return { ok = true, id = self._user_id }
+end
+
+-- «Мои книги» (личный контур, HAR v1 2026-12-20): список книг аккаунта.
+-- list = "purchased" | "in_progress" | "finished" | "archive" (вкладки
+-- окна /my-books сайта). Пагинация курсорная: сервер возвращает
+-- pagination.next_page вида "/api/users/me/arts?limit=24&after=PmR0…%2B…" —
+-- курсор (после=…) передаётся в след. вызов КАК ЕСТЬ, без повторного
+-- процент-кодирования (build_query искажает %2B → %252B). Ответ:
+-- { ok, data = карточки[], next_after } — next_after готов к передаче.
+function M:my_arts(list, o)
+    o = o or {}
+    local tail
+    if list == "in_progress" then
+        tail = "/users/me/arts/in-progress?art_groups=0&limit="
+            .. tostring(tonumber(o.limit) or 10)
+    else
+        tail = "/users/me/arts"
+        if list == "finished" or list == "archive" then
+            tail = tail .. "/" .. list
+        end
+        tail = tail .. "?limit=" .. tostring(tonumber(o.limit) or 24)
+    end
+    local after = tostring(o.after or "")
+    if after ~= "" then
+        -- курсор уже закодирован сервером — appended вербатимно
+        tail = tail .. "&after=" .. after
+    end
+    local url = self.API .. tail
+    local result, body = self:performRequest({
+        url = url, headers = self:headers_for(url) })
+    if not result.ok then
+        return { ok = false, status = result.status,
+                 error = result.error
+                     or ("HTTP " .. tostring(result.status)) }
+    end
+    local decoded, derr = self.json.decode(body)
+    if type(decoded) ~= "table" or type(decoded.payload) ~= "table" then
+        return { ok = false, error = "Некорректный ответ сервера: "
+            .. tostring(derr) }
+    end
+    local data, err = self:unwrap(decoded)
+    if data == nil then
+        return { ok = false, status = decoded.status, error = err }
+    end
+    local next_after
+    local pag = decoded.payload.pagination
+    local np = type(pag) == "table" and pag.next_page or nil
+    if type(np) == "string" then
+        next_after = np:match("after=([^&]+)")
+    end
+    return { ok = true, data = data, next_after = next_after }
+end
+
+-- Позиция чтения: GET /users/me/arts/{art}/fb3/autobookmark?is_epub=false
+-- → {id, xpointer ("/1/3/42/1.314"), percent (0..100, дробный 66.0),
+-- created_at, version, device_name, is_epub:false}. Прогресс пишет сам
+-- сайт на страницах чтения — приложение его только ЧИТАЕТ.
+function M:progress(art_id)
+    return self:apiGET("/users/me/arts/" .. tostring(art_id)
+        .. "/fb3/autobookmark", { { "is_epub", "false" } })
+end
+
+-- «Прочитана» (HAR v4 2026-12-20): PUT /users/{user_id}/arts/{art}/finish
+-- → 200/204 с ПУСТЫМ телом. user_id — из GET /users/me (кеш).
+function M:finish(art_id)
+    if not self._user_id then
+        local me = self:me_id()
+        if not me.ok then
+            return { ok = false, error = me.error
+                or "не удалось получить id пользователя (вход?)" }
+        end
+    end
+    local url = self.API .. "/users/" .. tostring(self._user_id)
+        .. "/arts/" .. tostring(art_id) .. "/finish"
+    local result = self:performRequest({
+        url = url, method = "PUT", headers = self:headers_for(url) })
+    if not result.ok then
+        return { ok = false, status = result.status,
+                 error = result.error
+                     or ("HTTP " .. tostring(result.status)) }
+    end
+    return { ok = true, data = nil }
 end
 
 -- Обложка: cover_url в ответах — путь относительно cdn.litres.ru

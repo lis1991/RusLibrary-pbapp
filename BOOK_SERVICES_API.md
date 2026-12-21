@@ -81,6 +81,12 @@ REST v5 (анонимно, `x-verified: live 2026-12-20`):
 | `/arts/{id}/files` | список файлов: `id, filename, mime, pages, size` |
 | `/arts/files/{file_id}/link?is_trial=false[&resource=…]` | подписанная ссылка `payload.data.link`; без подписи может быть 422 → подпись `timestamp:md5` из заголовка `Drm3-Key` ответа `GET /arts/{id}` |
 | `/users/me/detailed` | свой профиль (SID) |
+| `/users/me` | профиль: `payload.data.id` — user_id для PUT finish (HAR v1 2026-12-20) |
+| `/users/me/arts?limit=24[&after=…]` | «Мои книги» (куплённые); пагинация КУРСОРНАЯ: `pagination.next_page` = `/api/users/me/arts?limit=24&after=PmR0…%2B…` — курсор передавать КАК ЕСТЬ (повторное кодирование ломает %2B); карточки несут личные поля `purchased_at`, `read_percent` (0..100), `is_finished`, `my_art_status`, `read_at` |
+| `/users/me/arts/in-progress?art_groups=0&limit=10` | вкладка «Читаю»; те же личные поля |
+| `/users/me/arts/finished?limit` · `/users/me/arts/archive?limit` | вкладки «Прочитано» и «Архив» окна /my-books |
+| `/users/me/arts/{art}/fb3/autobookmark?is_epub=false` | позиция чтения: `{id, xpointer:"/1/3/42/1.314", percent:66.0 (0..100, ДРОБНЫЙ — в списках read_percent целые), created_at, is_epub:false, version, device_name}`; запись — POST того же пути `{id:uuid, created_at, percent, version, xpointer, is_epub:false, device_name:"web"}` (пишет ридер сайта) |
+| `PUT /users/{user_id}/arts/{art}/finish` | «Прочитана»: 200/204 с ПУСТЫМ телом; user_id из `/users/me` (HAR v4 2026-12-20) |
 
 Обложки: `cover_url` — путь относительно `https://cdn.litres.ru`
 (`/pub/c/cover/{id}.jpg|png`) — jpg/png, прошивка рисует их в карточках.
@@ -89,6 +95,18 @@ REST v5 (анонимно, `x-verified: live 2026-12-20`):
 бесплатно). Старый catalit V1 (XML читалок) закрыт в 2026; легаси-путь
 `www.litres.ru/download_book_subscr/{art}/{file}/{fmt}/{name}` живёт
 с Cookie SID (в модуле не используется — подписанной ссылки достаточно).
+
+Ридер-контур сайта (HAR v2-v4 2026-12-20): читалка
+/static/reader/text/index.html тянет текст срезами —
+`GET /arts/files/{file_id}/link?resource=toc.js|000.js|001.js|…&is_trial=false`
+→ `content.litres.ru/download_book?real_url=/fb2/{шард}/{file}/json/{NNN}.js
+&expires=…&art_id=…&file_id=…&md5=…&mimetype=application/json&fname=….zip`.
+«Листание до конца» — те же подписанные ссылки по одному срезу
+(у одной книги 000..053.js + toc.js), отдельного «списка страниц» нет.
+Полный файл книги — тот же file_link без resource. Сайт шлёт и заголовок
+`supersid` — не обязателен (пробы проходят без него);
+`POST /auth/onetime-sid` даёт одноразовый sid для внешних ссылок (otsid) —
+в модуле не используется.
 
 ## WB Книги
 

@@ -1,7 +1,14 @@
 --[[
 LitresMenu.lua — модуль «ЛитРес» Rus.Library: каталог, поиск, карточки,
-скачивание доступных книг (foundation JSON API, см. LitresClient.lua и
-BOOK_SERVICES_API.md).
+«Мои книги», скачивание доступных книг (foundation JSON API, см.
+LitresClient.lua и BOOK_SERVICES_API.md).
+
+Личный контур (HAR сайта v1-v4 2026-12-20): «Мои книги» — вкладки окна
+/my-books (Читаю/Куплено/Прочитано/Архив), пагинация курсорная (after из
+pagination.next_page передаётся как есть); прогресс чтения каждой книги
+лежит прямо в списке (read_percent, is_finished, purchased_at), точная
+позиция — GET fb3/autobookmark в карточке; «Отметить прочитанной» —
+PUT /users/{id}/arts/{art}/finish.
 
 Экраны построены на том же koshim.Menu, что и остальные модули: тулбар
 «← Выход / Сортировка / Вид» рисуется фреймворком, списки книг имеют
@@ -34,7 +41,7 @@ local LitresClient = require("LitresClient")
 
 local ATUtils_ok, ATUtils = pcall(require, "ATUtils")
 
-local M = { VERSION = "1.0.0" }
+local M = { VERSION = "1.1.0" }
 
 -- ------------------------------------------------------------------
 -- Настройки и клиент
@@ -192,8 +199,24 @@ local function apply_sort(entries, sort_id)
     return entries
 end
 
+-- Бейдж прогресса чтения из личных полей списка (read_percent 0..100,
+-- is_finished — HAR v1 2026-12-20): «Прочитана» / «Читаю N%» / nil.
+-- Экспортируется для смок-теста (без экрана).
+local function progress_badge(art)
+    if type(art) ~= "table" then return nil end
+    local rp = tonumber(art.read_percent) or 0
+    if art.is_finished == true or rp >= 100 then return "Прочитана" end
+    if rp > 0 then
+        return string.format("Читаю %d%%", math.floor(rp + 0.5))
+    end
+    return nil
+end
+M.progress_badge = progress_badge
+
 -- Строка списка → поля карточки: обложка/автор/статусы. Статус покупки —
--- по правилу «куплено → цена / бесплатное → бесплатно» (см. book_row).
+-- по правилу «куплено → цена / бесплатное → бесплатно» (см. book_row);
+-- для книг своей библиотеки (purchased_at) цена уже оплачена — вместо
+-- неё «куплено» и бейдж прогресса чтения.
 local function book_row(art)
     local authors = LitresClient.persons_authors(art.persons)
     local price_value, price_label
@@ -217,7 +240,11 @@ local function book_row(art)
     end
     local info = {}
     if tonumber(art.art_type) == 1 then info[#info + 1] = "аудио" end
-    if price_label then info[#info + 1] = price_label end
+    if art.purchased_at then
+        info[#info + 1] = "куплено"
+    elseif price_label then
+        info[#info + 1] = price_label
+    end
     if type(art.rating) == "table"
         and type(art.rating.rating_value) == "number" then
         info[#info + 1] = string.format("оценка %.1f", art.rating.rating_value)
@@ -227,6 +254,8 @@ local function book_row(art)
         and series[1].name ~= "" then
         info[#info + 1] = series[1].name
     end
+    local pb = progress_badge(art)
+    if pb then info[#info + 1] = pb end
     return {
         text = art.title or "?",
         subtitle = authors,
@@ -500,6 +529,58 @@ local function book_card(s, client, art)
         end,
     }
 
+    -- прогресс чтения: позиция сайта (fb3/autobookmark, HAR v3/v4
+    -- 2026-12-20) — точный процент и xpointer; для книг не из аккаунта
+    -- сервис честно ответит, что позиции нет
+    items[#items + 1] = {
+        text = "Прогресс чтения (ЛитРес)…",
+        callback = function()
+            show_info("Загружаем прогресс…")
+            local resp = client:progress(card.id or art.id)
+            if not resp.ok or type(resp.data) ~= "table"
+                or tonumber(resp.data.percent) == nil then
+                show_info("Прогресс ЛитРес не получен: у сервиса нет "
+                    .. "позиции для этой книги.", 12)
+                return
+            end
+            show_info(string.format(
+                "Прогресс ЛитРес: %d%%\nОбновлён: %s\nПозиция: %s",
+                math.floor(tonumber(resp.data.percent) + 0.5),
+                tostring(resp.data.created_at or "неизвестно"),
+                tostring(resp.data.xpointer or "—")), 14)
+        end,
+    }
+
+    -- «прочитана» (HAR v4 2026-12-20): PUT /users/{id}/arts/{art}/finish
+    -- — тот же жест, что кнопка завершения сайта; только для книг своей
+    -- библиотеки (личные поля purchased_at/my_art_status в карточке)
+    if card.purchased_at or card.my_art_status or art.purchased_at
+        or art.my_art_status then
+        items[#items + 1] = {
+            text = "Отметить прочитанной…",
+            callback = function()
+                UIM:show(ConfirmBox:new{
+                    text = "Отметить «"
+                        .. tostring(card.title or art.title or "?")
+                        .. "» прочитанной в ЛитРес?",
+                    ok_text = "Отметить",
+                    cancel_text = "Отмена",
+                    ok_callback = function()
+                        show_info("Отправляем…")
+                        local fin = client:finish(card.id or art.id)
+                        if fin.ok then
+                            show_info("Готово: в ЛитРес отмечено "
+                                .. "«Прочитана».", 10)
+                        else
+                            show_info("Не отправилось:\n"
+                                .. tostring(fin.error), 12)
+                        end
+                    end,
+                })
+            end,
+        }
+    end
+
     local annotation = strip_html(card.html_annotation)
     if annotation and annotation ~= "" then
         row("Аннотация")
@@ -691,6 +772,64 @@ function M.collections_flow(s, client)
     render(resp.data, tonumber(resp.pagination.next_page) or nil)
 end
 
+-- «Мои книги» (HAR v1 2026-12-20): вкладки окна /my-books сайта.
+-- Прогресс каждой книги уже в карточках списка (read_percent/
+-- is_finished/purchased_at) — отдельных GET на книгу не нужно.
+function M.my_books_flow(s, client)
+    local tabs = {
+        { list = "in_progress", label = "Читаю…",
+          title = "Читаю (ЛитРес)" },
+        { list = "purchased", label = "Купленные…",
+          title = "Мои книги ЛитРес" },
+        { list = "finished", label = "Прочитанные…",
+          title = "Прочитанные (ЛитРес)" },
+        { list = "archive", label = "Архив…",
+          title = "Архив (ЛитРес)" },
+    }
+    local items = {}
+    for _, tab in ipairs(tabs) do
+        items[#items + 1] = {
+            text = tab.label,
+            callback = function() M.my_books_tab(s, client, tab) end,
+        }
+    end
+    return show_items("Мои книги ЛитРес", items, { back = true })
+end
+
+-- Вкладка «Моих книг»: список с курсорной пагинацией — «Ещё…» передаёт
+-- after из pagination.next_page КАК ЕСТЬ (курсор уже закодирован
+-- сервером; повторное кодирование ломает %2B → %252B).
+function M.my_books_tab(s, client, tab)
+    show_info("Загружаем «"
+        .. tab.label:gsub("…$", "") .. "»…")
+    local first = client:my_arts(tab.list, {})
+    if not first.ok or #(first.data or {}) == 0 then
+        show_info("Список пуст или не получен:\n"
+            .. tostring(first.error or "книг нет"), 12)
+        return
+    end
+    local pick = function(art) book_card(s, client, art) end
+    local after = first.next_after
+    local function more()
+        if not after then return nil end
+        return { {
+            text = "Ещё…",
+            callback = function()
+                show_info("Загружаем ещё…")
+                local resp = client:my_arts(tab.list, { after = after })
+                if not resp.ok or #(resp.data or {}) == 0 then
+                    show_info("Дальше ничего нет.", 8)
+                    return
+                end
+                after = resp.next_after
+                show_books(s, tab.title .. " (дальше)", resp.data, pick,
+                    more())
+            end,
+        } }
+    end
+    show_books(s, tab.title, first.data, pick, more())
+end
+
 -- Вход по логину и паролю: POST /auth/login → sid → settings.
 -- Запасной путь — cookies-файл SID (см. README).
 function M.login_flow(s, client)
@@ -783,6 +922,12 @@ function M.show(o)
         text = "Подборки…",
         callback = function()
             online_flow(s, function(client) M.collections_flow(s, client) end)
+        end,
+    }
+    items[#items + 1] = {
+        text = "Мои книги…",
+        callback = function()
+            online_flow(s, function(client) M.my_books_flow(s, client) end)
         end,
     }
     items[#items + 1] = {
