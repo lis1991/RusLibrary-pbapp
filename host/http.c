@@ -17,10 +17,12 @@
  * Редиректы НЕ идут автоматически: AuthorTodayClient сам обрабатывает
  * 301/302 (ему нужен заголовок location и его cookie-логика).
  *
- * TLS: на устройстве CA-бандл кладётся рядом с приложением
+ * TLS: CA-бандл вендорится в корне репо (ca-cert.pem — выкладка Mozilla
+ * с curl.se/ca/cacert.pem; на живых handshake к author.today и литрес
+ * проверен) и пакуется рядом с приложением
  * (applications/ruslibrary/ca-cert.pem). Если файл есть —
  * CURLOPT_CAINFO на него; если нет — VERIFYPEER/VERIFYHOST отключаются
- * (MVP-режим, в README помечено как «заменить на бандл»).
+ * (MVP-режим без проверки цепочки).
  *
  * curl линкуется статически; собранный под PocketBook curl берётся из
  * вендоринга форка pocketbook-coolreader (curl 8.23.0,

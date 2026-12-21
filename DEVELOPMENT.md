@@ -71,7 +71,8 @@ PBSDK=<путь к SDK-B288> make package   # ruslibrary.zip
 - Компилятор — `arm-obreey-linux-gnueabi-gcc` из PocketBook SDK (B288). Docker-образ с готовым SDK есть у форка pocketbook-coolreader — SDK можно не ставить вовсе.
 - curl линкуется статически: готовый под PocketBook curl вендорится форком pocketbook-coolreader (в его репозитории это `tools/docker/inputs.json`), положите его в `CURL_DIR` (`include/` + `lib/libcurl.a`).
 - `make package` собирает `applications/ruslibrary/` (бинарь + весь `lua/`, включая поставляемые шрифты) и лаунчер `system/bin/ruslibrary.app`; ZIP распаковывается в корень `/mnt/ext1`.
-- `ca-cert.pem` — опционально: положите в корень репозитория, и он попадёт в пакет рядом с приложением (его ищет `host/http.c`). Без него HTTPS работает без проверки цепочки.
+- `ca-cert.pem` — CA-бандл Mozilla, вендорен в корне репозитория (источник `curl.se/ca/cacert.pem`; проверен живыми TLS-handshake к author.today и литрес). Пакуется рядом с приложением (его ищет `host/http.c` через `CURLOPT_CAINFO`); обновлять раз в полгода-год. Без него HTTPS работает в MVP-режиме — без проверки цепочки.
+- `assets/icon.bmp` — иконка задачи 128×128, 8-бит градации серого (тот же арт, что у встроенного fallback `host/icon_bitmap.h`). CI и `make package` кладут её в пакет рядом с бинарем; `main.c` грузит на EVT_INIT через `LoadBitmap()`.
 - Проверка синтаксиса C на ПК без SDK: `make desktop-check LUAJIT_INC=<src LuaJIT> CURL_INC=<include curl> [SQLITE_DIR=<амальгамация>]`.
 
 ## Тесты

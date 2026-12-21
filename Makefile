@@ -119,6 +119,10 @@ package: $(APP_NAME)
 	cp -a lua/. stage/$(APP_DIR)/lua/
 	@if [ -f ca-cert.pem ]; then cp ca-cert.pem stage/$(APP_DIR)/; \
 	else echo "ВНИМАНИЕ: нет ca-cert.pem — HTTPS будет работать без проверки цепочки (см. README)"; fi
+	# Иконка задачи рядом с бинарем (как в CI-упаковке): main.c грузит её
+	# на EVT_INIT через LoadBitmap(); без файла работает встроенный fallback.
+	@if [ -f assets/icon.bmp ]; then cp assets/icon.bmp stage/$(APP_DIR)/icon.bmp; \
+	else echo "ВНИМАНИЕ: нет assets/icon.bmp — задача останется без иконки (есть встроенный fallback)"; fi
 	chmod +x stage/applications/$(APP_NAME).app stage/system/bin/$(APP_NAME).app \
 	        stage/$(APP_DIR)/$(APP_NAME)
 	cd stage && zip -r ../$(APP_NAME).zip applications system
