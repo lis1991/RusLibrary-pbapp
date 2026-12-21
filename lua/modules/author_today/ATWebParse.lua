@@ -105,13 +105,23 @@ end
 ----------------------------------------------------------------
 
 --[[
-Главная страница: признак входа (ссылка выхода account/logoff) и логин
-(ссылка «Моя библиотека» href="/u/{login}/library").
+Главная страница: логин — ссылка «Моя библиотека» (href="/u/{login}/library"),
+признак входа — наличие этой ссылки. Форма выхода account/logoff в разметке
+есть ВСЕГДА (скрытая форма logoffForm — живая главная анонима, 2026-12-21),
+по ней вход определить нельзя; для страниц без ссылки «Моя библиотека»
+остаётся запасной признак: форма выхода при отсутствии анонимных маркеров
+(«Войти»/«Регистрация»/восстановление пароля).
+Логин берётся до ближайшего «/» или кавычки — сайт допускает кириллицу и
+другие символы вне [%w_.%-], суффикс ?tab=… после /library не мешает.
 ]]
 function ATWebParse.parseHomepageLogin(html)
     if type(html) ~= "string" or html == "" then return nil, false end
-    local login = html:match('href="/u/([%w%.%-_]+)/library"')
-    local logged_in = html:find("account/logoff", 1, true) ~= nil
+    local login = html:match('href=%s*[\'"]/u/([^/\'"]+)/library')
+    local logged_in = login ~= nil
+    if not logged_in and html:find("account/logoff", 1, true) then
+        logged_in = not html:find("account/register", 1, true)
+            and not html:find("account/recovery", 1, true)
+    end
     return login, logged_in
 end
 

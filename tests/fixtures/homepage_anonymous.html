@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<!-- Анонимная главная author.today, вендорено из живой разметки 2026-12-21:
+     скрытая форма logoffForm есть У АНОНИМА (старый признак входа по строке
+     account/logoff ложно срабатывал), плюс анонимные маркеры Войти/Регистрация/
+     recovery и ссылка-«замануха» /home/library (без логина в href). -->
+<html lang="ru">
+<head><title>Author.Today — сообщество любителей литературы</title></head>
+<body>
+<nav class="navbar">
+  <a href="/home/library">Моя библиотека</a>
+  <a href="/account/recovery" rel="nofollow">Забыли пароль?</a>
+  <a href="/account/register" rel="nofollow">Регистрация</a>
+  <button data-bind="btn: processing" type="submit" class="btn btn-primary btn-block mt-lg"
+    onclick="try { AppUtils.Metrika.reachGoal('loginByEmail') } catch (ex) { }; return true;">Войти</button>
+</nav>
+<form action="/account/logoff" method="post" id="logoffForm" class="hidden">
+</form>
+</body>
+</html>

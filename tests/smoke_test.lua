@@ -463,6 +463,28 @@ local import = Client:importCookieJar(plug("cookie_jar_netscape.txt"))
 check("importCookieJar: ok, LoginCookie импортирован", import.ok == true and import.count == 5,
     tostring(import.count))
 
+-- разбор главной: logoffForm в разметке есть У АНОНИМА (живая разметка
+-- 2026-12-21), вход определяется ссылкой /u/{login}/library, а не строкой logoff.
+-- Внутри do…end — новые локалы не расходуют лимит главного чанка (200)
+do
+local ATWebParse5 = require("ATWebParse")
+local anon_login, anon_logged = ATWebParse5.parseHomepageLogin(plug("homepage_anonymous.html"))
+check("parseHomepageLogin: аноним (logoffForm + регистрация) — не вошёл",
+    anon_login == nil and anon_logged == false,
+    tostring(anon_login) .. "/" .. tostring(anon_logged))
+local cyr_login, cyr_logged =
+    ATWebParse5.parseHomepageLogin('<a href="/u/ПапаКириллица/library">Моя библиотека</a>'
+        .. '<form action="/account/logoff" method="post" id="logoffForm" class="hidden">')
+check("parseHomepageLogin: кириллица в логине берётся",
+    cyr_login == "ПапаКириллица" and cyr_logged == true, tostring(cyr_login))
+local tab_login = ATWebParse5.parseHomepageLogin(
+    '<a href="/u/testuser/library?tab=reading">Моя библиотека</a>')
+check("parseHomepageLogin: суффикс ?tab= не мешает", tab_login == "testuser", tostring(tab_login))
+local sq_login = ATWebParse5.parseHomepageLogin("<a href='/u/single.quote-dash/library'>Моя библиотека</a>")
+check("parseHomepageLogin: одинарные кавычки, точка/дефис в логине",
+    sq_login == "single.quote-dash", tostring(sq_login))
+end
+
 Storage:write("web_mode", true)
 Storage:write("user_name", "testuser")
 local lib = Client:getUserLibraryFromWeb()
