@@ -16,7 +16,7 @@
 - `http.c` — вся сеть на libcurl (статическая, с mbedTLS и zlib);
 - `pbdb.c` — доступ к системной базе PocketBook (SQLite, `explorer-3.db`) для двустороннего моста прогресса чтения;
 - `crashlog.c` — общий журнал приложения;
-- иконка задачи встроена в бинарь (`icon_bitmap.h`).
+- иконка задачи встроена в бинарь (`icon_bitmap.h`) — арт «раскрытая книга»; файл и встроенный fallback генерируются одним скриптом `scripts/make_icon_header.py` (строки текста на арте ложатся по наклону страниц геометрически — интерполяция кантов; скрипт умеет брать арт и из готового PNG, как первая версия из favicon.png Author.Today).
 
 **Lua-код (`lua/`)** — всё остальное: интерфейс, модули библиотек, синхронизация.
 
@@ -72,7 +72,7 @@ PBSDK=<путь к SDK-B288> make package   # ruslibrary.zip
 - curl линкуется статически: готовый под PocketBook curl вендорится форком pocketbook-coolreader (в его репозитории это `tools/docker/inputs.json`), положите его в `CURL_DIR` (`include/` + `lib/libcurl.a`).
 - `make package` собирает `applications/ruslibrary/` (бинарь + весь `lua/`, включая поставляемые шрифты) и лаунчер `system/bin/ruslibrary.app`; ZIP распаковывается в корень `/mnt/ext1`.
 - `ca-cert.pem` — CA-бандл Mozilla, вендорен в корне репозитория (источник `curl.se/ca/cacert.pem`; проверен живыми TLS-handshake к author.today и литрес). Пакуется рядом с приложением (его ищет `host/http.c` через `CURLOPT_CAINFO`); обновлять раз в полгода-год. Без него HTTPS работает в MVP-режиме — без проверки цепочки.
-- `assets/icon.bmp` — иконка задачи 128×128, 8-бит градации серого (тот же арт, что у встроенного fallback `host/icon_bitmap.h`). CI и `make package` кладут её в пакет рядом с бинарем; `main.c` грузит на EVT_INIT через `LoadBitmap()`.
+- `assets/icon.bmp` — иконка задачи 128×128, 8-бит градации серого, арт «раскрытая книга» — общий источник с встроенным fallback `host/icon_bitmap.h` (`scripts/make_icon_header.py`). CI и `make package` кладут её в пакет рядом с бинарем; `main.c` грузит на EVT_INIT через `LoadBitmap()`.
 - Проверка синтаксиса C на ПК без SDK: `make desktop-check LUAJIT_INC=<src LuaJIT> CURL_INC=<include curl> [SQLITE_DIR=<амальгамация>]`.
 
 ## Тесты
