@@ -42,6 +42,12 @@ local ATUtils = { VERSION = "1.0.0" }
 local logger_ok, logger = pcall(require, "logger")
 ATUtils.logger = logger_ok and logger
     or { dbg = function() end, err = function() end }
+-- В standalone require("logger") не резолвится — заглушка съедала и
+-- logger.err (сети, разбор). Ошибки идут в общий журнал хоста
+-- (ruslibrary.log); dbg молчит: строка на каждый запрос распугает журнал.
+if not logger_ok and type(host) == "table" and type(host.log) == "function" then
+    ATUtils.logger.err = function(_, ...) host.log("AT ERR:", ...) end
+end
 
 ---------------------------------------------------------------
 -- UTF-8

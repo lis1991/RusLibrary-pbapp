@@ -47,6 +47,40 @@ local AuthorTodayClient = {
 }
 
 -- ------------------------------------------------------------------
+-- Диагностика в общий журнал хоста (ruslibrary.log)
+-- ------------------------------------------------------------------
+
+-- В standalone KOReader-логгер — заглушка (require("logger") не
+-- резолвится, см. ATUtils.logger): logger.err/dbg пропадают, и в журнале
+-- устройства остаются только HTTP-строки хоста. Исход разбора главной
+-- (parseHomepageLogin) виден не был — PB632, 2026-12-21. Пишем напрямую
+-- в host.log (стиль ui.lua/pb_progress.lua: с проверкой наличия).
+local function atlog(...)
+    if type(host) == "table" and type(host.log) == "function" then
+        host.log("AT:", ...)
+    end
+end
+
+-- Дамп страницы при провале определения логина/userId: реальная разметка
+-- ляжет в <data dir>/<name>.html — по ней чинится парсер (гадать по
+-- размеру ответа нельзя: у анонима и у вошедшего главная ~228 КБ).
+local function dumpPage(name, html)
+    if not (type(host) == "table" and type(host.data_dir) == "function") then
+        return nil
+    end
+    local path = host.data_dir() .. "/" .. name
+    local f = io.open(path, "w")
+    if not f then
+        atlog("дамп", name, "не удался (нет доступа к data dir)")
+        return nil
+    end
+    f:write(html)
+    f:close()
+    atlog("дамп разметки:", path, "(" .. tostring(#html) .. " б)")
+    return path
+end
+
+-- ------------------------------------------------------------------
 -- HTTP-ядро
 -- ------------------------------------------------------------------
 
@@ -693,26 +727,46 @@ end
 function AuthorTodayClient:checkWebSession()
     local home_html, home_err = self:fetchWebPage(self.WEB .. "/")
     if not home_html then
+        atlog("проверка сессии: главная недоступна:", tostring(home_err))
         return { ok = false, error = "Сайт author.today недоступен (" .. tostring(home_err) .. ")" }
     end
     local login, logged_in = ATWebParse.parseHomepageLogin(home_html)
+    -- Те же факты, по которым parseHomepageLogin решает исход, — наружу:
+    -- по строке видно, какая ветка сработала (или почему ни одна).
+    local jar_cookies = self:_loadCookies()[self.WEB_JAR_KEY] or {}
+    local n_cookies = 0
+    for _ in pairs(jar_cookies) do n_cookies = n_cookies + 1 end
+    atlog(string.format(
+        "проверка сессии: главная %d б, кук в jar=%d; /u/{login}/library=%s, logoff=%s, register=%s, recovery=%s -> login=%s, logged_in=%s",
+        #home_html, n_cookies,
+        tostring(login ~= nil),
+        tostring(home_html:find("account/logoff", 1, true) ~= nil),
+        tostring(home_html:find("account/register", 1, true) ~= nil),
+        tostring(home_html:find("account/recovery", 1, true) ~= nil),
+        tostring(login or "-"), tostring(logged_in)))
     if not logged_in then
+        dumpPage("at_homepage.html", home_html)
         return { ok = false,
             error = "Куки не авторизуют: сессия сайта истекла. Войдите на сайте в браузере и выгрузите куки заново" }
     end
 
     local lib_url = login and (self.WEB .. "/u/" .. login .. "/library") or nil
     if not lib_url then
+        dumpPage("at_homepage.html", home_html)
         return { ok = false, error = "Не удалось определить логин по кукам" }
     end
     local lib_html, lib_err = self:fetchWebPage(lib_url)
     if not lib_html then
+        atlog("проверка сессии: страница библиотеки недоступна:", tostring(lib_err))
         return { ok = false, error = "Страница библиотеки недоступна (" .. tostring(lib_err) .. ")" }
     end
     local parsed = ATWebParse.parseLibraryPage(lib_html)
     if not parsed.user_id then
+        dumpPage("at_library.html", lib_html)
         return { ok = false, error = "Не удалось определить userId по кукам" }
     end
+
+    atlog("проверка сессии: ok, login=" .. tostring(login) .. ", userId=" .. tostring(parsed.user_id))
 
     Storage:write("web_mode", true)
     self:_saveUserInfo({ id = parsed.user_id, name = login, login = login })
