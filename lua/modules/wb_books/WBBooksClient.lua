@@ -23,6 +23,21 @@ WBBooksClient.lua — клиент WB Книги (books.wildberries.ru) для R
     карточек в меню WB — отдельный шаг, пока списки рисуются
     без обложки (простой вид).
 
+Личный контур (site-API /api — НЕ шлюз; HAR v2/v3 2026-12-20):
+  - «Мои книги»: GET /api/v2/catalog/book/my?book_type=book&category=0
+    &limit=60&sort_dir=2&sort_val=2&offset=0 → {total_objects,
+    total_books, total_audiobooks, counts_by_category, books[]}; карточки
+    несут files.parsed — путь полной публикации; категория 0 — все
+    (категории 1..4 сайт тоже запрашивает; точная семантика вкладок
+    не подтверждена);
+  - прогресс: GET /api/v1/acc/bookshelf/book/{id}/progress →
+    {progress_data:{cfi}, progress_percent, updated_at}; запись —
+    PUT /api/v1/acc/bookshelf/progress, тело {book_id,
+    progress_data:{cfi}, progress_percent}, 200 с ПУСТЫМ телом;
+    percent — доля 0..1 (1 = дочитана; сайт шлёт так на финальной
+    странице), cfi — «файл_главы.html!/2/4/2/2» (EPUB CFI относительно
+    файла главы).
+
 Использование — только со своим аккаунтом, для личных нужд. Транспорт
 инъецируется (opts.https) — смок-тест гоняет клиент без сети.
 ]]
@@ -41,6 +56,9 @@ end
 local M = {
     SITE = "https://books.wildberries.ru",
     GATEWAY = "https://books.wildberries.ru/api/wb-api",
+    -- site-API: личный контур (прогресс, «Мои книги») — браузер зовёт
+    -- /api/…, а не шлюз /api/wb-api/… (HAR окна /my-books 2026-12-20)
+    SITE_API = "https://books.wildberries.ru/api",
     -- Ридер-контур (HAR сессии чтения 2026-12-20): публикация книги
     -- отдаётся файлами через POST {"path": …} НА САЙТОВЫЙ эндпоинт
     -- /api/v2/content/book — НЕ через шлюз /api/wb-api и не через
@@ -187,7 +205,10 @@ local function antibot_guard(result)
     return result.error or ("HTTP " .. tostring(result.status))
 end
 
-function M:getJSON(path, pairs_list)
+-- query-строка из пар {имя, значение} (nil-значения пропускаются) —
+-- общая для шлюза и site-API; повторяющиеся имена (ids, types) — списком
+-- пар, НЕ через запятую
+local function query_url(base, pairs_list)
     local parts = {}
     for _, pair in ipairs(pairs_list or {}) do
         if pair[2] ~= nil then
@@ -195,18 +216,49 @@ function M:getJSON(path, pairs_list)
                 .. tostring(pair[2])
         end
     end
-    local url = self.GATEWAY .. path
-        .. (#parts > 0 and ("?" .. table.concat(parts, "&")) or "")
-    local result, body = self:performRequest({
-        url = url, headers = self:base_headers() })
-    if not result.ok then
-        return { ok = false, status = result.status, error = antibot_guard(result) }
-    end
+    return base .. (#parts > 0 and ("?" .. table.concat(parts, "&")) or "")
+end
+
+local function decode_json(self, body)
     local decoded, derr = self.json.decode(body)
     if decoded == nil then
         return { ok = false, error = "Некорректный ответ сервера: " .. tostring(derr) }
     end
     return { ok = true, data = decoded }
+end
+
+-- GET JSON по абсолютному URL (site-API). Шлюзовой getJSON ниже — тонкая
+-- обёртка над этим.
+function M:getJSONUrl(url, pairs_list)
+    local result, body = self:performRequest({
+        url = query_url(url, pairs_list), headers = self:base_headers() })
+    if not result.ok then
+        return { ok = false, status = result.status, error = antibot_guard(result) }
+    end
+    return decode_json(self, body)
+end
+
+function M:getJSON(path, pairs_list)
+    return self:getJSONUrl(self.GATEWAY .. path, pairs_list)
+end
+
+-- PUT JSON по абсолютному URL. Ответ 200 бывает ПУСТЫМ (сохранение
+-- прогресса отвечает 200 без тела) — decode только непустого тела.
+function M:putJSONUrl(url, body_table)
+    local body = self.json.encode(body_table)
+    local result, resp_body = self:performRequest({
+        url = url,
+        method = "PUT",
+        headers = self:base_headers({ ["Content-Type"] = "application/json" }),
+        body = body,
+    })
+    if not result.ok then
+        return { ok = false, status = result.status, error = antibot_guard(result) }
+    end
+    if resp_body == nil or resp_body == "" then
+        return { ok = true, data = nil }
+    end
+    return decode_json(self, resp_body)
 end
 
 function M:postJSON(path, body_table)
@@ -221,11 +273,7 @@ function M:postJSON(path, body_table)
     if not result.ok then
         return { ok = false, status = result.status, error = antibot_guard(result) }
     end
-    local decoded, derr = self.json.decode(resp_body)
-    if decoded == nil then
-        return { ok = false, error = "Некорректный ответ сервера: " .. tostring(derr) }
-    end
-    return { ok = true, data = decoded }
+    return decode_json(self, resp_body)
 end
 
 -- POST CONTENT_ENDPOINT {"path": …} — СЫРОЙ ответ: тело бывает не только
@@ -323,12 +371,63 @@ function M:book_meta(book_id)
     return { ok = true, data = resp.data.data or {} }
 end
 
--- GET /v2/catalog/book/my?platform_type&offset — нужны JWT-куки
--- (wbid-sdk-access-token); каталог работает и без них.
-function M:my_books(offset)
-    return self:getJSON("/v2/catalog/book/my",
-        { { "platform_type", self.PLATFORM_WEB },
-          { "offset", tonumber(offset) or 0 } })
+-- «Мои книги» — SITE-API, как окно /my-books сайта (HAR 2026-12-20):
+-- GET /api/v2/catalog/book/my?book_type=book&category=0&limit=60
+-- &sort_dir=2&sort_val=2&offset=0 → {total_objects, total_books,
+-- total_audiobooks, counts_by_category, books[]}. Карточки books[] несут
+-- files.parsed — путь полной публикации. Нужны JWT-куки
+-- (wbid-sdk-access-token). Gateway-вариант /api/wb-api/v2/catalog/book/my
+-- из исследования заменён: окно сайта ходит в site-API.
+function M:my_books(o)
+    o = o or {}
+    return self:getJSONUrl(self.SITE_API .. "/v2/catalog/book/my", {
+        { "book_type", o.book_type or "book" },
+        { "category", tonumber(o.category) or 0 },   -- 0 = все; 1..4 — вкладки окна
+        { "limit", tonumber(o.limit) or 60 },
+        { "sort_dir", tonumber(o.sort_dir) or 2 },
+        { "sort_val", tonumber(o.sort_val) or 2 },
+        { "offset", tonumber(o.offset) or 0 },
+    })
+end
+
+-- ------------------------------------------------------------------
+-- Прогресс чтения (site-API, не шлюз; HAR v2/v3 2026-12-20)
+-- ------------------------------------------------------------------
+
+-- GET /api/v1/acc/bookshelf/book/{id}/progress → {progress_data:{cfi},
+-- progress_percent (доля 0..1, 1 = дочитана), updated_at}.
+function M:get_progress(book_id)
+    return self:getJSONUrl(self.SITE_API
+        .. "/v1/acc/bookshelf/book/" .. tostring(book_id or "")
+        .. "/progress", {})
+end
+
+-- GET /api/v1/acc/bookshelf/book/{id} → {entries[]{bookshelf_category,
+-- bookshelf_name, book_id}} — полки книги («Буду читать»/«Читаю»).
+function M:bookshelf_book(book_id)
+    return self:getJSONUrl(self.SITE_API
+        .. "/v1/acc/bookshelf/book/" .. tostring(book_id or ""), {})
+end
+
+-- PUT /api/v1/acc/bookshelf/progress, тело {book_id, progress_data:{cfi},
+-- progress_percent} — 200 с ПУСТЫМ телом. percent — доля 0..1
+-- (1 = дочитана — так сайт помечает финальную страницу), cfi — EPUB CFI
+-- относительно файла главы («cXXXX.html!/2/4/2/2»; сайт шлёт и элементные
+-- уточнения «!/2/4/2/206[elemId]:1» — мы пишем старт главы).
+function M:save_progress(book_id, cfi, percent)
+    percent = tonumber(percent)
+    if not percent or percent < 0 or percent > 1 then
+        return { ok = false, error = "progress_percent — доля 0..1" }
+    end
+    cfi = tostring(cfi or "")
+    if cfi == "" or cfi:find("%.html!") == nil then
+        return { ok = false, error = "cfi — «файл_главы.html!/путь»" }
+    end
+    return self:putJSONUrl(self.SITE_API .. "/v1/acc/bookshelf/progress", {
+        book_id = tostring(book_id or ""),
+        progress_data = { cfi = cfi },
+        progress_percent = percent,
+    })
 end
 
 -- Маркеры карточек (Бесплатно/Новинка/...): data[]{id, text, bg_color}.

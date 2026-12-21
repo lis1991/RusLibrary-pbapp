@@ -2208,6 +2208,78 @@ check("bs: WB обложка — шард с ведущим нулём",
     bs_wb:cover_url("id1", 1):find("books-basket-01", 1, true) ~= nil,
     bs_wb:cover_url("id1", 1))
 
+-- WB прогресс + «Мои книги» (site-API, HAR v2/v3 2026-12-20):
+-- GET …/progress отдаёт {progress_data:{cfi}, progress_percent,
+-- updated_at}; PUT …/progress — 200 с ПУСТЫМ телом; «Мои книги» —
+-- /api/v2/catalog/book/my с book_type/category/limit/sort/offset.
+local bs_wb_put_body, bs_wb_put_url, bs_wb_my_url
+mock_routes[#mock_routes + 1] = {
+    pattern = "books%.wildberries%.ru/api/v1/acc/bookshelf/book/id1/progress$",
+    response = function(url)
+        return 200, {},
+            '{"progress_data":{"cfi":"c6NQB5TXKMIM.html!'
+            .. '/2/4/2/206[IRkx1Rw4s8]:1"},"progress_percent":0.0336917136,'
+            .. '"updated_at":"2026-12-20T21:07:24.918914+03:00"}'
+    end,
+}
+mock_routes[#mock_routes + 1] = {
+    pattern = "books%.wildberries%.ru/api/v1/acc/bookshelf/progress$",
+    response = function(url, method, headers, body)
+        bs_wb_put_url, bs_wb_put_body = url, body
+        return 200, {}, ""
+    end,
+}
+mock_routes[#mock_routes + 1] = {
+    pattern = "books%.wildberries%.ru/api/v2/catalog/book/my",
+    response = function(url)
+        bs_wb_my_url = url
+        return 200, {},
+            '{"total_objects":1,"total_books":1,"total_audiobooks":0,'
+            .. '"counts_by_category":{"0":1,"3":1},"books":[{"id":"id1",'
+            .. '"name":"Дюна","type":"book","acquisition_model":"mix",'
+            .. '"authors":[{"name":"Герберт"}],"categories":[3],'
+            .. '"files":{"full":"vol5/book/id1/978.epub",'
+            .. '"parsed":"vol5/book/id1/content.json"},'
+            .. '"meta":{"sample":{"path":"vol5/book/id1/sample/content.json"}}}]}'
+    end,
+}
+local bs_prog = bs_wb:get_progress("id1")
+check("bs: WB get_progress — cfi, доля, штамп",
+    bs_prog.ok and bs_prog.data.progress_percent == 0.0336917136
+        and bs_prog.data.progress_data.cfi
+            :find("c6NQB5TXKMIM%.html!", 1, false) ~= nil
+        and bs_prog.data.updated_at ~= nil,
+    bs_prog.error or "?")
+local bs_bad_percent = bs_wb:save_progress("id1", "c1.html!/2/4/2/2", 1.5)
+local bs_bad_cfi = bs_wb:save_progress("id1", "нет-cfi", 1)
+check("bs: WB save_progress — валидация (percent вне 0..1, нет cfi)",
+    bs_bad_percent and not bs_bad_percent.ok
+        and bs_bad_cfi and not bs_bad_cfi.ok,
+    tostring(bs_bad_percent and bs_bad_percent.error) .. "/"
+        .. tostring(bs_bad_cfi and bs_bad_cfi.error))
+local bs_saved = bs_wb:save_progress("id1", "c1.html!/2/4/2/2", 1)
+check("bs: WB save_progress — PUT 200 с пустым телом → ok",
+    bs_saved.ok and bs_saved.data == nil, bs_saved.error or "?")
+local bs_put_decoded = jsoncBS.decode(bs_wb_put_body or "")
+check("bs: WB save_progress — тело {book_id, progress_data, percent}",
+    bs_put_decoded and bs_put_decoded.book_id == "id1"
+        and bs_put_decoded.progress_data.cfi == "c1.html!/2/4/2/2"
+        and bs_put_decoded.progress_percent == 1
+        and bs_wb_put_url:find("/api/v1/acc/bookshelf/progress$", 1, false)
+            ~= nil,
+    bs_wb_put_body or "?")
+local bs_my = bs_wb:my_books{}
+check("bs: WB my_books — site-API, books[] с files.parsed",
+    bs_my.ok and bs_my.data.total_books == 1
+        and bs_my.data.books[1].files.parsed == "vol5/book/id1/content.json"
+        and bs_my.data.books[1].categories[1] == 3,
+    bs_my.error or "?")
+check("bs: WB my_books — параметры окна /my-books",
+    bs_wb_my_url ~= nil and bs_wb_my_url
+        :find("book_type=book&category=0&limit=60"
+            .. "&sort_dir=2&sort_val=2&offset=0", 1, false) ~= nil,
+    bs_wb_my_url or "?")
+
 -- GraphQL: неизвестная мобильная операция — понятная ошибка
 local YBGraphQLBS = require("YandexBooksGraphQL")
 local YBClientBS = require("YandexBooksClient")

@@ -1,7 +1,8 @@
 --[[
 WBBooksMenu.lua — модуль «WB Книги» Rus.Library: поиск, витрины каталога,
-«Мои книги», скачивание книг в EPUB (wb-api шлюз + ридер-контур,
-см. WBBooksClient.lua / WBBooksContent.lua и BOOK_SERVICES_API.md).
+«Мои книги», скачивание книг в EPUB, прогресс чтения WB
+(wb-api шлюз + site-API + ридер-контур, см. WBBooksClient.lua /
+WBBooksContent.lua и BOOK_SERVICES_API.md).
 
 Особенности сервиса, отражённые в экранах:
   - каталог требует cookies-файл из браузера (антибот WBaaS); при 498
@@ -14,7 +15,14 @@ WBBooksMenu.lua — модуль «WB Книги» Rus.Library: поиск, ви
   - скачивание (HAR сессии чтения 2026-12-20): публикация собирается
     в EPUB из файлов контент-эндпоинта (WBBooksContent.download_book);
     путь публикации — из карточки (files.parsed, иначе из sample-пути);
-    фрагмент (проба) скачивается отдельно.
+    фрагмент (проба) скачивается отдельно. Листание сайта до конца
+    дергает те же файлы глав по одному (лениво), финальный файл в spine
+    называется end — отдельного «списка страниц» нет;
+  - «Мои книги» и прогресс — site-API (как окно /my-books сайта,
+    HAR v3 2026-12-20): список — GET /api/v2/catalog/book/my (карточки
+    несут files.parsed — полная публикация качается без вывода из
+    sample-пути); прогресс — GET/PUT /api/v1/acc/bookshelf/… (доля 0..1,
+    1 = дочитана; cfi — файл главы + путь).
 ]]
 local UIM = require("koshim.uimanager")
 local Menu = require("koshim.menu")
@@ -30,12 +38,13 @@ local CenterContainer = require("koshim.container").centercontainer
 
 local WBBooksClient = require("WBBooksClient")
 local WBBooksContent = require("WBBooksContent")
+local ybopf = require("yb_opf")
 local Vault = require("cookievault")
 local CookieImport = require("cookieimport")
 
 local ATUtils_ok, ATUtils = pcall(require, "ATUtils")
 
-local M = { VERSION = "1.1.0" }
+local M = { VERSION = "1.2.0" }
 
 -- ------------------------------------------------------------------
 -- Настройки и клиент
@@ -306,6 +315,41 @@ local function book_row(book)
     }
 end
 
+-- ------------------------------------------------------------------
+-- Прогресс WB (site-API; доля 0..1, 1 = дочитана — HAR v2/v3 2026-12-20)
+-- ------------------------------------------------------------------
+
+-- Человекочитаемый статус: «Прочитана» / «Читаю N%» / «Не начата»;
+-- nil — прогресса нет (сервис не ответил или позиции не знает).
+local function progress_label(percent)
+    percent = tonumber(percent)
+    if not percent then return nil end
+    if percent >= 1 then return "Прочитана" end
+    if percent > 0 then
+        return string.format("Читаю %d%%", math.floor(percent * 100 + 0.5))
+    end
+    return "Не начата"
+end
+
+-- Бейдж в строку списка: статус WB через « · » к существующим бейджам.
+local function append_badge(badges, tag)
+    if not tag then return badges end
+    return badges and (badges .. " · " .. tag) or tag
+end
+
+-- GET прогресса одной книги → (label, percent, updated_at, cfi);
+-- всё nil, если сервиса ответ без позиции (книга не в библиотеке).
+local function fetch_progress(client, book_id)
+    local resp = client:get_progress(book_id)
+    if not resp.ok or type(resp.data) ~= "table" then return nil end
+    local percent = tonumber(resp.data.progress_percent)
+    if not percent then return nil end
+    local pd = type(resp.data.progress_data) == "table"
+        and resp.data.progress_data or {}
+    return progress_label(percent), percent,
+        tostring(resp.data.updated_at or ""), tostring(pd.cfi or "")
+end
+
 local function show_books(title, books, on_pick, extras)
     local items = {}
     for _, book in ipairs(books or {}) do
@@ -416,6 +460,83 @@ local function book_card(s, client, book)
             card_download(s, client, book, true)
         end,
     }
+
+    -- прогресс WB: GET site-API (для книг «Мои книги» у сервиса есть
+    -- позиция; для остальных — честное «позиции нет»)
+    items[#items + 1] = {
+        text = "Прогресс чтения (WB)…",
+        callback = function()
+            show_info("Загружаем прогресс…")
+            local label, _percent, updated, cfi =
+                fetch_progress(client, book.id)
+            if not label then
+                show_info("Прогресс WB не получен: у сервиса нет позиции "
+                    .. "для этой книги (или она не в «Моих книгах» "
+                    .. "аккаунта).", 12)
+                return
+            end
+            show_info(string.format(
+                "Прогресс WB: %s\nОбновлён: %s\nПозиция: %s",
+                label,
+                updated ~= "" and updated or "неизвестно",
+                cfi ~= "" and cfi or "—"), 14)
+        end,
+    }
+
+    -- «дочитана»: тот же PUT, что у сайта на финальной странице —
+    -- percent=1, cfi последнего файла spine. Cfi — СТАРТ главы
+    -- («файл.html!/2/4/2/2»): элементный хвост сайта
+    -- («/2/4/2/2[elemId]:1») без рендера не вычислить; приём пути без
+    -- [elemId] HAR-ом НЕ подтверждён (у сайта всегда с [elemId]) —
+    -- при отказе сервиса пользователь увидит сообщение. Манифест —
+    -- по пути публикации карточки.
+    items[#items + 1] = {
+        text = "Отметить прочитанной (прогресс 100%)…",
+        callback = function()
+            show_info("Ищем путь публикации…")
+            local content_path = WBBooksContent.content_path_from_card(book)
+            if not content_path then
+                show_info("Нужна карточка с files.parsed/sample — пункт "
+                    .. "работает для книг из «Моих книг».", 12)
+                return
+            end
+            local r = client:postContent(content_path)
+            if not r.ok then
+                show_info("Манифест не получен:\n" .. tostring(r.error), 12)
+                return
+            end
+            local manifest, merr =
+                WBBooksContent.parse_manifest(r.body, client.json)
+            if not manifest then
+                show_info("Манифест не разобран:\n" .. tostring(merr), 12)
+                return
+            end
+            local opf = ybopf.parse(manifest.opf_xml)
+            if #opf.spine == 0 then
+                show_info("Spine пустой — финальную главу не найти.", 12)
+                return
+            end
+            local last_file = opf.spine[#opf.spine]:match("^(.-)#")
+                or opf.spine[#opf.spine]
+            local cfi = last_file .. "!/2/4/2/2"
+            UIM:show(ConfirmBox:new{
+                text = "Отправить в WB прогресс 100% («дочитана»)?\n"
+                    .. "Позиция: " .. cfi,
+                ok_text = "Отправить",
+                cancel_text = "Отмена",
+                ok_callback = function()
+                    show_info("Отправляем прогресс…")
+                    local save = client:save_progress(book.id, cfi, 1)
+                    if save.ok then
+                        show_info("Готово: в WB отмечено «Прочитана».", 10)
+                    else
+                        show_info("Не отправилось:\n" .. tostring(save.error), 12)
+                    end
+                end,
+            })
+        end,
+    }
+
     items[#items + 1] = {
         text_block = "Чтение и покупка — на сайте books.wildberries.ru; "
             .. "файл собирается из публикации ридера и открывается "
@@ -534,39 +655,46 @@ function M.showcase_flow(s, client)
     show_items("WB Книги — страницы каталога", items, { back = true })
 end
 
--- «Мои книги» — нужны JWT-куки (wbid-sdk-access-token); ответ разбираем
--- аккуратно: у сервиса списки могут прийти в books/audiobooks/items.
+-- «Мои книги» — site-API (как окно /my-books сайта; HAR v3 2026-12-20):
+-- GET /api/v2/catalog/book/my?book_type=book&category=0&limit=60&…
+-- → {total_objects, total_books, total_audiobooks, counts_by_category,
+-- books[]}. Нужны JWT-куки (wbid-sdk-access-token). Прогресс каждой
+-- книги — отдельный GET /api/v1/acc/bookshelf/book/{id}/progress
+-- (библиотека личная, страниц немного); в строку — статус «Читаю N%» /
+-- «Прочитана». Карточки books[] несут files.parsed — «Скачать книгу»
+-- в карточке качает полную публикацию без вывода пути из sample.
 function M.my_books_flow(s, client)
     show_info("Загружаем «Мои книги»…")
-    local resp = client:my_books(0)
+    local resp = client:my_books{ category = 0, limit = 60, offset = 0 }
     if not resp.ok then
         show_info("«Мои книги» не получены:\n" .. tostring(resp.error), 12)
         return
     end
-    local d = resp.data
-    local lists = {}
-    for _, key in ipairs({ "books", "audiobooks", "items", "data" }) do
-        if type(d[key]) == "table" and #d[key] > 0 then
-            lists[#lists + 1] = { key = key, items = d[key] }
-        end
-    end
-    if #lists == 0 then
-        show_info("Список пуст (или сервис отдал только счётчики: книг "
-            .. tostring(d.total_books or "?") .. ", аудио "
-            .. tostring(d.total_audiobooks or "?") .. ").", 12)
+    local d = resp.data or {}
+    local books = type(d.books) == "table" and d.books or {}
+    if #books == 0 then
+        show_info(string.format(
+            "Список пуст (счётчики: книг %s, аудио %s).",
+            tostring(d.total_books or "?"),
+            tostring(d.total_audiobooks or "?")), 12)
         return
     end
     local items = {}
-    for _, list in ipairs(lists) do
-        for _, book in ipairs(list.items) do
-            if type(book) == "table" and (book.name or book.id) then
-                local row = book_row(book)
-                items[#items + 1] = {
-                    text = row.text,
-                    card = { author = row.subtitle, badges = row.info },
-                    callback = function() book_card(s, client, book) end,
-                }
+    for _, book in ipairs(books) do
+        if type(book) == "table" and (book.name or book.id) then
+            local row = book_row(book)
+            local badges = row.info
+            -- статус чтения: по одному GET на книгу (ошибка одной —
+            -- не фатальна, бейджа просто не будет)
+            if book.id then
+                local label = fetch_progress(client, book.id)
+                if label then badges = append_badge(badges, label) end
             end
+            items[#items + 1] = {
+                text = row.text,
+                card = { author = row.subtitle, badges = badges },
+                callback = function() book_card(s, client, book) end,
+            }
         end
     end
     show_items("Мои книги WB", items, { back = true })
