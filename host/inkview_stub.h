@@ -116,6 +116,7 @@ void CloseFont(ifont *f);
 void SetFont(const ifont *font, int color);
 char *DrawTextRect(int x, int y, int w, int h, const char *s, int flags);
 int TextRectHeight(int width, const char *s, int flags);
+int StringWidth(const char *s);
 void FullUpdate();
 void FullUpdateHQ();
 void PartialUpdate(int x, int y, int w, int h);

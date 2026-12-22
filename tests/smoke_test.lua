@@ -243,6 +243,15 @@ mock_host = {
             { x = x, y = y, w = w, h = h, text = tostring(text) }
     end,
     text_height = function() return 24 end,
+    -- «текущая мера шрифта» для est_title_lines (koshim/menu.lua): 14 px
+    -- на UTF-8-СИМВОЛ (StringWidth меряет глифы, не байты — кириллица
+    -- не должна стоить вдвое дороже латиницы) — как у FreeSansFull при
+    -- font_height 24
+    text_width = function(s)
+        s = tostring(s)
+        local _, cont = s:gsub("[\128-\191]", "")
+        return (#s - cont) * 14
+    end,
     update = function(mode) update_log[#update_log + 1] = mode or "full" end,
     update_done = function() end,
     hourglass = function() end,
@@ -1145,7 +1154,11 @@ local function author_y_for(title)
 end
 local line_h25 = mock_host.font_height()
 local y_short25 = author_y_for("Короткий")
-local y_long25 = author_y_for(string.rep("Очень длинное название книги ", 6))
+-- 74 символа: две строки по точной мере (text_width мока — 14 px/символ,
+-- строка вмещает 40), автор на второй строке; прежний титул в 180 символов
+-- после точной меры не оставлял автору места вовсе (теперь guard его
+-- честно прячет) — тесту нужен случай «влезает ровно в две строки»
+local y_long25 = author_y_for(string.rep("Очень длинное название ", 3) .. "конец")
 check("cards: п.7 — короткое название: автор поджат вверх ровно на строку",
     y_short25 ~= nil and y_long25 ~= nil
         and (y_long25 - y_short25) == line_h25,
@@ -1170,6 +1183,66 @@ check("cards: простой вид — текст от левого поля, �
     x_nocover25 == ui25.MARGIN and x_cover25 ~= nil
         and x_cover25 > x_nocover25,
     tostring(x_nocover25) .. "/" .. tostring(x_cover25))
+-- ФИКС «наезжания текста» (окно скачанных книг, жалоба 2026-12-22):
+-- 1) статусы и card.lines больше НЕ на одной строке (раньше бейджи
+--    «завершена | читаю | куплено» рисовались ПОВЕРХ «глав: N» — курсор
+--    после бейджей не сдвигался, а lines есть только у скачанных);
+-- 2) нижняя строка: дата в левой половине, «±к зн.» в правой — боксы не
+--    перекрываются при любой длине;
+-- 3) строки, не влезающие до нижней полосы слотов, не рисуются вовсе.
+do
+for i = 1, #mock_state.draw_text_pos do mock_state.draw_text_pos[i] = nil end
+local mo25 = MenuSketch:new{ title = "Т", item_table = {
+    { text = "Понятная история", callback = function() end,
+      card = { author = "Кто-то ОченьДлиннофамильный",
+               badges = "онгоинг | читаю | цена: 149 руб.",
+               lines = { "глав: 812", "синх. 20.12.26" },
+               date = "20.12.26", downloaded = true, synced = true,
+               size_label = "+80,00к зн.", progress = 42 } },
+} }
+mo25:paint()
+local pos25 = {}
+local function where25(text)
+    for _, r in ipairs(mock_state.draw_text_pos) do
+        if r.text == text then return r end
+    end
+    return nil
+end
+local b25 = where25("онгоинг | читаю | цена: 149 руб.")
+local l125 = where25("глав: 812")
+local l225 = where25("синх. 20.12.26")
+local d25 = where25("20.12.26")
+local s25 = where25("+80,00к зн.")
+local bottom25 = mo25._blocks[1].y1 - line_h25 - 14 -- верх нижней полосы
+local seg25 = {}
+if b25 then seg25[#seg25 + 1] = "badges@" .. b25.y end
+if l125 then seg25[#seg25 + 1] = "lines1@" .. l125.y end
+if l225 then seg25[#seg25 + 1] = "lines2@" .. l225.y end
+check("cards: статусы и «глав/синх» — РАЗНЫЕ строки, ни одна не лезет в слоты",
+    b25 ~= nil and l125 ~= nil and b25.y ~= l125.y
+        and b25.y + line_h25 <= bottom25 and l125.y + line_h25 <= bottom25
+        and l225 == nil, -- «синх. …» после статусов и «глав» уже не влезает
+    table.concat(seg25, " ") .. " bottom=" .. tostring(bottom25))
+check("cards: дата и «±к зн.» — лево/право, боксы нижней строки без пересечений",
+    d25 ~= nil and s25 ~= nil and d25.x + d25.w <= s25.x,
+    tostring(d25 and d25.x + d25.w) .. "<=" .. tostring(s25 and s25.x))
+-- guard автора/статусов: на объёмном названии (мера даёт 3 строки) место
+-- кончается: не влезающие строки прячутся целиком, а не ложатся на слоты
+for i = 1, #mock_state.draw_text_pos do mock_state.draw_text_pos[i] = nil end
+local mt26 = MenuSketch:new{ title = "Т", item_table = {
+    { text = string.rep("Слово", 15), callback = function() end,
+      card = { author = "Автор", badges = "онгоинг",
+               lines = { "глав: 5", "синх. 01.02.26" }, downloaded = true } },
+} }
+mt26:paint()
+local a26, badge26 = where25("Автор"), where25("онгоинг")
+local bottom26 = mt26._blocks[1].y1 - line_h25 - 14
+local fits26 = function(r) return r ~= nil and r.y + line_h25 <= bottom26 end
+check("cards: guard — не влезающие автор/статусы прячутся, не наезжают на слоты",
+    fits26(a26) and (badge26 == nil or fits26(badge26)),
+    tostring(a26 and a26.y) .. "/" .. tostring(badge26 and badge26.y)
+        .. " bottom=" .. tostring(bottom26))
+end -- do (фикс наездов)
 end -- do (e3)
 
 -- e) main.lua: книга в списках (цикл/подборка/автор) = общая карточка

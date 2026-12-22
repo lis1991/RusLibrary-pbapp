@@ -342,6 +342,21 @@ static int l_text_height(lua_State *L)
     lua_pushinteger(L, TextRectHeight(w, s, flags));
     return 1;
 }
+/* host.text_width(text) -> int — ширина строки текущим шрифтом (px).
+ * Точная мера для вёрстки карточек: koshim/menu.lua имитирует перенос
+ * названия по словам (DrawTextRect переносит по словам), и оценка
+ * «влезет ли название в одну строку» по средней ширине глифа ошибалась
+ * на ЗАГЛАВНЫХ (буква капса до 0.73 высоты строки против 0.58 в оценке —
+ * вторая строка названия ложилась на автора). StringWidth считает по
+ * АКТИВНОМУ шрифту прошивки — активируем наш. */
+static int l_text_width(lua_State *L)
+{
+    const char *s = luaL_checkstring(L, 1);
+    if (!G_font) return luaL_error(L, "host.text_width: шрифт не задан (set_font)");
+    SetFont(G_font, 0x000000);
+    lua_pushinteger(L, StringWidth(s));
+    return 1;
+}
 
 /* host.draw_image_data(data, x, y, w, h, gen) -> boolean — обложки
  * вида-карточек. Память держим ТОЛЬКО за тем, что на экране (требование
@@ -1290,6 +1305,7 @@ static int handler(int type, int par1, int par2)
                     { "font_height",   l_font_height },
                     { "draw_text",     l_draw_text },
                     { "text_height",   l_text_height },
+                    { "text_width",    l_text_width },
                     { "draw_image_data", l_draw_image_data },
                     { "webp_to_png",     l_webp_to_png },
                     { "update",        l_update },

@@ -197,11 +197,36 @@ local function utf8_chars(s)
 end
 
 -- Оценка числа строк названия (п.7 ТЗ: короткое название — автор поджат
--- вверх). Ошибаемся СТРОГО в сторону двух строк: средняя ширина глифа взята
--- с запасом (0.58 высоты шрифта), и «влезет в одну» засчитывается только при
--- явном запасе — переоценка в одну строку наехала бы автором на название.
+-- вверх). Ошибаемся СТРОГО в сторону большего числа строк. На устройстве
+-- ширина измеряется НАСТОЯЩИМ шрифтом (host.text_width -> inkview
+-- StringWidth) с имитацией переноса по словам — как рисует DrawTextRect.
+-- Без биндинга (тесты/старые хосты) — оценка по средней ширине глифа:
+-- 0.62 высоты шрифта. Прежние 0.58 недосчитывали строку у названий
+-- КАПСОМ (буква капса в среднем до 0.73 высоты: замер FreeSansFull),
+-- вторая строка названия ложилась прямо на автора — «наезжание текста»
+-- в окне скачанных книг.
 local function est_title_lines(title, width, line_h)
-    local per_line = math.max(1, math.floor(width / (line_h * 0.58)))
+    local measure = host.text_width
+    if type(measure) == "function" then
+        local lines, cur = 1, 0
+        local space = tonumber(measure(" ")) or 0
+        for word in tostring(title or ""):gmatch("%S+") do
+            local w = tonumber(measure(word)) or 0
+            if cur > 0 and cur + space + w > width then
+                lines = lines + 1
+                cur = w
+            else
+                cur = (cur > 0) and (cur + space + w) or w
+            end
+            -- слово шире строки: DrawTextRect порежет его на несколько
+            while cur > width and cur > 0 do
+                lines = lines + 1
+                cur = cur - width
+            end
+        end
+        return lines
+    end
+    local per_line = math.max(1, math.floor(width / (line_h * 0.62)))
     if utf8_chars(title) <= per_line then return 1 end
     return 2
 end
@@ -260,16 +285,22 @@ local function paint_card(item, b, line_h, gen)
     host.draw_text(tx, ly, tw, line_h * title_lines, tostring(item.text or ""),
         ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.BLACK)
     ly = ly + line_h * title_lines + 1
-    if card.author and card.author ~= "" then
+    if card.author and card.author ~= "" and ly + line_h <= bottom_y then
         host.draw_text(tx, ly, tw, line_h, tostring(card.author),
             ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.DARK)
         ly = ly + line_h + 1
     end
     -- словесные статусы одной строкой через «|» (п.9): завершение | полка |
-    -- финансовый индикатор (строку собирает модуль в card.badges)
+    -- финансовый индикатор (строку собирает модуль в card.badges).
+    -- ФИКС «наезжания текста» (окно скачанных книг): после статусов курсор
+    -- ОБЯЗАН сдвинуться вниз — раньше card.lines («глав: N», «синх. …»)
+    -- рисовались НА ТОЙ ЖЕ строке, что и статусы: и то и другое есть только
+    -- у скачанных книг, поэтому наезд был виден именно там. Если строка не
+    -- влезает до нижней полосы — не рисуем вовсе (не лезем на слоты).
     if card.badges and card.badges ~= "" and ly + line_h <= bottom_y then
         host.draw_text(tx, ly, tw, line_h, tostring(card.badges),
             ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.GRAY)
+        ly = ly + line_h + 1
     end
     for _, text in ipairs(card.lines or {}) do
         if ly + line_h > bottom_y then break end
@@ -301,13 +332,19 @@ local function paint_card(item, b, line_h, gen)
         placeholder(mx)
     end
     mx = mx + slot + 8
+    -- дата — в ЛЕВОЙ половине текстовой зоны, разница объёма — в ПРАВОЙ:
+    -- раньше оба бокса накрывали всю ширину, и длинная дата глифами
+    -- заходила под «+80,00к зн.» (наезд в нижней строке скачанных книг).
+    -- Коробки соприкасаются, но не перекрываются: DrawTextRect режет
+    -- по своей ширине — тексты физически не могут лечь друг на друга.
+    local mid_x = tx + math.floor(tw * 0.5)
     if card.date and card.date ~= "" then
-        host.draw_text(mx, bottom_y, tx + tw - mx, line_h,
+        host.draw_text(mx, bottom_y, math.max(1, mid_x - mx - 4), line_h,
             tostring(card.date), ui.ALIGN_LEFT + ui.VALIGN_BOTTOM, ui.GRAY)
     end
     if card.size_label and card.size_label ~= "" then
-        host.draw_text(tx + tw * 0.5, bottom_y, tx + tw - (tx + tw * 0.5),
-            line_h, tostring(card.size_label),
+        host.draw_text(mid_x, bottom_y, math.max(1, tx + tw - mid_x), line_h,
+            tostring(card.size_label),
             ui.ALIGN_LEFT + ui.VALIGN_BOTTOM, ui.DARK)
     end
     -- полоса прогресса чтения — 5 px, поднята на 4-5 px над кромкой (п.10)
