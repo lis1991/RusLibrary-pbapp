@@ -8,14 +8,17 @@ AuthorTodayClient.lua — HTTP-клиент Author.Today для плагина a
   - мобильный API https://api.author.today (Bearer-токен):
     /v1/account/login-by-password, /v1/account/current-user,
     /v1/account/user-library?page=&pageSize=, /v1/work/{id}/details,
-    /v1/account/refresh-token;
+    /v1/account/refresh-token, /v1/work/{id}/content,
+    /v1/work/{workId}/chapter/{chapterId}/text,
+    /v1/work/{workId}/chapter/many-texts?ids[0]=…&ids[1]=…;
   - обмен токена на веб-cookie: GET /account/login-cookie-by-token?token=...
 
 Поддерживаются три способа входа: логин+пароль (включая 2FA-код из письма),
 ручной ввод Bearer-токена и вход по cookie-файлу — выгрузка кук author.today
 из браузера (расширения «Get cookies.txt»/«EditThisCookie»). В cookie-режиме
-токен API не нужен: полки читаются со страниц /u/{login}/library (ATWebParse),
-userId для расшифровки — из app.init("profileLibrary", …), главы скачиваются
+полки читаются со страниц /u/{login}/library (ATWebParse), userId для
+расшифровки — из app.init("profileLibrary", …); тексты глав сначала пробуем
+мобильным API (ensureApiToken выпишет Bearer по кукам), при сбое —
 веб-эндпоинтами с кукой LoginCookie. Между запросами выдерживается пауза
 (request_delay, по умолчанию 0.8 c) — сервис ограничивает частоту обращений.
 ]]
@@ -804,10 +807,127 @@ end
 -- Главы
 -- ------------------------------------------------------------------
 
+-- Коды отказа мобильного API (ChapterTextBatchResult.code), при которых
+-- глава недоступна по правам (купить/войти/черновик). В отличие от сбоя
+-- сети повторять запрос или уходить в веб-фолбэк бессмысленно: права у
+-- веб-контура и мобильного API общие.
+local LOCKED_CODES = {
+    PurchaseRequired = true,
+    AuthorizationRequired = true,
+    AccessOnlyForFriends = true,
+    AccessOnlyForSubscribers = true,
+    ChapterIsDraft = true,
+    SalesSuspended = true,
+}
+
+-- Сообщение об отказе ChapterText/ChapterTextBatchResult. Код прав
+-- оформляется как ошибка «недоступна: …» — по этой подстроке цикл
+-- синхронизации (isLockedChapterError) относит главу к закрытым платным.
+local function chapterTextError(item, fallback)
+    local code = type(item) == "table" and item.code or nil
+    local message = type(item) == "table" and item.message or nil
+    if code and LOCKED_CODES[code] then
+        return "Глава недоступна: " .. (message or code)
+    end
+    if code then
+        return "Текст главы (API): " .. tostring(code)
+            .. (message and (": " .. tostring(message)) or "")
+    end
+    return fallback or "Текст главы недоступен (API)"
+end
+
 --[[
-Скачивает и расшифровывает главу. Возвращает { ok, html } — HTML-фрагмент главы.
+Текст главы мобильным API: GET /v1/work/{workId}/chapter/{chapterId}/text
+(Bearer). Ответ — ChapterText { id, title, text, … }: text — готовый
+HTML-фрагмент, расшифровка и веб-сессия не нужны (в отличие от веб-ридера).
+Возвращает тот же контракт, что fetchChapterWeb: { ok, html }. transport =
+true помечает сбои «права не при чём» (сеть, пустой текст) — по ним
+fetchChapter уходит в веб-фолбэк.
 ]]
-function AuthorTodayClient:fetchChapter(work_id, chapter_id, user_id)
+function AuthorTodayClient:getChapterTextV1(work_id, chapter_id)
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then
+        return { ok = false, transport = true,
+            error = prepared.error or "Нет Bearer-токена для API" }
+    end
+    local result, body = self:_fetchBody({
+        url = string.format("%s/v1/work/%s/chapter/%s/text",
+            self.API, tostring(work_id), tostring(chapter_id)),
+        headers = self:apiHeaders(),
+    })
+    if not result.ok then
+        -- код отказа приходит телом ответа (JSON-конверт {code, message})
+        local decoded = ATUtils.json.decode(body or "")
+        if type(decoded) == "table" and (decoded.code or decoded.message) then
+            return { ok = false, error = chapterTextError(decoded) }
+        end
+        return { ok = false, transport = true,
+            error = "Текст главы (API): HTTP " .. tostring(result.status) }
+    end
+    local item = ATUtils.json.decode(body or "")
+    if type(item) ~= "table" or type(item.text) ~= "string" or item.text == "" then
+        return { ok = false, transport = true,
+            error = chapterTextError(item, "Пустой текст главы (API)") }
+    end
+    return { ok = true, html = item.text, title = item.title }
+end
+
+--[[
+Тексты глав батчем: GET /v1/work/{workId}/chapter/many-texts?ids[0]=…
+(Bearer, формат ids[i] — как в проверенном meta-info). Ответ — массив
+ChapterTextBatchResult: у каждой главы свой isSuccessful/code, ошибка одной
+главы не валит остальные. Возвращает { ok, texts = { [id] = {ok, html} |
+{ok=false, error} } }; id — строкой, как ключи кеша глав.
+]]
+function AuthorTodayClient:getManyChapterTexts(work_id, chapter_ids)
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then
+        return { ok = false, error = prepared.error or "Нет Bearer-токена для API" }
+    end
+    local parts = {}
+    for index, id in ipairs(chapter_ids or {}) do
+        local number = tonumber(id)
+        if number then parts[#parts + 1] = "ids[" .. (index - 1) .. "]=" .. tostring(number) end
+    end
+    if #parts == 0 then return { ok = true, texts = {} } end
+    local result, body = self:_fetchBody({
+        url = string.format("%s/v1/work/%s/chapter/many-texts?%s",
+            self.API, tostring(work_id), table.concat(parts, "&")),
+        headers = self:apiHeaders(),
+    })
+    if not result.ok then
+        local decoded = ATUtils.json.decode(body or "")
+        if type(decoded) == "table" and (decoded.code or decoded.message) then
+            return { ok = false, error = chapterTextError(decoded) }
+        end
+        return { ok = false, error = "many-texts: HTTP " .. tostring(result.status) }
+    end
+    local decoded = ATUtils.json.decode(body or "")
+    if type(decoded) ~= "table" then
+        return { ok = false, error = "Некорректный ответ many-texts" }
+    end
+    local texts = {}
+    for _, item in ipairs(decoded) do
+        if type(item) == "table" and item.id ~= nil then
+            if item.isSuccessful and type(item.text) == "string" and item.text ~= "" then
+                texts[tostring(item.id)] = { ok = true, html = item.text, title = item.title }
+            else
+                texts[tostring(item.id)] = {
+                    ok = false,
+                    error = chapterTextError(item, "Пустой текст главы (API)"),
+                }
+            end
+        end
+    end
+    return { ok = true, texts = texts }
+end
+
+--[[
+Скачивает и расшифровывает главу веб-эндпоинтом. Возвращает { ok, html } —
+HTML-фрагмент главы. Резервный путь fetchChapter: работает по кукам
+веб-сессии, текст приходит зашифрованным (reader-secret + userId).
+]]
+function AuthorTodayClient:fetchChapterWeb(work_id, chapter_id, user_id)
     local url = string.format("%s/reader/%s/chapter?id=%s&_=%d",
         self.WEB, tostring(work_id), tostring(chapter_id), os.time() * 1000)
     local result, body = self:_fetchBody({
@@ -847,6 +967,23 @@ function AuthorTodayClient:fetchChapter(work_id, chapter_id, user_id)
         return { ok = false, error = "Ошибка расшифровки главы: " .. tostring(html) }
     end
     return { ok = true, html = html }
+end
+
+--[[
+Глава для читалки: сначала мобильный API (готовый HTML без расшифровки,
+работает и в cookie-режиме — ensureApiToken выпишет Bearer по кукам), при
+сбое транспорта/пустом тексте — веб-эндпоинт с расшифровкой. Отказ по
+правам («недоступна: …») не дублируем веб-запросом: права у контуров общие.
+]]
+function AuthorTodayClient:fetchChapter(work_id, chapter_id, user_id)
+    local via_api = self:getChapterTextV1(work_id, chapter_id)
+    if via_api.ok then
+        return via_api
+    end
+    if not via_api.transport then
+        return via_api
+    end
+    return self:fetchChapterWeb(work_id, chapter_id, user_id)
 end
 
 --[[
@@ -1016,6 +1153,26 @@ function AuthorTodayClient:getWorkDetails(work_id)
         return { ok = false, error = result.error or "Не удалось получить данные книги" }
     end
     return { ok = true, details = result.data }
+end
+
+--[[
+Оглавление книги: GET /v1/work/{id}/content — массив ChapterInfo (id, title,
+sortOrder, textLength, isAvailable, даты). Дешевле /details (без аннотации,
+тегов и рекомендаций) и не зависит от вёрстки веб-страницы: фолбэк списка
+глав, когда /details недоступен.
+]]
+function AuthorTodayClient:getWorkContent(work_id)
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then return prepared end
+    local result = self:getJSON(string.format("%s/v1/work/%s/content",
+        self.API, tostring(work_id)), self:apiHeaders())
+    if not result.ok then
+        return { ok = false, error = result.error or "Не удалось получить оглавление" }
+    end
+    if type(result.data) ~= "table" then
+        return { ok = false, error = "Некорректный ответ оглавления" }
+    end
+    return { ok = true, chapters = result.data }
 end
 
 -- ------------------------------------------------------------------

@@ -153,6 +153,8 @@ end
 
 local INTRO_PARAGRAPH_MAX = 600 -- длиннее — абзац рвётся по предложениям
 
+local MANY_TEXTS_BATCH = 50 -- глав за запрос many-texts (ToManyIds — сервер режет длинные списки)
+
 local function splitIntroParagraphs(text)
     local paragraphs = {}
     -- абзацы: по пустой строке; одиночные \n внутри сохраняются
@@ -4442,25 +4444,44 @@ function AuthorToday:syncOneWork(lib_work, stats)
         chapters_remote = details.chapters or {}
     else
         err = details_result.error
-        local page = Client:fetchReaderPage(work_id)
-        if not page.ok then
-            return false, err or page.error
+        -- фолбэк двумя ступенями: сначала оглавление мобильным API
+        -- (/content, массив ChapterInfo — дешевле страницы ридера и не
+        -- зависит от вёрстки), метаданные подставляем из записи библиотеки;
+        -- если и его нет — страница ридера, как раньше
+        local content = (not Storage:read("web_mode"))
+            and Client:getWorkContent(work_id) or nil
+        if content and content.ok and #content.chapters > 0 then
+            details = {
+                id = tonumber(work_id) or work_id,
+                title = lib_work.title,
+                authorFIO = lib_work.authorFIO,
+                coverUrl = lib_work.coverUrl,
+                annotation = lib_work.annotation,
+                tags = {},
+            }
+            chapters_remote = content.chapters
+            details.chapters = chapters_remote
+        else
+            local page = Client:fetchReaderPage(work_id)
+            if not page.ok then
+                return false, err or page.error
+            end
+            local parsed = ATUtils.parseReaderIndex(page.html)
+            if not parsed or not parsed.chapters then
+                return false, err or "Не удалось получить список глав"
+            end
+            details = {
+                id = parsed.workId or work_id,
+                title = parsed.workTitle or lib_work.title,
+                authorFIO = parsed.authorName or lib_work.authorFIO,
+                workForm = parsed.workForm,
+                coverUrl = lib_work.coverUrl,
+                annotation = lib_work.annotation,
+                tags = {},
+            }
+            chapters_remote = parsed.chapters
+            details.chapters = chapters_remote
         end
-        local parsed = ATUtils.parseReaderIndex(page.html)
-        if not parsed or not parsed.chapters then
-            return false, err or "Не удалось получить список глав"
-        end
-        details = {
-            id = parsed.workId or work_id,
-            title = parsed.workTitle or lib_work.title,
-            authorFIO = parsed.authorName or lib_work.authorFIO,
-            workForm = parsed.workForm,
-            coverUrl = lib_work.coverUrl,
-            annotation = lib_work.annotation,
-            tags = {},
-        }
-        chapters_remote = parsed.chapters
-        details.chapters = chapters_remote
     end
 
     -- per-book настройки с глобальным фолбэком (нужны и для проверки пропуска)
@@ -4742,9 +4763,33 @@ function AuthorToday:syncOneWork(lib_work, stats)
     local locked_found = 0
     -- одноразовая за синхронизацию диагностика сессии при отказе на главу
     local session_checked, session_error = false, nil
+    -- батч-предзагрузка текстов мобильным API (many-texts, до
+    -- MANY_TEXTS_BATCH глав за запрос): ошибка одной главы в ответе не
+    -- валит остальные; недостающие и упавшие докачиваются по одной —
+    -- fetchChapter сам уходит на веб-фолбэк при сбое API
+    local prefetched = {}
+    if not Storage:read("web_mode") and #to_fetch > 1 then
+        for start = 1, #to_fetch, MANY_TEXTS_BATCH do
+            local batch = {}
+            for j = start, math.min(start + MANY_TEXTS_BATCH - 1, #to_fetch) do
+                batch[#batch + 1] = to_fetch[j].id
+            end
+            Trapper:info(T(_("Author.Today: %1 — главы %2–%3 (API)"),
+                details.title or work_id, batch[1], batch[#batch]))
+            local batch_result = Client:getManyChapterTexts(work_id, batch)
+            if batch_result.ok then
+                for chapter_id, item in pairs(batch_result.texts) do
+                    prefetched[chapter_id] = item
+                end
+            end
+        end
+    end
     for i, chapter in ipairs(to_fetch) do
-        Trapper:info(T(_("Author.Today: %1 — глава %2/%3"), details.title or work_id, i, #to_fetch))
-        local chapter_result = Client:fetchChapter(work_id, chapter.id)
+        local chapter_result = prefetched[tostring(chapter.id)]
+        if not chapter_result then
+            Trapper:info(T(_("Author.Today: %1 — глава %2/%3"), details.title or work_id, i, #to_fetch))
+            chapter_result = Client:fetchChapter(work_id, chapter.id)
+        end
         if chapter_result.ok then
             Storage:writeFile(ATUtils.chapterCachePath(cache_root, work_id, chapter.id), chapter_result.html)
             cached_ids[chapter.id] = true
