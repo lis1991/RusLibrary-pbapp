@@ -4,7 +4,10 @@ timeout, title, action_text, on_action }.
 ПОСТРАНИЧНЫЙ ПОКАЗ (длинный текст): описание/аннотация переносится в Lua
 и листается КНОПКАМИ футера «стр. назад» / «вперёд» (на последней странице
 правая кнопка — «закрыть»). Тап мимо кнопок закрывает окно. Заголовок окна —
-title (по умолчанию «Author.Today»), справа в шапке — «стр. N/M».
+title (по умолчанию «Rus.Library» — имя приложения из settings.lua;
+«Author.Today» дефолтом быть не должно: окна без заголовка рисуют ВСЕ
+модули, и чужой бренд в шапке всплывашки ЛитРес/Яндекса — та самая
+жалоба «мелькает везде»), справа в шапке — «стр. N/M».
 
 ОКНО-ПРЕДСТАВЛЕНИЕ (по требованию пользователя: перед списками циклов,
 подборок и библиотеки): задан action_text («открыть список») — кнопка в
@@ -181,7 +184,7 @@ function InfoMessage:paint()
     self._page = math.min(self._page or 1, #self._pages)
     local multi = #self._pages > 1
     ui.clear()
-    ui.header(self.title or "Author.Today",
+    ui.header(self.title or "Rus.Library",
         multi and string.format("стр. %d/%d", self._page, #self._pages) or "")
     local body_top = ui.HEADER_H + ui.MARGIN
     local body_bottom = ui.H() - ui.FOOTER_H
