@@ -71,6 +71,12 @@ local function plug(name) return readFile(root .. "/tests/fixtures/" .. name) en
 local enc_fixture = plug("chapter_encrypted.json")
 local READER_SECRET = "7c6901af934b3d2a6bf48e33b11d5e31"
 
+-- общий ящик тестов v1 API глав (локалы главного чанка на лимите 200):
+-- text_mode — режим мока /v1/work/{id}/chapter/{id}/text: off (API
+-- недоступен — проверяем веб-фолбэк) | ok (готовый HTML) | locked (отказ
+-- по правам); many_url — последний URL many-texts (формат ids[i])
+local v1 = { text_mode = "off", many_url = nil }
+
 local mock_routes = {
     { pattern = "merchant/pay%-setting",
       response = function()
@@ -125,6 +131,32 @@ local mock_routes = {
           return 200,
               { ["content-type"] = "application/json", ["reader-secret"] = READER_SECRET },
               enc_fixture
+      end },
+    -- v1 API главы: текст без расшифровки / отказ по правам / недоступность
+    { pattern = "api%.author%.today/v1/work/%d+/chapter/%d+/text",
+      response = function()
+          if v1.text_mode == "locked" then
+              return 403, { ["content-type"] = "application/json" },
+                  '{"code":"PurchaseRequired","message":"купите главу"}'
+          elseif v1.text_mode == "ok" then
+              return 200, { ["content-type"] = "application/json" },
+                  '{"id":22,"title":"API глава","isDraft":false,"text":"<p>API-текст главы</p>"}'
+          end
+          return 500, {}, "mock: api недоступен"
+      end },
+    { pattern = "api%.author%.today/v1/work/%d+/chapter/many%-texts",
+      response = function(url)
+          v1.many_url = url
+          return 200, { ["content-type"] = "application/json" }, '[' ..
+              '{"id":22,"title":"гл 22","text":"<p>текст 22</p>","isSuccessful":true},' ..
+              '{"id":23,"title":"гл 23","isSuccessful":false,' ..
+              '"code":"PurchaseRequired","message":"нужно купить"}]'
+      end },
+    { pattern = "api%.author%.today/v1/work/%d+/content",
+      response = function()
+          return 200, { ["content-type"] = "application/json" },
+              '[{"id":22,"workId":123,"title":"гл 22","sortOrder":1,' ..
+              '"textLength":100,"isAvailable":true}]'
       end },
 }
 
@@ -515,6 +547,56 @@ check("parseReaderIndex: 46 глав, userId/workId есть",
 local ch = Client:fetchChapter(idx.workId, idx.chapters[1].id, idx.userId)
 check("fetchChapter: расшифровка == эталону плагина",
     ch.ok == true and ch.html == plug("chapter_expected.html"), tostring(ch.error))
+
+-- v1 API: текст главы без расшифровки, фолбэки и батч many-texts
+-- (токен-режим как в секции pb_progress: без него ensureApiToken уводит
+-- запрос в авторизацию и до мок-маршрута дело не доходит)
+Storage:write("web_mode", false)
+Storage:write("api_token", "smoke_token")
+Storage:write("api_token_expires", "")
+
+v1.text_mode = "ok"
+v1.ch_api = Client:fetchChapter(idx.workId, idx.chapters[1].id, idx.userId)
+check("fetchChapter: v1 API — готовый HTML без расшифровки",
+    v1.ch_api.ok and v1.ch_api.html == "<p>API-текст главы</p>", tostring(v1.ch_api.error))
+
+v1.text_mode = "locked"
+v1.ch_locked = Client:fetchChapter(idx.workId, idx.chapters[1].id, idx.userId)
+check("fetchChapter: отказ по правам (PurchaseRequired) — формат isLockedChapterError, без веб-фолбэка",
+    not v1.ch_locked.ok
+    and tostring(v1.ch_locked.error):find("недоступна: ", 1, true) ~= nil
+    and tostring(v1.ch_locked.error):find("купите главу", 1, true) ~= nil,
+    tostring(v1.ch_locked.error))
+
+v1.text_mode = "off"
+v1.ch_fb = Client:fetchChapter(idx.workId, idx.chapters[1].id, idx.userId)
+check("fetchChapter: API недоступен (500) — веб-фолбэк даёт эталон расшифровки",
+    v1.ch_fb.ok and v1.ch_fb.html == plug("chapter_expected.html"), tostring(v1.ch_fb.error))
+
+v1.many = Client:getManyChapterTexts(idx.workId, { 22, 23 })
+check("many-texts: URL в формате ids[0]=…&ids[1]=… (как у meta-info)",
+    v1.many_url ~= nil
+    and v1.many_url:find("ids[0]=22", 1, true) ~= nil
+    and v1.many_url:find("ids[1]=23", 1, true) ~= nil,
+    tostring(v1.many_url))
+check("many-texts: успешная глава возвращает html",
+    v1.many.ok and v1.many.texts["22"] and v1.many.texts["22"].ok
+    and v1.many.texts["22"].html == "<p>текст 22</p>",
+    v1.many.texts["22"] and tostring(v1.many.texts["22"].error))
+check("many-texts: отказ одной главы (PurchaseRequired) не валит батч",
+    v1.many.ok and v1.many.texts["23"] and not v1.many.texts["23"].ok
+    and tostring(v1.many.texts["23"].error):find("недоступна: ", 1, true) ~= nil,
+    v1.many.texts["23"] and tostring(v1.many.texts["23"].error))
+
+v1.content = Client:getWorkContent(idx.workId)
+check("content: оглавление v1 разбирается (массив ChapterInfo)",
+    v1.content.ok and #v1.content.chapters == 1
+    and v1.content.chapters[1].id == 22 and v1.content.chapters[1].isAvailable == true,
+    tostring(v1.content and v1.content.error))
+
+-- вернуть исходный режим секции (web_mode=true) для последующих тестов
+Storage:write("web_mode", true)
+Storage:write("api_token", "")
 
 ------------------------------------------------------------------------
 -- 7. FB2
