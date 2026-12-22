@@ -326,6 +326,32 @@ function PB.syncBook(ctx)
     local server_fraction = (lib_work.lastChapterId ~= nil and chapters)
         and ATUtils.progressForChapter(chapters, lib_work.lastChapterId,
             lib_work.lastChapterProgress) or nil
+    local server_source = lib_work.lastReadTime and "library-diff" or nil
+
+    -- Инцидент PB632, узел 1: библиотечный дифф — НЕ единственный источник
+    -- серверной позиции. Если книги в диффе нет (устаревший
+    -- library_api_sync: любой прошлый синк двигает штамп вперёд, а чтение
+    -- на телефоне могло случиться позже), server_read_time пуст и
+    -- устройство выигрывает по умолчанию — «начальная» строка чужого
+    -- рендера уезжает на сервер. Добираем позицию прямым запросом
+    -- reading-progress; снимок может быть кэшированным (устаревание до
+    -- нескольких минут — PB632/узел 4), поэтому источник пишем в журнал:
+    -- расхождение «строка ≠ сервер» после усыновления — повод проверить
+    -- свежесть снимка.
+    if not server_read_time then
+        local rp = type(client.getReadingProgress) == "function"
+            and client:getReadingProgress("2000-01-01T00:00:00Z") or nil
+        if type(rp) == "table" and rp.ok and type(rp.progress) == "table" then
+            local at = rp.progress[tostring(work_id)] or rp.progress[work_id]
+            if type(at) == "table" and at.lastReadTime then
+                server_read_time = ATUtils.parseIsoDate(at.lastReadTime)
+                server_fraction = (at.chapterId ~= nil and chapters)
+                    and ATUtils.progressForChapter(chapters, at.chapterId,
+                        at.chapterProgress) or nil
+                server_source = "reading-progress"
+            end
+        end
+    end
 
     -- «уже отправлено» — свои счётчики (у движка плагина свои, sidecar-ные).
     -- Штамп отправки не нужен для арбитража: у записи базы всегда есть
@@ -339,8 +365,20 @@ function PB.syncBook(ctx)
     local new_pushed = nil
 
     local db = PB.readProgress(conn, path)
-    -- причина, по которой пуш на сервер не состоялся (для журнала)
-    local skip_reason = not db and "нет позиции в базе PocketBook" or nil
+    -- причина, по которой пуш на сервер не состоялся (для журнала).
+    -- Инцидент PB632, узел 3: «нет позиции» склеивала разные случаи —
+    -- файл ещё не просканирован explorer'ом (гонка скачивания, запись
+    -- откладывается до следующего синка) и строка без позиции (ридер ещё
+    -- не открывал файл). Разводим честно: по первому лог видно, что
+    -- синхронизацию надо ПОВТОРИТЬ после скана.
+    local skip_reason
+    if not db then
+        if bookId(conn, path) then
+            skip_reason = "строки books_settings нет или cpage=0 (файл не открыт читалкой)"
+        else
+            skip_reason = "файла ещё нет в базе explorer (скан не догнал скачивание) — повторить синхронизацию"
+        end
+    end
 
     -- ------------------------------------------------------------------
     -- 0. Пересчёт после довоза глав (требование пользователя): манифест
@@ -388,6 +426,12 @@ function PB.syncBook(ctx)
         end
         local changed = pushed_percent == nil
             or math.abs(db.fraction - pushed_percent) >= CHANGED_DELTA
+        -- Правило арбитража — выигрывает САМАЯ СВЕЖАЯ позиция, включая
+        -- откат к началу (перечитывание): свежая запись базы уходит на
+        -- сервер как есть. Инцидент PB632 закрывается не запретом отката,
+        -- а тем, что обе стороны теперь известны (fallback reading-progress
+        -- выше): старая строка проигрывает свежему серверу по opentime и
+        -- лечится усыновлением, а не попадает на сервер.
         if not device_newer then
             skip_reason = "сервер свежее устройства (дельта часов > 60 сек)"
         elseif not changed then
@@ -490,8 +534,17 @@ function PB.syncBook(ctx)
     end
     -- Диагностика «молчаливых» пропусков: без этой строки журнал не отвечает
     -- на вопрос «почему позиция этой книги не ушла на сервер».
+    -- Телеметрия арбитража (инцидент PB632, узел 5): в каждой строке
+    -- решения — обе стороны и источник серверных данных, чтобы «почему
+    -- так» читалось из одного лога.
+    local arb_info = string.format(
+        "[сервер=%s источник=%s устройство=%s]",
+        server_fraction and string.format("%.3f@%s", server_fraction,
+            tostring(server_read_time)) or "нет",
+        server_source or "нет",
+        db and string.format("%.3f@%s", db.fraction, tostring(db.time)) or "нет")
     if not result.pushed and not result.adopted and skip_reason then
-        host.log("pb_progress:", tostring(work_id), "skip:", skip_reason)
+        host.log("pb_progress:", tostring(work_id), "skip:", skip_reason, arb_info)
     end
     if result.pushed or result.adopted then
         local parts = { "pb_progress:", tostring(work_id) }
@@ -501,6 +554,7 @@ function PB.syncBook(ctx)
         if result.adopted then
             parts[#parts + 1] = string.format("adopted %.3f", server_fraction or 0)
         end
+        parts[#parts + 1] = arb_info
         host.log(unpack(parts))
     end
     return result
