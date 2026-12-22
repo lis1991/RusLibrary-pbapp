@@ -433,7 +433,14 @@ function M.show(o)
         -- автопоиск: показываем выгрузки *.txt/*.json из каталога данных
         -- списком (свежие сверху) — вводить имя файла с памяти не нужно;
         -- ручной ввод остался пунктом «Указать путь вручную…»
-        local opts = {
+        -- opts объявляем ДО таблицы: замыкание on_pick ссылается на
+        -- opts._container (choose_file кладёт контейнер окна после
+        -- открытия). Если написать `local opts = { on_pick = …opts… }`,
+        -- замыкание скомпилируется раньше локали и opts в нём станет
+        -- ГЛОБАЛЬНОЙ: тап по файлу падал молча («attempt to index global
+        -- 'opts'», ruslibrary.log 2026-12-21). Как container выше.
+        local opts
+        opts = {
             title = "Файл cookies — " .. (svc and svc.title or service),
             manual_default = Vault.default_file_path(service),
             manual_hint = "Путь к выгрузке cookies.txt на читалке.\n\n"

@@ -2697,6 +2697,55 @@ check("cookieimport: пикер — «Обновить список» перез
     refreshed == true)
 os.execute("rm -rf '" .. CDUMP .. "'")
 
+-- 18.4.2 Реальный тап по файлу в пикере: вся цепочка виджетов, как на
+-- устройстве: M.show -> «Импортировать cookies…» -> список выгрузок ->
+-- тап по файлу -> подтверждение. Раньше замыкание on_pick в path_screen
+-- ссылалось на opts ДО объявления `local opts`: opts в нём была глобаль-
+-- ной, тап по файлу падал молча («attempt to index global 'opts'",
+-- cookieimport.lua:444, ruslibrary.log 2026-12-21), при том что юнит-тесты
+-- пикера (18.4.1, прямой вызов _picker_items) проходили.
+local UIM_ci = require("koshim.uimanager")
+local lit_tap = TMP .. "/litres_tap_dump.txt"
+local tf42 = io.open(lit_tap, "wb")
+tf42:write("# Netscape HTTP Cookie File\n"
+    .. ".litres.ru\tTRUE\t/\tTRUE\t1798980939\tSID\tsid_tap_1\n")
+tf42:close()
+Vault.remove("litres")
+local base_depth = #UIM_ci._stack
+local ci_root = CookieImport.show{ service = "litres" }
+check("cookieimport: тап-цепочка — корневое окно показано",
+    ci_root ~= nil and #UIM_ci._stack > base_depth)
+local ci_import
+for _, it in ipairs(ci_root[1].item_table) do
+    if tostring(it.text):find("Импортировать", 1, true) then ci_import = it end
+end
+check("cookieimport: тап-цепочка — пункт импорта найден", ci_import ~= nil)
+ci_import.callback() -- -> path_screen -> choose_file: список выгрузок
+local ci_picker = UIM_ci._stack[#UIM_ci._stack]
+local ci_pmenu = ci_picker and ci_picker[1]
+local ci_file
+for _, it in ipairs(ci_pmenu and ci_pmenu.item_table or {}) do
+    if tostring(it.text):find("litres_tap_dump", 1, true) then ci_file = it end
+end
+check("cookieimport: тап-цепочка — выгрузка в списке найдена",
+    ci_file ~= nil,
+    ci_pmenu and tostring(#ci_pmenu.item_table) or "нет меню")
+ci_file.callback() -- -> import_flow -> ConfirmBox поверх списка
+local ci_box = UIM_ci._stack[#UIM_ci._stack]
+check("cookieimport: тап-цепочка — подтверждение показано",
+    ci_box ~= nil and type(ci_box.ok_callback) == "function")
+ci_box.ok_callback() -- «Да»: импорт в vault + удаление исходника
+local tap_jar = Vault.export_jar("litres") or {}
+local sid_tap_ok = false
+for _, c in ipairs(tap_jar) do
+    if c.name == "SID" and c.value == "sid_tap_1" then sid_tap_ok = true end
+end
+check("cookieimport: тап-цепочка — SID в хранилище, файл удалён",
+    sid_tap_ok and mock_host.fs_mode(lit_tap) == nil,
+    tostring(#tap_jar) .. "/" .. tostring(mock_host.fs_mode(lit_tap)))
+UIM_ci:close_all()
+os.remove(lit_tap)
+
 -- 18.5 sanitize_ncx: fixtoc-заглушки не попадают в оглавление
 local ybopf = require("yb_opf")
 local ncx_in = plug("yandex/fixtoc.ncx")
