@@ -735,10 +735,35 @@ function AuthorTodayClient:checkWebSession()
     -- по строке видно, какая ветка сработала (или почему ни одна).
     local jar_cookies = self:_loadCookies()[self.WEB_JAR_KEY] or {}
     local n_cookies = 0
-    for _ in pairs(jar_cookies) do n_cookies = n_cookies + 1 end
+    local lens = {}
+    for name, value in pairs(jar_cookies) do
+        n_cookies = n_cookies + 1
+        lens[#lens + 1] = name .. "=" .. #tostring(value)
+    end
+    table.sort(lens)
+    -- Когда кукис в хранилище импортировали последний раз — сразу видно,
+    -- лежит ли в vault свежая выгрузка или старый сеанс (PB632 2026-12-22:
+    -- «кук в jar=16» выглядело как «куки на месте», а в vault был вчерашний
+    -- сеанс — свежий файл до импорта не дошёл). Значения в лог не пишем —
+    -- только длины: их достаточно, чтобы сверить jar с файлом выгрузки.
+    local jar_source
+    if vault_ok and CookieVault.services then
+        local ok_svc, svc_rows = pcall(CookieVault.services)
+        if ok_svc and type(svc_rows) == "table" then
+            for _, row in ipairs(svc_rows) do
+                if row.service == "author_today"
+                    and row.updated_at and row.updated_at > 0 then
+                    jar_source = "куки импортированы "
+                        .. os.date("%Y-%m-%d %H:%M", row.updated_at)
+                end
+            end
+        end
+    end
+    jar_source = jar_source
+        or "куки вне хранилища (старый перенос из настроек)"
     atlog(string.format(
-        "проверка сессии: главная %d б, кук в jar=%d; /u/{login}/library=%s, logoff=%s, register=%s, recovery=%s -> login=%s, logged_in=%s",
-        #home_html, n_cookies,
+        "проверка сессии: главная %d б, кук в jar=%d [%s], %s; /u/{login}/library=%s, logoff=%s, register=%s, recovery=%s -> login=%s, logged_in=%s",
+        #home_html, n_cookies, table.concat(lens, " "), jar_source,
         tostring(login ~= nil),
         tostring(home_html:find("account/logoff", 1, true) ~= nil),
         tostring(home_html:find("account/register", 1, true) ~= nil),
@@ -747,7 +772,9 @@ function AuthorTodayClient:checkWebSession()
     if not logged_in then
         dumpPage("at_homepage.html", home_html)
         return { ok = false,
-            error = "Куки не авторизуют: сессия сайта истекла. Войдите на сайте в браузере и выгрузите куки заново" }
+            error = "Куки не авторизуют: сессия сайта истекла. Войдите на сайте "
+                .. "в браузере, выгрузите куки заново и импортируйте их "
+                .. "(Cookies — вход по сайтам…). " .. jar_source }
     end
 
     local lib_url = login and (self.WEB .. "/u/" .. login .. "/library") or nil

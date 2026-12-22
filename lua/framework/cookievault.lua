@@ -307,6 +307,14 @@ function M.import_text(service, text)
     if not aes_ok then return nil, "aes_cipher: " .. tostring(aes) end
 
     local host = require("host")
+    -- Импорт = ЗАМЕНА сеанса сервиса, а не добавление: строки старого
+    -- домена («https://author.today» — от jar-сохранений клиента) стирать
+    -- обязательно. Раньше INSERT OR REPLACE с ключом service+name+domain
+    -- их не трогал, и при слиянии в vault_jar_load (ORDER BY domain)
+    -- они шли ПОСЛЕДНИМИ — свежая выгрузка «перебивалась» вчерашним
+    -- сеансом (PB632 2026-12-22: файл импортирован, «Обновить библиотеку»
+    -- всё равно аноним — в jar оставался LoginCookie 39 байт вместо 667).
+    host.db_exec(db, "DELETE FROM cookies WHERE service=?", service)
     local now = os.time()
     local count = 0
     for _, c in ipairs(jar) do
@@ -340,24 +348,32 @@ function M.import_jar(service, jar)
     local aes_ok, aes = pcall(require, "aes_cipher")
     if not aes_ok then return nil, "aes_cipher: " .. tostring(aes) end
     local host = require("host")
-    local now = os.time()
-    local count = 0
+    -- Строки собираем заранее: пустой jar — «сохранить нечего», хранилище
+    -- не трогаем (как и раньше: nil, «в jar нет кук»). Непустой jar —
+    -- ЗАМЕНА строк сервиса (см. import_text): иначе старый домен
+    -- «https://…» перебивает при слиянии свежий импорт.
+    local rows = {}
     for domain, cookies in pairs(jar or {}) do
         for name, value in pairs(cookies or {}) do
-            local iv = read_urandom(16) or fallback_key():sub(1, 16)
-            local enc = aes.cbc_encrypt(tostring(value or ""), key, iv)
-            local _, eerr = host.db_exec(db,
-                "INSERT OR REPLACE INTO cookies (service,name,domain,path,expiry,"
-                    .. "secure,iv_hex,value_hex,updated_at) "
-                    .. "VALUES (?,?,?,?,?,?,?,?,?)",
-                service, tostring(name), tostring(domain), "/",
-                0, 1, to_hex(iv), to_hex(enc), now)
-            if eerr then return nil, "db_exec(INSERT): " .. tostring(eerr) end
-            count = count + 1
+            rows[#rows + 1] = { tostring(name), tostring(domain),
+                tostring(value or "") }
         end
     end
-    if count == 0 then return nil, "в jar нет кук" end
-    return count
+    if #rows == 0 then return nil, "в jar нет кук" end
+    host.db_exec(db, "DELETE FROM cookies WHERE service=?", service)
+    local now = os.time()
+    for _, r in ipairs(rows) do
+        local iv = read_urandom(16) or fallback_key():sub(1, 16)
+        local enc = aes.cbc_encrypt(r[3], key, iv)
+        local _, eerr = host.db_exec(db,
+            "INSERT OR REPLACE INTO cookies (service,name,domain,path,expiry,"
+                .. "secure,iv_hex,value_hex,updated_at) "
+                .. "VALUES (?,?,?,?,?,?,?,?,?)",
+            service, r[1], r[2], "/",
+            0, 1, to_hex(iv), to_hex(enc), now)
+        if eerr then return nil, "db_exec(INSERT): " .. tostring(eerr) end
+    end
+    return #rows
 end
 
 -- export_jar(service) -> { {name,domain,path,expiry,secure,value}, … } | nil, err

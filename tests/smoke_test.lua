@@ -2746,6 +2746,131 @@ check("cookieimport: тап-цепочка — SID в хранилище, фай
 UIM_ci:close_all()
 os.remove(lit_tap)
 
+-- 18.4.3 Цепочка vault -> jar -> Cookie-заголовок на форме РЕАЛЬНОЙ
+-- выгрузки «Cookie-Editor» (16 кук, LoginCookie 667 символов; PB632
+-- 2026-12-22 «не могу обновить библиотеку»: лог говорил «кук в jar=16»,
+-- но в vault лежал вчерашний сеанс — свежий файл до импорта не дошёл).
+-- До сих пор все тестовые значения были <= 16 байт (один AES-блок),
+-- длинные значения не покрывались ничем.
+do
+    local aes_enc = require("aes_cipher")
+    local aes_dec = require("yb_aes")
+    math.randomseed(20261222)
+    local function alnum(n)
+        local abc = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        local t = {}
+        for _ = 1, n do
+            local k = math.random(1, #abc)
+            t[#t + 1] = abc:sub(k, k)
+        end
+        return table.concat(t)
+    end
+    local vkey = alnum(32)
+    local aes_all = true
+    for _, n in ipairs({ 0, 1, 15, 16, 17, 31, 32, 33, 64, 197, 500, 667, 668 }) do
+        local s = alnum(n)
+        local iv = alnum(16)
+        local dec = aes_dec.cbc_decrypt(iv .. aes_enc.cbc_encrypt(s, vkey, iv), vkey)
+        if dec ~= s then aes_all = false end
+    end
+    check("vault: aes roundtrip на длинах 0..700 (в т.ч. 667 = LoginCookie)",
+        aes_all)
+
+    -- форма выгрузки пользователя: имена как в Cookie-Editor
+    local lc667 = alnum(667)
+    local names = { "LoginCookie", "ngLoginCookie", "CSRFToken", "ngSessnCookie",
+        "AT_RRG", "cw_conversation", "cw_user_iceBueRdCca74pdneiseQc4A",
+        "backend_route", "country_code",
+        "mobile-mode", "__ddg1_", "__ddg8_", "__ddg9_", "__ddg10_",
+        "at.lib.other.so", "at.lib.reading.so" }
+    local vals = { lc667 }
+    for i = 2, #names do vals[i] = alnum(3 + (i * 13) % 90) end
+    local parts = {}
+    for i, nm in ipairs(names) do
+        parts[#parts + 1] = string.format(
+            '{"name":"%s","value":"%s","domain":"author.today","path":"/",'
+            .. '"secure":true,"httpOnly":true,"hostOnly":true,"session":false}',
+            nm, vals[i])
+    end
+    Vault.remove("author_today")
+    local ce_n = Vault.import_text("author_today",
+        "[" .. table.concat(parts, ",") .. "]")
+    check("vault: JSON на 16 кук (LoginCookie=667) импортируется целиком",
+        ce_n == 16, tostring(ce_n))
+    ATClient.cookies = nil
+    Client:performRequest({ url = "https://author.today/" })
+    local hdr_cookie
+    for i = #requests_seen, 1, -1 do
+        local r = requests_seen[i]
+        if r.url == "https://author.today/" and type(r.headers) == "table" then
+            for _, h in ipairs(r.headers) do
+                if tostring(h):find("^Cookie: ", 1, false) then hdr_cookie = h end
+            end
+            if hdr_cookie then break end
+        end
+    end
+    check("vault: Cookie-заголовок присутствует в запросе", hdr_cookie ~= nil)
+    local sent_body = hdr_cookie and hdr_cookie:sub(9) or ""
+    local sent_pairs = 0
+    for _ in sent_body:gmatch("[^;]+") do sent_pairs = sent_pairs + 1 end
+    check("vault: в заголовке все 16 кук", sent_pairs == 16, tostring(sent_pairs))
+    check("vault: LoginCookie=667 уходит в запрос без порчи",
+        sent_body:find("LoginCookie=" .. lc667, 1, true) ~= nil)
+    Vault.remove("author_today")
+    ATClient.cookies = nil
+end
+
+-- 18.4.4 Замена сеанса при импорте: точная последовательность читалки
+-- (PB632 2026-12-22, «импортировал свежий файл — Обновить всё равно
+-- аноним»). Раньше import_text/import_jar делали только INSERT OR
+-- REPLACE (ключ service+name+domain): jar-сохранения клиента с доменом
+-- «https://author.today» переживали свежий импорт из файла
+-- («author.today»/«.author.today»), и при слиянии в vault_jar_load
+-- (ORDER BY domain) старые строки шли последними — в jar оставался
+-- вчерашний LoginCookie (39 байт вместо 667).
+do
+    Vault.remove("author_today")
+    Vault.import_jar("author_today", {
+        ["https://author.today"] = { LoginCookie = "OLD_SESSION_DEAD_21DEC",
+            ngLoginCookie = "OLD_NG", CSRFToken = "OLD_CSRF" },
+    })
+    -- свежая выгрузка из списка — БЕЗ remove(): как на устройстве
+    Vault.import_text("author_today",
+        '[{"name":"LoginCookie","value":"' .. ("F"):rep(667)
+            .. '","domain":"author.today","path":"/"}]')
+    local stale = false
+    for _, r in ipairs(Vault.export_jar("author_today") or {}) do
+        if r.value == "OLD_SESSION_DEAD_21DEC" then stale = true end
+    end
+    check("vault: import_text заменяет сеанс — старые строки «https://…» стёрты",
+        not stale)
+    ATClient.cookies = nil
+    Client:performRequest({ url = "https://author.today/" })
+    local hdr44
+    for i = #requests_seen, 1, -1 do
+        local r = requests_seen[i]
+        if r.url == "https://author.today/" and type(r.headers) == "table" then
+            for _, h in ipairs(r.headers) do
+                if tostring(h):find("^Cookie: ", 1, false) then hdr44 = h end
+            end
+            if hdr44 then break end
+        end
+    end
+    check("vault: после импорта в запрос уходит СВЕЖИЙ LoginCookie",
+        hdr44 ~= nil
+            and hdr44:find("LoginCookie=" .. ("F"):rep(667), 1, true) ~= nil
+            and hdr44:find("OLD_SESSION_DEAD_21DEC", 1, true) == nil)
+    -- пустой jar — «сохранить нечего»: строки хранилища не стираются
+    local before44 = #(Vault.export_jar("author_today") or {})
+    local empty44 = Vault.import_jar("author_today", {})
+    local after44 = #(Vault.export_jar("author_today") or {})
+    check("vault: пустой import_jar не стирает хранилище",
+        empty44 == nil and after44 == before44 and after44 > 0,
+        tostring(after44) .. "/" .. tostring(before44))
+    Vault.remove("author_today")
+    ATClient.cookies = nil
+end
+
 -- 18.5 sanitize_ncx: fixtoc-заглушки не попадают в оглавление
 local ybopf = require("yb_opf")
 local ncx_in = plug("yandex/fixtoc.ncx")
