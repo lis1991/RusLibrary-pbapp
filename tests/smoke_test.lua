@@ -665,6 +665,18 @@ check("Storage:writeFile пишет файл", Storage:writeFile(fpath, xml) and
 
 print("-- app.lua")
 
+-- desktopreg (хук EVT_INIT) в тестах пишет во ВРЕМЕННЫЙ файл — не в
+-- /mnt/ext1 тестовой машины. Оверрайды ставим на ЕДИНЫЙ экземпляр модуля
+-- (package.loaded), который подхватит app.lua; локалы — в do-блоке
+-- (лимит LuaJIT: 200 локалов на чанк).
+do
+local DesktopReg = require("desktopreg")
+os.remove(TMP .. "/view_app_hook.json")
+os.remove(TMP .. "/view_app_hook.json.backup-ruslibrary")
+DesktopReg.view_json_path_override = TMP .. "/view_app_hook.json"
+DesktopReg.exec_dir_override = "/mnt/ext1/applications/ruslibrary"
+end
+
 local app = require("app")
 local ok_init, err_init = pcall(app.on_event, 21, 0, 0)   -- EVT_INIT
 local ok_show, err_show = pcall(app.on_event, 23, 0, 0)   -- EVT_SHOW
@@ -688,6 +700,13 @@ local FB2Lib15 = require("HTML2FB2Lib") -- для проверки base64 обл
 check("app: домашнего экрана нет — меню открыто сразу после EVT_INIT",
     not UIM_app:empty(),
     "empty=" .. tostring(UIM_app:empty()))
+-- хук EVT_INIT сам прописал приложение в desktop view.json (файл временный)
+do
+local DesktopReg = require("desktopreg")
+check("app: EVT_INIT прописал себя в desktop view.json (desktopreg)",
+    DesktopReg.verify(TMP .. "/view_app_hook.json") ~= nil,
+    tostring(TMP .. "/view_app_hook.json"))
+end
 
 -- тап по пункту «О приложении» не должен ломать экран
 local ok_tap = pcall(app.on_event, 30, 100, 100) -- EVT_POINTERDOWN
@@ -1579,6 +1598,80 @@ check("sort: окно «Сортировка» — «Ключ/Направлен
 Storage:write("downloaded_sort", {})
 Storage:removeWork(901) Storage:removeWork(902) Storage:removeWork(903)
 end -- do (g2: сортировка скачанных)
+
+-- g3) desktopreg: саморегистрация в desktop view.json (требование
+-- 2026-12-22: приложение само прописывает имя+иконку и ПРОВЕРЯЕТ наличие)
+do
+local vjson27 = TMP .. "/view_unit.json"
+local backup27 = vjson27 .. ".backup-ruslibrary"
+local DesktopReg27 = require("desktopreg")
+DesktopReg27.view_json_path_override = vjson27
+DesktopReg27.exec_dir_override = "/mnt/ext1/applications/ruslibrary"
+local jdecode27 = require("yb_json").decode
+local function put27(text)
+    local f = io.open(vjson27, "wb") f:write(text) f:close()
+end
+local function body27() return readFile(vjson27) end
+-- 1) файла нет → минимальный конфиг с записью и ярлыком, verify прошёл
+os.remove(vjson27) os.remove(backup27)
+local r27 = DesktopReg27.ensure_registered()
+local cfg27 = body27() and jdecode27(body27())
+check("desktopreg: нет view.json — создан минимальный, запись+ярлык, verify ok",
+    r27.status == "absent" and type(cfg27) == "table"
+        and cfg27.applications.U_RusLibrary.path == "applications/ruslibrary.app"
+        and cfg27.applications.U_RusLibrary.title == "Rus.Library"
+        and cfg27.applications.U_RusLibrary.icon.path
+            == "applications/ruslibrary/icon.bmp"
+        and cfg27.view.groups[1].apps[1] == "U_RusLibrary"
+        and DesktopReg27.verify() == true,
+    tostring(r27.status) .. "/" .. tostring(r27.message))
+-- 2) идемпотентность: повтор — ok, файл бит-в-бит тот же
+local bytes27 = body27()
+local r27b = DesktopReg27.ensure_registered()
+check("desktopreg: повторный запуск — ok, файл не переписывался",
+    r27b.status == "ok" and body27() == bytes27)
+-- 3) живой конфиг с PB-приложениями и _comment: нас добавили, чужое цело,
+--    мы в первой группе, бэкап исходника появился
+os.remove(vjson27) os.remove(backup27)
+put27('{\n  "version": "8",\n  "applications": {\n    "_comment": '
+    .. '["Fields", "U_ must prefix"],\n    "PB_Calc": { "title": "User calculator" }\n  },'
+    .. '\n  "view": { "groups": ['
+    .. '{ "title": "@General", "sort": "title", "apps": ["PB_AudioBooks", "PB_Calc"] },'
+    .. '{ "title": "@Games", "apps": ["PB_Chess"] } ] }\n}\n')
+local r27c = DesktopReg27.ensure_registered()
+local cfg27c = jdecode27(body27())
+check("desktopreg: живой конфиг — мы добавлены, чужое цело, бэкап есть",
+    r27c.status == "registered"
+        and cfg27c.applications.PB_Calc.title == "User calculator"
+        and cfg27c.applications._comment[2] == "U_ must prefix"
+        and cfg27c.applications.U_RusLibrary.title == "Rus.Library"
+        and cfg27c.view.groups[1].apps[3] == "U_RusLibrary"
+        and cfg27c.view.groups[2].apps[1] == "PB_Chess"
+        and readFile(backup27) ~= nil,
+    tostring(r27c.status) .. "/" .. tostring(r27c.message))
+-- 4) stale запись (другой path, нет иконки) → обновлена на правильную;
+--    повторная правка БЭКАП НЕ затирает (он про исходное состояние)
+os.remove(backup27)
+put27('{"applications":{"U_RusLibrary":{"path":"old/app","title":"Old"}},'
+    .. '"view":{"groups":[{"title":"@General","apps":["U_RusLibrary"]}]}}')
+local r27d = DesktopReg27.ensure_registered()
+check("desktopreg: stale запись — обновлена (updated), verify ok",
+    r27d.status == "updated"
+        and jdecode27(body27()).applications.U_RusLibrary.path
+            == "applications/ruslibrary.app"
+        and DesktopReg27.verify() == true,
+    tostring(r27d.status))
+-- 5) битый JSON — файл НЕ тронут
+put27('{"applications": { БИТЫЙ')
+local broken27 = body27()
+local r27e = DesktopReg27.ensure_registered()
+check("desktopreg: битый конфиг — corrupt, байты не изменились",
+    r27e.status == "corrupt" and body27() == broken27)
+-- уборка и сброс оверрайдов (секция 8 пользуется своим путём)
+os.remove(vjson27) os.remove(backup27)
+DesktopReg27.view_json_path_override = nil
+DesktopReg27.exec_dir_override = nil
+end -- do (g3: desktopreg)
 
 -- h) платные книги: качаются только доступные главы (по требованию
 -- пользователя) — бесплатные первые N; закрытые из манифеста не дёргаются

@@ -70,6 +70,33 @@ local InfoMessage = require("koshim.infomessage")
 local LuaSettings = require("luasettings")
 local DataStorage = require("datastorage")
 
+-- Саморегистрация на рабочем столе (view.json: имя «Rus.Library», иконка,
+-- ярлык в первой группе). Тихая и идемпотентная: при верной записи файл
+-- не переписывается; о первой регистрации — одно сообщение на экране.
+-- Под pcall: проблемы с конфигом десктопа не роняют приложение.
+local function register_desktop_entry()
+    local ok, desktopreg = pcall(require, "desktopreg")
+    if not ok or type(desktopreg) ~= "table" then
+        host.log("Rus.Library: desktopreg недоступен:", tostring(desktopreg))
+        return
+    end
+    local ok_run, result = pcall(desktopreg.ensure_registered)
+    if not ok_run then
+        host.log("Rus.Library: регистрация в view.json упала:", tostring(result))
+        return
+    end
+    result = type(result) == "table" and result or {}
+    host.log("Rus.Library: view.json:", tostring(result.status))
+    if result.status == "registered" or result.status == "absent" then
+        UIM:show(InfoMessage:new{
+            text = "Приложение прописано на рабочем столе («Rus.Library»).\n"
+                .. "Имя и иконка появятся после перезапуска устройства.",
+            timeout = 8 })
+    elseif result.status == "error" and result.message then
+        host.log("Rus.Library: view.json:", tostring(result.message))
+    end
+end
+
 -- ------------------------------------------------------------------
 -- Загрузка модулей: settings.lua -> <путь>/main.lua -> дескриптор
 -- ------------------------------------------------------------------
@@ -314,6 +341,9 @@ function app.on_event(evtype, par1, par2)
         host.log("app: init (Rus.Library), data dir:", host.data_dir())
         ui.init(font_opts())
         show_root_menu()
+        -- ПОСЛЕ корневого меню: сообщение о первой регистрации рисуется
+        -- поверх него (InfoMessage — транзитный, закроется сам)
+        register_desktop_entry()
     elseif evtype == 23 then      -- EVT_SHOW
         -- старт приложения / возврат из сна, системной читалки или
         -- клавиатуры: экран мог быть искажён чужой отрисовкой —

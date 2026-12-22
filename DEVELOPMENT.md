@@ -13,6 +13,7 @@
   - **карточки**: `draw_image_data` для webp-данных вызывает `webp_decode_bitmap(data, len, w, h)` — декод СРАЗУ в 8-битный серый битмап в размер ячейки (`use_scaling`, полный RGBA-буфер не выделяется: обложка 1540x2200 обходится ~30 КБ вместо ~13 МБ), прозрачность — композит на белый, временный файл не нужен. Память под битмап — прошивочный `NewBitmapWithFormat` (dlsym), fallback — ручная сборка `ibitmap`;
   - **FB2**: `host.webp_to_png(data, max_dim)` — PNG (RGBA, без потерь). Deflate — `compress2` через dlsym, если в процессе есть zlib; иначе stored-блоки (несжатый, но валидный PNG). CRC32/Adler32 считаются сами, зависимости от libz нет;
   - Lua-слой проверяет наличие `host.webp_to_png` перед webp-ветками (ATCovers, yb_covers, ATImageConv): Lua можно обновить без пересборки бинаря — старое поведение сохранится.
+- `host.text_width(text)` — ширина строки ТЕКУЩИМ шрифтом (inkview `StringWidth`); точная мера для вёрстки карточек: `koshim/menu.lua` имитирует ею перенос названия по словам (как у `DrawTextRect`). Lua-слой работает и без биндинга — по средней ширине глифа (0.62 высоты строки; старые 0.58 ошибались на названиях КАПСОМ — буква капса до 0.73 высоты).
 - `http.c` — вся сеть на libcurl (статическая, с mbedTLS и zlib);
 - `pbdb.c` — доступ к системной базе PocketBook (SQLite, `explorer-3.db`) для двустороннего моста прогресса чтения;
 - `crashlog.c` — общий журнал приложения;
@@ -24,6 +25,7 @@
 - `settings.lua` — реестр модулей (единственное место, где они перечислены);
 - `framework/ui.lua` — рисование и события inkview, шрифты;
 - `framework/pb_progress.lua` — мост прогресса чтения с системной базой PocketBook (позиция устройство ↔ сервер, правила арбитража — в [SYNC_SPEC.md](SYNC_SPEC.md));
+- `framework/desktopreg.lua` — саморегистрация на рабочем столе: при старте (хук EVT_INIT в `app.lua`) дописывает в `<накопитель>/system/config/desktop/view.json` запись `U_RusLibrary` (имя «Rus.Library», иконка `applications/ruslibrary/icon.bmp`) и ярлык в первую группу; тихая и идемпотентная — при верной записи файл не переписывается, перед первой правкой создаётся `view.json.backup-ruslibrary`, после записи файл перечитывается (verify), битый JSON не трогается. Имя/иконка на десктопе появляются после перезапуска прошивки — десктоп читает конфиг только при старте;
 - `framework/koshim/` — UI-слой KOReader, приспособленный к inkview-хосту (Menu, UIManager, диалоги, NetworkMgr). Сеть включается только здесь: модули вызывают `NetworkMgr:runWhenConnected`;
 - `framework/shim/` — заменители KOReader-модулей, которых в standalone-приложении нет (datastorage, DocSettings и т.д.);
 - `modules/<имя>/` — модули: Author.Today, Яндекс Книги, ЛитРес, WB Книги.
