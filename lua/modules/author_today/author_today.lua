@@ -2344,6 +2344,164 @@ local function sortCollectionRows(rows, sort_value)
     return sorted
 end
 
+-- ------------------------------------------------------------------
+-- Сортировка «универсальных» списков книг (требование 2026-12-22: ЛЮБОЕ
+-- окно, которое вызывает и наполняет список книг, — универсальный список
+-- с двумя видами и сортировкой, как в «библиотеке»). Два вида у списков
+-- уже были (rowListToggle — «список»/«обложки»), здесь недостающая
+-- сортировка. Настройки — отдельно от библиотеки: «row_list_sort» — одна
+-- на все списки сайта (цикл, произведения автора, библиотека автора),
+-- «downloaded_sort» — для скачанных книг (у них свои факты: дата синка).
+-- Структура окна — та же, что у библиотеки (buildSortItems): «Ключ: …» и
+-- «Направление: …» — вложенные радио-окна, выбор возвращает обратно.
+-- ------------------------------------------------------------------
+
+local ROW_LIST_SORTS = {
+    { value = "default", label = _("как на сервере (порядок загрузки)") },
+    { value = "title",   label = SORT_LABELS.title },
+    { value = "author",  label = SORT_LABELS.author },
+    { value = "updated", label = _("по дате обновления") },
+}
+
+-- «По порядку добавления» у скачанных нет: манифесты не хранят штамп
+-- добавления, а порядок пар Lua не детерминирован. Дефолт — «по автору»,
+-- ровно то, что listWorks сортировала намертво до появления выбора.
+local DOWNLOADED_SORTS = {
+    { value = "author",  label = SORT_LABELS.author },
+    { value = "title",   label = SORT_LABELS.title },
+    { value = "updated", label = _("по дате обновления на сервере") },
+    { value = "synced",  label = _("по дате синхронизации") },
+}
+
+-- Направление по умолчанию: даты — новые сверху, тексты — А→Я.
+local function listSortDefaultDir(key)
+    if key == "updated" or key == "synced" then return "desc" end
+    return "asc"
+end
+
+local function listSortState(setting, default_key)
+    local state = Storage:read(setting)
+    if type(state) ~= "table" then state = {} end
+    state.key = state.key or default_key
+    return state
+end
+
+--[[
+Сортировка копии списка (исходный список не трогается — как ATUtils.sortWorks).
+rows — строки сайта ({ title, author/authorFIO/authors, update_time/
+lastUpdateTime, id }) или записи манифеста ({ title, author,
+last_modification_time, last_sync, id }). Равные ключи — порядок исходного
+списка (id сортируются при равных текстах, как требует строгий table.sort).
+Без даты — в конец при любом направлении (как в ATUtils.sortWorks).
+]]
+local function sortListRows(rows, key, dir)
+    local sorted = {}
+    for _, row in ipairs(rows) do sorted[#sorted + 1] = row end
+    if key == nil or key == "default" then return sorted end
+    local key_text = function(row)
+        if key == "author" then
+            return ATUtils.lower(tostring(row.author or row.authorFIO
+                or row.authors or ""))
+        end
+        return ATUtils.lower(tostring(row.title or ""))
+    end
+    local title_text = function(row)
+        return ATUtils.lower(tostring(row.title or ""))
+    end
+    local date_of = function(row)
+        if key == "synced" then
+            return ATUtils.parseIsoDate(tostring(row.last_sync or "")) or 0
+        end
+        return ATUtils.parseIsoDate(tostring(row.lastUpdateTime
+            or row.last_modification_time or row.update_time or "")) or 0
+    end
+    if key == "updated" or key == "synced" then
+        local desc = dir ~= "asc"
+        table.sort(sorted, function(a, b)
+            local da, db = date_of(a), date_of(b)
+            if (da == 0) ~= (db == 0) then return da > db end -- без даты — в конец
+            -- БЕЗ «desc and (da > db) or (da < db)»: idiom при desc=true и
+            -- da<=db проваливался во вторую ветку и инвертировал направление
+            -- (тот же rake, что в pb_progress «idiom обрезал бы результат»)
+            if da ~= db then
+                if desc then return da > db end
+                return da < db
+            end
+            return (tonumber(a.id) or 0) < (tonumber(b.id) or 0)
+        end)
+    else
+        local desc = dir == "desc"
+        table.sort(sorted, function(a, b)
+            local ta, tb = key_text(a), key_text(b)
+            if ta ~= tb then
+                if desc then return ta > tb end
+                return ta < tb
+            end
+            -- равный ключ (автор) — довод по названию, как в ATUtils.sortWorks
+            local sa, sb = title_text(a), title_text(b)
+            if sa ~= sb then
+                if desc then return sa > sb end
+                return sa < sb
+            end
+            return (tonumber(a.id) or 0) < (tonumber(b.id) or 0)
+        end)
+    end
+    return sorted
+end
+
+-- Кнопка «Сортировка» тулбара списка (подпись даёт koshim/menu.lua).
+function AuthorToday:rowListSortButton()
+    return { callback = function()
+        self:openSubmenu(_("Сортировка"), function()
+            return self:buildListSortItems("row_list_sort", ROW_LIST_SORTS)
+        end)
+    end }
+end
+
+function AuthorToday:downloadedSortButton()
+    return { callback = function()
+        self:openSubmenu(_("Сортировка"), function()
+            return self:buildListSortItems("downloaded_sort", DOWNLOADED_SORTS)
+        end)
+    end }
+end
+
+-- Окно «Сортировка» списка: «Ключ: …» / «Направление: …» — вложенные
+-- радио-окна, выбор возвращается сюда с перечитанными подписями
+-- (radioItems → popMenu), сам список пересортируется при возврате к нему.
+function AuthorToday:buildListSortItems(setting, entries)
+    local state = listSortState(setting, entries[1].value)
+    local effective_dir = state.dir or listSortDefaultDir(state.key)
+    local labels = {}
+    for _, entry in ipairs(entries) do labels[entry.value] = entry.label end
+    local items = {}
+    items[#items + 1] = {
+        text = T(_("Ключ: %1"), labels[state.key] or tostring(state.key)),
+        callback = function()
+            self:openSubmenu(_("Ключ сортировки"), function()
+                return self:radioItems(entries, state.key, function(value)
+                    Storage:write(setting, { key = value, dir = state.dir })
+                end)
+            end)
+        end,
+    }
+    items[#items + 1] = {
+        text = T(_("Направление: %1"),
+            effective_dir == "desc" and _("по убыванию") or _("по возрастанию")),
+        callback = function()
+            self:openSubmenu(_("Направление сортировки"), function()
+                return self:radioItems({
+                    { value = "desc", label = _("По убыванию") },
+                    { value = "asc",  label = _("По возрастанию") },
+                }, effective_dir, function(value)
+                    Storage:write(setting, { key = state.key, dir = value })
+                end)
+            end)
+        end,
+    }
+    return items
+end
+
 -- Карточка книги для списков с сайта («окно цикла/подборки/произведений
 -- автора»): тап открывает меню книги с действиями библиотеки. Данные
 -- строки сайта (id/название/автор/обложка/статусы) маппятся в общую
@@ -2383,6 +2541,13 @@ local function buildRowListItems(rows, state, plugin)
     if #rows == 0 then
         items[#items + 1] = infoItem(_("Список пуст."))
     end
+    -- общий ключ сортировки списков сайта (тулбар «Сортировка»);
+    -- «как на сервере» — порядок загрузки не трогается (у цикла это
+    -- порядок книг в цикле, у подборки/автора — порядок страницы)
+    local sort_state = listSortState("row_list_sort", "default")
+    rows = sortListRows(rows, sort_state.key,
+        sort_state.dir or listSortDefaultDir(sort_state.key == "default"
+            and "title" or sort_state.key))
     local with_cover = plugin:rowListView() == "cards"
     for _, row in ipairs(rows) do
         local prefix = ""
@@ -2757,6 +2922,7 @@ function AuthorToday:openCycleWindow(series_id, series_title, current_work_id)
             end,
             list_opts = {
                 toggle = self:rowListToggle(),
+                sort = self:rowListSortButton(),
                 card_page_fetch = function(card)
                     return ATCovers.fetch_card(card)
                 end,
@@ -3117,6 +3283,7 @@ function AuthorToday:buildAuthorItems(profile, login)
                     return buildRowListItems(state.rows, state, self)
                 end, {
                     toggle = self:rowListToggle(),
+                    sort = self:rowListSortButton(),
                     card_page_fetch = function(card)
                         return ATCovers.fetch_card(card)
                     end,
@@ -3228,16 +3395,22 @@ function AuthorToday:buildAuthorLibraryItems(login)
                             sub_items[#sub_items + 1] = infoItem(
                                 _("Список пуст — возможно, библиотека закрыта настройками приватности."))
                         end
+                        -- общий ключ сортировки списков сайта (тулбар «Сортировка»)
+                        local sort_state = listSortState("row_list_sort", "default")
+                        local sorted_works = sortListRows(works, sort_state.key,
+                            sort_state.dir or listSortDefaultDir(sort_state.key == "default"
+                                and "title" or sort_state.key))
                         -- тот же принцип, что во всех списках книг (претензия
                         -- 2026-12-20): карточки, «обложки»/простой вид тумблером
                         local with_cover = self:rowListView() == "cards"
-                        for _, work in ipairs(works) do
+                        for _, work in ipairs(sorted_works) do
                             sub_items[#sub_items + 1] =
                                 self:workRowCardItem(work, nil, with_cover)
                         end
                         return sub_items
                     end, {
                         toggle = self:rowListToggle(),
+                        sort = self:rowListSortButton(),
                         card_page_fetch = function(card)
                             return ATCovers.fetch_card(card)
                         end,
@@ -3257,6 +3430,7 @@ function AuthorToday:showDownloadedBooks()
     -- openSubmenu, а не showMenu: стек сохраняется, «← Назад» ведёт в корень
     self:openSubmenu(_("Скачанные книги"), self.buildDownloadedItems,
         { toggle = self:rowListToggle(),
+          sort = self:downloadedSortButton(),
           card_page_fetch = function(card)
               return ATCovers.fetch_card(card)
           end })
@@ -3264,6 +3438,11 @@ end
 
 function AuthorToday:buildDownloadedItems()
     local works = Storage:listWorks()
+    -- сортировка по выбору (тулбар «Сортировка»): listWorks отдаёт
+    -- автор→название, поверх неё применяется ключ пользователя
+    local sort_state = listSortState("downloaded_sort", "author")
+    works = sortListRows(works, sort_state.key,
+        sort_state.dir or listSortDefaultDir(sort_state.key))
     local items = {}
     if #works == 0 then
         items[#items + 1] = infoItem(_("Скачанных книг пока нет — используйте «Моя библиотека» или «Скачать книгу по URL/ID»"))

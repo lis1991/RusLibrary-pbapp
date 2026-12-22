@@ -1525,6 +1525,61 @@ check("main: скачанная книга — карточка простого
 Storage:write("row_list_view", {})
 Storage:removeWork(777)
 
+-- g2) сортировка скачанных книг (требование 2026-12-22: окно скачанных
+-- обязано сортироваться, как в библиотеке) + окно «Ключ/Направление»
+do
+Storage:removeWork(901) Storage:removeWork(902) Storage:removeWork(903)
+Storage:saveWork({ id = 901, title = "Азбука", author = "Бета",
+    path = "/tmp/901.fb2", last_sync = "2026-01-05T10:00:00Z",
+    last_modification_time = "2026-01-01T00:00:00Z",
+    chapters = { { id = 1 } } })
+Storage:saveWork({ id = 902, title = "Ясно", author = "Альфа",
+    path = "/tmp/902.fb2", last_sync = "2026-03-05T10:00:00Z",
+    last_modification_time = "2026-03-01T00:00:00Z",
+    chapters = { { id = 1 } } })
+Storage:saveWork({ id = 903, title = "Борзая", author = "Вега",
+    path = "/tmp/903.fb2", last_sync = "2026-02-05T10:00:00Z",
+    last_modification_time = "2026-02-01T00:00:00Z",
+    chapters = { { id = 1 } } })
+Storage:write("downloaded_sort", {})
+local sort_pos = function()
+    local pos = {}
+    for i, it in ipairs(plugin25:buildDownloadedItems()) do
+        pos[it.text] = i
+    end
+    return pos
+end
+local p26 = sort_pos()
+check("sort: скачанные дефолт — по автору А→Я (как listWorks раньше)",
+    p26["Ясно"] < p26["Азбука"] and p26["Азбука"] < p26["Борзая"],
+    string.format("%d/%d/%d", p26["Ясно"], p26["Азбука"], p26["Борзая"]))
+Storage:write("downloaded_sort", { key = "title", dir = "desc" })
+p26 = sort_pos()
+check("sort: «по названию» по убыванию — Я→А",
+    p26["Ясно"] < p26["Борзая"] and p26["Борзая"] < p26["Азбука"])
+Storage:write("downloaded_sort", { key = "synced" })
+p26 = sort_pos()
+check("sort: «по дате синхронизации» — дефолт по убыванию, новые сверху",
+    p26["Ясно"] < p26["Борзая"] and p26["Борзая"] < p26["Азбука"])
+Storage:write("downloaded_sort", { key = "updated", dir = "asc" })
+p26 = sort_pos()
+check("sort: «по дате обновления на сервере» по возрастанию — старые сверху",
+    p26["Азбука"] < p26["Борзая"] and p26["Борзая"] < p26["Ясно"])
+local sort_dlg26 = plugin25:buildListSortItems("downloaded_sort", {
+    { value = "author",  label = "по автору" },
+    { value = "title",   label = "по названию" },
+    { value = "updated", label = "по дате обновления на сервере" },
+    { value = "synced",  label = "по дате синхронизации" } })
+check("sort: окно «Сортировка» — «Ключ/Направление» с текущими подписями",
+    #sort_dlg26 == 2
+        and sort_dlg26[1].text == "Ключ: по дате обновления на сервере"
+        and sort_dlg26[2].text == "Направление: по возрастанию",
+    tostring(sort_dlg26[1] and sort_dlg26[1].text) .. " / "
+        .. tostring(sort_dlg26[2] and sort_dlg26[2].text))
+Storage:write("downloaded_sort", {})
+Storage:removeWork(901) Storage:removeWork(902) Storage:removeWork(903)
+end -- do (g2: сортировка скачанных)
+
 -- h) платные книги: качаются только доступные главы (по требованию
 -- пользователя) — бесплатные первые N; закрытые из манифеста не дёргаются
 local paid_chapters = { { id = 1 }, { id = 2 }, { id = 3 }, { id = 4 } }
