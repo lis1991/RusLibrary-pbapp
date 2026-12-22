@@ -837,14 +837,58 @@ local function chapterTextError(item, fallback)
 end
 
 --[[
-Текст главы мобильным API: GET /v1/work/{workId}/chapter/{chapterId}/text
-(Bearer). Ответ — ChapterText { id, title, text, … }: text — готовый
-HTML-фрагмент, расшифровка и веб-сессия не нужны (в отличие от веб-ридера).
-Возвращает тот же контракт, что fetchChapterWeb: { ok, html }. transport =
-true помечает сбои «права не при чём» (сеть, пустой текст) — по ним
-fetchChapter уходит в веб-фолбэк.
+Расшифровка ChapterText (v1): text приходит ЗАШИФРОВАННЫМ — base64-строка
+над бинарной шифровкой (проверено живым сервером 2026-12-22: внутри
+base64 чистый алфавит, а декодированные байты — не utf8-текст и не HTML;
+веб-схема rev(secret).."@_@"..userId на них не даёт читаемого текста,
+точная производная ключа в мобильном приложении не документирована).
+Поэтому пробуем штатную расшифровку key+userId и СТРОГО проверяем
+результат: ≥95% печатных юнитов в начале и закрывающие абзацы «</p>» —
+XOR не «падает» и статистически в 30+ КБ мусора всегда найдётся одиночный
+«<», одной подстроки недостаточно. Не прошедший проверку текст не попадает
+в кеш читалки — fetchChapter уходит на веб-фолбэк (transport = true).
 ]]
-function AuthorTodayClient:getChapterTextV1(work_id, chapter_id)
+local function decryptChapterItem(item, user_id)
+    if type(item.key) ~= "string" or item.key == "" then
+        return { ok = false, transport = true,
+            error = "Сервер не передал ключ расшифровки главы (ChapterText.key)" }
+    end
+    if not user_id then
+        return { ok = false, transport = true,
+            error = "Не известен userId для расшифровки текста" }
+    end
+    local ok, html = pcall(ATUtils.decryptChapterText, item.text, item.key, tostring(user_id))
+    if not ok then
+        return { ok = false, transport = true,
+            error = "Ошибка расшифровки главы: " .. tostring(html) }
+    end
+    if type(html) ~= "string" or html:find("</p>", 1, true) == nil then
+        return { ok = false, transport = true,
+            error = "Расшифрованный текст главы не похож на HTML главы" }
+    end
+    local n, printable = 0, 0
+    for _, cp in ipairs(ATUtils.utf8_decode(html)) do
+        n = n + 1
+        if (cp >= 0x20 and cp ~= 0x7F) or cp == 0x09 or cp == 0x0A
+            or cp == 0x0D or cp >= 0xA0 then
+            printable = printable + 1
+        end
+        if n >= 500 then break end
+    end
+    if n == 0 or printable / n < 0.95 then
+        return { ok = false, transport = true,
+            error = "Расшифрованный текст главы не читается (схема шифрования v1)" }
+    end
+    return { ok = true, html = html, title = item.title }
+end
+
+--[[
+Текст главы мобильным API: GET /v1/work/{workId}/chapter/{chapterId}/text
+(Bearer). Ответ — ChapterText { id, title, text, key, … }; расшифровка —
+decryptChapterItem (ключ key + userId из аргумента или хранилища; без
+него остаётся веб-фолбэк).
+]]
+function AuthorTodayClient:getChapterTextV1(work_id, chapter_id, user_id)
     local prepared = self:ensureApiToken()
     if not prepared.ok then
         return { ok = false, transport = true,
@@ -869,14 +913,18 @@ function AuthorTodayClient:getChapterTextV1(work_id, chapter_id)
         return { ok = false, transport = true,
             error = chapterTextError(item, "Пустой текст главы (API)") }
     end
-    return { ok = true, html = item.text, title = item.title }
+    if not user_id then
+        user_id = Storage:read("user_id")
+    end
+    return decryptChapterItem(item, user_id)
 end
 
 --[[
 Тексты глав батчем: GET /v1/work/{workId}/chapter/many-texts?ids[0]=…
 (Bearer, формат ids[i] — как в проверенном meta-info). Ответ — массив
 ChapterTextBatchResult: у каждой главы свой isSuccessful/code, ошибка одной
-главы не валит остальные. Возвращает { ok, texts = { [id] = {ok, html} |
+главы не валит остальные; тексты зашифрованы (key + userId из хранилища,
+decryptChapterItem). Возвращает { ok, texts = { [id] = {ok, html} |
 {ok=false, error} } }; id — строкой, как ключи кеша глав.
 ]]
 function AuthorTodayClient:getManyChapterTexts(work_id, chapter_ids)
@@ -907,10 +955,11 @@ function AuthorTodayClient:getManyChapterTexts(work_id, chapter_ids)
         return { ok = false, error = "Некорректный ответ many-texts" }
     end
     local texts = {}
+    local user_id = Storage:read("user_id")
     for _, item in ipairs(decoded) do
         if type(item) == "table" and item.id ~= nil then
             if item.isSuccessful and type(item.text) == "string" and item.text ~= "" then
-                texts[tostring(item.id)] = { ok = true, html = item.text, title = item.title }
+                texts[tostring(item.id)] = decryptChapterItem(item, user_id)
             else
                 texts[tostring(item.id)] = {
                     ok = false,
