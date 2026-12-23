@@ -5,6 +5,9 @@
 # Куда положить:  .github/workflows/pocketbook-build.yml
 # Как запустить:  ТОЛЬКО вручную: вкладка Actions -> "PocketBook build (manual)"
 #                 -> Run workflow -> target=universal (по умолчанию) -> Run.
+#                 release=false (по умолчанию) — ZIP остаётся артефактом
+#                 прогона: скачал, попробовал на устройстве; release=true —
+#                 после зелёных smoke-тестов создаётся Release.
 #                 Автозапусков нет вовсе: push-триггер удалён (v8).
 # Результат:      ОДИН универсальный ZIP (v14): payload softfp + hardfloat,
 #                 лаунчер сам выбирает нужный — ставится на любую читалку.
@@ -188,6 +191,19 @@
 #   (pocketbook / pocketbookhf в .ci/build_jobs.yml) и раздаёт ПО
 #   ОТДЕЛЬНЫМ ZIP; один app с двумя payload — подход YBX/pbchess.
 #
+# v16 — Release по выбору (запрос 2026-12-23): раньше КАЖДЫЙ прогон безусловно
+#   публиковал релиз на rolling-тег continuous_N — пробные сборки замусоривали
+#   Releases. Теперь в форме запуска есть чекбокс release:
+#   - false (по умолчанию): ZIP остаётся АРТЕФАКТОМ прогона — скачайте,
+#     попробуйте на устройстве, релиз не создаётся вовсе;
+#   - true: тот же ZIP уходит в Release с тегом v<дата>-r<номер> — но только
+#     после ОБЯЗАТЕЛЬНОГО гейта: smoke-тесты Lua в том же прогоне обязаны
+#     дать «0 fail» (шаг в job package; упали — run красный, релиза нет,
+#     артефакт остаётся для отладки). Релиз разрешён только из main и только
+#     для target=universal: в релиз попадает проверенная РАБОЧАЯ копия,
+#     не тестовая. В notes — commit, строка «Итого» smoke и checksums.sha256;
+#     ZIP релиза и артефакт прогона — один и тот же файл.
+#
 # Осознанные отличия от KOReader:
 #   - LuaJIT собирается ванильный, без патчей KOReader: Lua-код плагина
 #     совместим с LuaJIT 5.1 как есть.
@@ -199,7 +215,7 @@
 name: PocketBook build (manual)
 
 permissions:
-  contents: write   # публикация ZIP в Releases (rolling-тег continuous)
+  contents: write   # создание Release — только при release=true (тег v<дата>-r<номер>)
 
 on:
   workflow_dispatch:
@@ -221,6 +237,16 @@ on:
         type: boolean
         required: false
         default: true
+      release:
+        # false — ZIP только на странице прогона (Assets): скачайте, попробуйте
+        # на устройстве; для релиза потом запустите ещё раз с release=true
+        # из main. true — тот же ZIP после зелёных smoke-тестов уходит в
+        # Releases (тег v<дата>-r<номер>; notes: commit, «Итого» smoke, sha256).
+        # Только main и только universal: см. шаг "Release preflight".
+        description: 'Создать Release (иначе — только артефакт прогона для пробы)'
+        type: boolean
+        required: false
+        default: false
   # Пуш-триггера НЕТ (v8): сборка запускается ТОЛЬКО кнопкой Run workflow
   # на этой форме, при пуше ничего не происходит.
 
@@ -593,6 +619,23 @@ jobs:
           command -v zip >/dev/null 2>&1 \
             || { apt-get update -qq $APT_OPTS && apt-get install -y -qq $APT_OPTS zip; }
 
+      - name: Release preflight (только universal и только из main)
+        # Отказ РАНЬШЕ упаковки и любой публикации: релиз собирается из main
+        # (рабочая ветка, не тестовая) и только universal — один ZIP обязан
+        # покрывать оба ABI. Пробная сборка из побочной ветки / с другим
+        # target остаётся артефактом прогона, Releases не касается.
+        run: |
+          set -e
+          if [ "${{ inputs.release }}" != "true" ]; then
+            echo "release=false: ZIP останется артефактом прогона — скачайте и попробуйте на устройстве."
+            exit 0
+          fi
+          [ "${{ inputs.target }}" = "universal" ] \
+            || { echo "::error::Release только для target=universal: один ZIP обязан покрывать оба ABI"; exit 1; }
+          [ "$GITHUB_REF" = "refs/heads/main" ] \
+            || { echo "::error::Release только из main: в форме запуска «Use workflow from» выберите main"; exit 1; }
+          echo "release=true: после зелёных smoke будет создан Release."
+
       - name: Download payloads (обе матричные ветки или одна)
         uses: actions/download-artifact@v4
         with:
@@ -643,28 +686,73 @@ jobs:
           ( cd stage && zip -qr "../dist/${APP}-pb-${{ github.run_number }}-${SHORT_SHA}-${{ inputs.target }}.zip" applications )
           ls -lh dist/
 
-      - name: Upload artifact
+      - name: Smoke-тесты Lua — гейт релиза (0 fail обязателен)
+        # «Рабочая копия, а не тестовая»: smoke гоняет lua/ на мок-хосте
+        # ровно как локально (tests/smoke_test.lua), в ЭТОМ же прогоне, до
+        # релиза. Упал — run красный, релиза нет, артефакт остаётся на
+        # странице прогона (для отладки).
+        id: smoke
+        run: |
+          set -e
+          APT_OPTS="-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2"
+          command -v luajit >/dev/null 2>&1 \
+            || { apt-get update -qq $APT_OPTS && apt-get install -y -qq $APT_OPTS luajit; }
+          luajit tests/smoke_test.lua > smoke.log 2>&1 || true
+          grep -E '^FAIL' smoke.log | head -10 || true
+          LINE="$(grep -E '^Итого:' smoke.log | tail -1)"
+          echo "smoke_line=${LINE:-нет итоговой строки}" >> "$GITHUB_OUTPUT"
+          tail -1 smoke.log
+          echo "${LINE}" | grep -qE '^Итого: [0-9]+ ok, 0 fail$' \
+            || { echo "::error::Smoke не зелёный (${LINE:-нет итога}) — релиз запрещён"; exit 1; }
+
+      - name: Upload artifact (страница прогона — «проба» на устройстве)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.APP }}-pocketbook-${{ inputs.target }}
           path: dist/*
           if-no-files-found: error
 
-      - name: Publish to Releases (rolling tag "continuous")
-        # ZIP появляется и в Releases (вкладка репо, постоянный адрес),
-        # и на странице прогона (артефакт). Ассеты с тем же именем
-        # перезаписываются; universal ставится на ЛЮБУЮ читалку.
+      - name: Подготовить Release (тег v<дата>-r<номер>, sha256, notes)
+        id: relnotes
+        if: inputs.release == true
+        run: |
+          set -e
+          TAG="v$(date -u +%Y.%m.%d)-r${{ github.run_number }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          ( cd dist && sha256sum ./*.zip > checksums.sha256 )
+          {
+            echo "Универсальный пакет: payload softfp + hardfloat в одном ZIP, лаунчер при запуске сам выбирает ABI. Установка: распаковать ZIP в КОРЕНЬ накопителя (/mnt/ext1)."
+            echo ""
+            echo "- источник: main @ ${{ github.sha }} (релиз разрешён только из main)"
+            echo "- smoke-тесты (гейт этого же прогона): ${{ steps.smoke.outputs.smoke_line }} — в релиз попадает проверенная сборка, не тестовая"
+            echo "- ZIP релиза и артефакт прогона №${{ github.run_number }} — один и тот же файл; контрольная сумма в checksums.sha256"
+          } > dist/release-notes.md
+          cat dist/release-notes.md
+
+      - name: Create Release (только при release=true в форме запуска)
+        if: inputs.release == true
         uses: softprops/action-gh-release@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: continuous_${{ github.run_number }}
-          name: 'RusLibrary — commit ${{ github.run_number }}'
-          body: |
-            Автосборка №${{ github.run_number }}, commit ${{ github.sha }}.
-            Пакет: universal (payload softfp + hardfloat в одном ZIP, лаунчер выбирает нужный при запуске) — ставится на любую PocketBook-читалку.
-            ZIP распаковать в КОРЕНЬ накопителя читалки (появится applications/ruslibrary.app и applications/ruslibrary/).
-          files: dist/*.zip
+          tag_name: ${{ steps.relnotes.outputs.tag }}
+          name: 'Rus.Library ${{ steps.relnotes.outputs.tag }} (universal)'
+          body_path: dist/release-notes.md
+          files: |
+            dist/*.zip
+            dist/checksums.sha256
           fail_on_unmatched_files: true
-          overwrite_files: true
           make_latest: 'true'
+
+      - name: Итог прогона (GitHub Summary)
+        if: always()
+        run: |
+          if [ "${{ inputs.release }}" = "true" ]; then
+            echo "Режим: **Release + артефакт**" >> "$GITHUB_STEP_SUMMARY"
+            echo "Release: вкладка Releases, тег \`${{ steps.relnotes.outputs.tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Режим: **только артефакт** (проба; для релиза — прогон с release=true)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "Артефакт: ${{ env.APP }}-pocketbook-${{ inputs.target }} (Assets этой страницы)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Smoke: ${{ steps.smoke.outputs.smoke_line }}" >> "$GITHUB_STEP_SUMMARY"
