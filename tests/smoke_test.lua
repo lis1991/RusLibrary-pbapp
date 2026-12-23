@@ -173,6 +173,18 @@ local mock_routes = {
               '[{"id":22,"workId":123,"title":"гл 22","sortOrder":1,' ..
               '"textLength":100,"isAvailable":true}]'
       end },
+    -- поиск по сайту: страница 1 — фикстура с rel=next, страница 2 — без
+    -- (пагинация сайта закончилась); запросы уходят в requests_seen —
+    -- по ним проверяется %-кодирование кириллицы и пробела в q=
+    { pattern = "author%.today/search%?category=works",
+      response = function(url)
+          requests_seen[#requests_seen + 1] = { url = url, method = "GET" }
+          local html = plug("search_works_page.html")
+          if url:find("&page=", 1, true) then
+              html = html:gsub(' rel="next"', "")
+          end
+          return 200, { ["content-type"] = "text/html" }, html
+      end },
 }
 
 local mock_state = { font = nil,       -- шрифт и т.п.
@@ -1672,6 +1684,78 @@ os.remove(vjson27) os.remove(backup27)
 DesktopReg27.view_json_path_override = nil
 DesktopReg27.exec_dir_override = nil
 end -- do (g3: desktopreg)
+
+-- g4) поиск по сайту (требование 2026-12-22: «есть ли у ВСЕХ модулей
+-- поиск» — у Author.Today поиска по сайту не было вовсе, только фильтр
+-- по своей библиотеке)
+do
+local ATWebParse28 = require("ATWebParse")
+local parsed28 = ATWebParse28.parseSearchWorksPage(plug("search_works_page.html"))
+check("search: parseSearchWorksPage — 10 работ, поля первой строки, next_page",
+    #parsed28.works == 10
+        and parsed28.works[1].id == "110003"
+        and parsed28.works[1].title == "Ведьмак"
+        and parsed28.works[1].author == "Сахаров Василий"
+        and parsed28.works[1].author_login == "avtor4"
+        and parsed28.works[1].size == 584394
+        and parsed28.works[1].price == 100
+        and parsed28.works[1].status == "весь текст"
+        and parsed28.works[1].finish_time ~= nil
+        and tostring(parsed28.works[1].cover_url)
+            :find("cm.author.today", 1, true) ~= nil
+        and parsed28.next_page ~= nil
+        and tostring(parsed28.next_page):find("page=2", 1, true) ~= nil,
+    tostring(#parsed28.works) .. "/" .. tostring(parsed28.next_page))
+
+-- клиент: страница 1 (rel=next в моке есть), кириллица и пробел в q=
+-- %-кодируются; страница 2 — мок снимает rel=next, пагинация закончилась
+local got28 = Client:getSiteSearchPage("ведьмак тест", 1)
+local search_url28 = requests_seen[#requests_seen].url
+check("search: клиент — ok, 10 работ; кириллица+пробел %-кодируются",
+    got28.ok and #got28.search.works == 10 and got28.search.next_page ~= nil
+        and search_url28:find("q=%%D0%%B2%%D0%%B5%%D0%%B4%%D1%%8C%%D0%%BC"
+            .. "%%D0%%B0%%D0%%BA%%20%%D1%%82%%D0%%B5%%D1%%81%%D1%%82", 1, false) ~= nil,
+    tostring(search_url28))
+local got28b = Client:getSiteSearchPage("ведьмак", 2)
+check("search: страница 2 без rel=next — next_page nil",
+    got28b.ok and #got28b.search.works == 10 and got28b.search.next_page == nil)
+
+-- пункт главного меню
+local has_search28 = false
+for _, it in ipairs(plugin25:buildMainMenuItems()) do
+    if it.text == "Поиск по сайту" then has_search28 = true end
+end
+check("search: пункт «Поиск по сайту» в главном меню", has_search28)
+
+-- окно результатов: та же универсальная раскладка, что у всех списков
+-- (тулбар: вид + сортировка), карточки с бейджами, «Загрузить ещё»
+Storage:write("row_list_view", "cards")
+local ok28, err28 = pcall(function() plugin25:openSiteSearch("ведьмак тест") end)
+local top28 = plugin25._menu_stack and plugin25._menu_stack[#plugin25._menu_stack]
+local items28 = top28 and top28.build() or {}
+check("search: openSiteSearch — окно «Поиск — …», тулбар вид+сортировка, 10+1 пунктов",
+    ok28 and #plugin25._menu_stack > 0
+        and tostring(top28.title):find("Поиск — «ведьмак тест»", 1, true) ~= nil
+        and top28.toggle ~= nil and top28.sort ~= nil
+        and #items28 == 11
+        and tostring(items28[11].text):find("Загрузить ещё", 1, true) ~= nil,
+    tostring(err28) .. "/" .. tostring(top28 and top28.title)
+        .. "/items=" .. tostring(#items28))
+check("search: карточка результата — автор, обложка, «завершена» из статуса сайта",
+    items28[1].card ~= nil
+        and items28[1].card.author == "Сахаров Василий"
+        and items28[1].card.cover_url ~= nil
+        and tostring(items28[1].card.badges or ""):find("завершена", 1, true) ~= nil,
+    tostring(items28[1].card and items28[1].card.author) .. "/"
+        .. tostring(items28[1].card and items28[1].card.badges))
+-- «Загрузить ещё»: страница 2 дописана (20 работ), пункт исчезает — конец
+items28[11].callback()
+local items28b = top28.build()
+check("search: «Загрузить ещё» — 20 работ, пункта больше нет (пагинация кончилась)",
+    #items28b == 20, tostring(#items28b))
+plugin25:closeMenu()
+Storage:write("row_list_view", {})
+end -- do (g4: поиск)
 
 -- h) платные книги: качаются только доступные главы (по требованию
 -- пользователя) — бесплатные первые N; закрытые из манифеста не дёргаются

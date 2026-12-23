@@ -704,6 +704,12 @@ function AuthorToday:buildMainMenuItems()
             self:showDownloadedBooks()
         end,
     }
+    items[#items + 1] = {
+        text = _("Поиск по сайту"),
+        callback = function()
+            self:editSiteSearch()
+        end,
+    }
     local unread_notifications = self:notificationUnreadCount()
     items[#items + 1] = {
         text = unread_notifications > 0
@@ -1488,6 +1494,7 @@ function AuthorToday:editLibrarySearch()
         self:refreshMenu()
     end)
 end
+
 
 -- Список работ, прошедших все фильтры и поиск (обогащённые копии),
 -- отсортированный по текущему ключу и направлению сортировки.
@@ -2507,17 +2514,34 @@ end
 -- строки сайта (id/название/автор/обложка/статусы) маппятся в общую
 -- карточку cardForWork; prefix («1. ») сохраняет порядок цикла в названии.
 function AuthorToday:workRowCardItem(row, prefix, with_cover)
+    -- веб-строки (parseBookRow) несут статус текстом и доступ строкой —
+    -- сводим к общим полям карточки: «весь текст»/«завершен» → завершена,
+    -- «Цена 169 ₽» → price, «Свободный доступ» → бесплатно (price = 0)
+    local is_finished = row.isFinished
+    if is_finished == nil and row.status then
+        local s = tostring(row.status)
+        is_finished = (s == _("весь текст") or s == _("завершён") or s == _("завершен")) and true or nil
+    end
+    local price = row.price
+    if price == nil and row.access then
+        local digits = tostring(row.access):match("Цена%s*([%d%s]+)%s*₽")
+        if digits then
+            price = tonumber((digits:gsub("%s", "")))
+        elseif tostring(row.access):find("Свободный доступ", 1, true) then
+            price = 0
+        end
+    end
     local lib_work = {
         id = row.id,
         title = row.title,
         authorFIO = row.author or row.authorFIO,
         inLibraryState = row.inLibraryState,
-        isFinished = row.isFinished,
+        isFinished = is_finished,
         lastUpdateTime = row.lastUpdateTime or row.update_time,
         lastChapterProgress = row.lastChapterProgress,
         size = row.size,
         coverUrl = row.cover_url,
-        price = row.price,
+        price = price,
         isPurchased = row.isPurchased,
     }
     local work_id = tostring(row.id)
@@ -2566,6 +2590,75 @@ local function buildRowListItems(rows, state, plugin)
     end
     return items
 end
+
+-- Последний запрос поиска сайта: подставляется в диалог по умолчанию
+-- (удобно повторить/поправить запрос).
+function AuthorToday:editSiteSearch()
+    showInputDialog(_("Поиск по сайту"),
+        Storage:read("last_site_search") or "",
+        "название книги или имя автора", nil, function(value)
+        self:openSiteSearch(value)
+    end)
+end
+
+--[[
+Поиск по сайту (категория «works» — полный список работ, страница
+общедоступна: вход не обязателен). Результаты — той же универсальной
+раскладкой, что у остальных списков книг: тулбар с переключателем вида
+и сортировкой («как на сервере» = релевантность поисковика сайта),
+«Загрузить ещё» — пагинация сайта (по ~30 работ на страницу).
+]]
+function AuthorToday:openSiteSearch(query)
+    query = ATUtils.trim(query or "")
+    if query == "" then return end
+    Storage:write("last_site_search", query)
+    networkJob(function()
+        Trapper:info(T(_("Author.Today: поиск «%1»…"), query))
+        local result = Client:getSiteSearchPage(query, 1)
+        Trapper:reset()
+        if not result.ok then
+            showError(result.error, 6)
+            return
+        end
+        local state = {
+            query = query,
+            rows = result.search.works or {},
+            next_page = result.search.next_page,
+            page = 1,
+        }
+        state.load_more = function()
+            networkJob(function()
+                Trapper:info(T(_("Author.Today: поиск «%1»…"), query))
+                local next_result =
+                    Client:getSiteSearchPage(query, (state.page or 1) + 1)
+                Trapper:reset()
+                if not next_result.ok then
+                    showError(next_result.error, 6)
+                    return
+                end
+                for _, row in ipairs(next_result.search.works or {}) do
+                    state.rows[#state.rows + 1] = row
+                end
+                state.next_page = next_result.search.next_page
+                state.page = (state.page or 1) + 1
+                self:refreshMenu()
+            end)
+        end
+        self:openSubmenu(T(_("Поиск — «%1»"), query), function()
+            return buildRowListItems(state.rows, state, self)
+        end, {
+            toggle = self:rowListToggle(),
+            sort = self:rowListSortButton(),
+            card_page_fetch = function(card)
+                return ATCovers.fetch_card(card)
+            end,
+        })
+    end)
+end
+
+-- ------------------------------------------------------------------
+-- Поиск по сайту
+-- ------------------------------------------------------------------
 
 -- Логин текущего пользователя для адресов /u/{login}/… (public pages).
 -- В cookie-режиме он уже в user_name; в токен-режиме сохраняется как

@@ -439,6 +439,14 @@ local function urlDecode(value)
     end):gsub("+", " "))
 end
 
+-- URL-encode параметра запроса: всё кроме unreserved (RFC 3986) — по байтам
+-- UTF-8. Нужно поисковому запросу /search?q=… (кириллица, пробелы, «&»).
+local function urlEncode(value)
+    return (tostring(value):gsub("[^%w%-_%.~]", function(ch)
+        return string.format("%%%02X", string.byte(ch))
+    end))
+end
+
 -- Пытается найти access_token в произвольной вставке. Возвращает nil,
 -- если распознать не удалось (тогда вставка используется как есть).
 local function extractAccessToken(raw)
@@ -1802,6 +1810,22 @@ function AuthorTodayClient:getAuthorWorksPage(login, page)
     local result = self:getUserPage(login, "works", page)
     if not result.ok then return result end
     return { ok = true, page = ATWebParse.parseAuthorWorksPage(result.html) }
+end
+
+--[[
+Поиск по сайту: GET /search?category=works&q=<запрос> (page ≥ 2 → &page=N).
+Категория «works» — полный список найденных работ со страницы поиска
+(сводка /search?q= отдаёт лишь ~12 карточек без пагинации). Страница
+общедоступна — работает и без входа (проверено на живом сайте 2026-12-22),
+куки прикладываются штатно, если есть. Разбор — parseSearchWorksPage.
+]]
+function AuthorTodayClient:getSiteSearchPage(query, page)
+    local url = string.format("%s/search?category=works&q=%s", self.WEB,
+        urlEncode(query))
+    if page and page > 1 then url = url .. "&page=" .. tostring(page) end
+    local result = self:_fetchSitePage(url)
+    if not result.ok then return result end
+    return { ok = true, search = ATWebParse.parseSearchWorksPage(result.html) }
 end
 
 -- Циклы автора /u/{login}/series.

@@ -372,6 +372,8 @@ local function parseBookRow(chunk)
     if genres_block then row.genres = ATUtils.trim(toText(genres_block)) end
     row.size = parseNumber(chunk:match('data%-hint="Размер[^"]*">([^<]+)<'))
     row.sheets = parseDecimal(chunk:match(',%s*([%d%,%.]+)%s*<abbr'))
+    -- цена в строках списков/поиска: <span class="text-bold text-success">100  ₽</span>
+    row.price = parseNumber(chunk:match('text%-bold text%-success">([%d%s]+)%s*₽'))
     row.access = accessLabelOf(chunk)
     row.status = statusLabelOf(chunk)
     row.published_time = hintTime(chunk, "Впервые опубликовано")
@@ -386,6 +388,12 @@ local function parseBookRow(chunk)
     local annotation = chunk:match('class="annotation"[^>]*>([%s%S]-)</div>')
         or chunk:match('class="annotation rich%-text%-content">([%s%S]-)</div>')
     if annotation then row.annotation = ATUtils.trim(toText(annotation)) end
+    -- обложка строки: в поиске она загружена сразу (src), в остальных
+    -- списках лениво (data-src); gif-заглушки lazyload (src="data:image…")
+    -- не должны попадать в cover_url
+    local cover = chunk:match('data%-src="(https://[^"]+)"')
+        or chunk:match('src="(https://cm%.author%.today/[^"]+)"')
+    if cover then row.cover_url = decodeEntities(cover) end
     if not row.id then return nil end
     return row
 end
@@ -717,6 +725,27 @@ end
   { works = parseBookRow[], next_page }
 ]]
 function ATWebParse.parseAuthorWorksPage(html)
+    local result = { works = {} }
+    if type(html) ~= "string" or html == "" or ATWebParse.isChallengePage(html) then
+        return result
+    end
+    for _, chunk in ipairs(chunkBy(html, BOOK_ROW_MARKER)) do
+        local row = parseBookRow(chunk)
+        if row then result.works[#result.works + 1] = row end
+    end
+    result.next_page = nextPageOf(html)
+    return result
+end
+
+--[[
+Страница поиска сайта /search?category=works&q=<запрос> (категория «works» —
+«показать все» со сводной страницы поиска). Страница общедоступна: работает
+и без входа. Разметка — те же строки div.book-row, что у произведений автора
+(страница сверки 2026-12-22: /search?q= — только сводка из ~12 карточек без
+пагинации, категория works — полный список по 30 с ul.pagination).
+  { works = parseBookRow[], next_page }
+]]
+function ATWebParse.parseSearchWorksPage(html)
     local result = { works = {} }
     if type(html) ~= "string" or html == "" or ATWebParse.isChallengePage(html) then
         return result
