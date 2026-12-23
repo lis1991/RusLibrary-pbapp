@@ -18,8 +18,9 @@ PocketBook (<накопитель>/system/config/desktop/view.json).
   2) читает и разбирает JSON (yb_json — чистый Lua, работает и на ПК в
      тестах). БИТЫЙ файл не трогает: чинить чужой конфиг «перепишу как
      думаю» нельзя — только журнал;
-  3) записи U_RusLibrary нет или она устарела (другой path/title/icon) —
-     добавляет/обновляет. Перед ПЕРВОЙ записью оригинал копируется в
+  3) записи U_RusLibrary нет или она устарела (другой path/title/icon/
+     focused_icon) — добавляет/обновляет (миграция старого формата тоже
+     отсюда). Перед ПЕРВОЙ записью оригинал копируется в
      view.json.backup-ruslibrary (ровно один раз: повторные запуски не
      затирают бэкап своей «свежей» версией);
   4) если ни одна группа "view"."groups" не ссылается на U_RusLibrary —
@@ -27,9 +28,8 @@ PocketBook (<накопитель>/system/config/desktop/view.json).
   5) ПРОВЕРЯЕТ результат перечитыванием файла с диска: запись обязана
      декодироваться с нужным path. Не сошлось — возвращает файл из
      памяти (байты до правки) и пишет ошибку в журнал.
-Приложение запускается пользователями и через ярлык прошивки, и напрямую
-(системный system/bin/ruslibrary.app) — регистрация идемпотентна и тиха:
-при уже верной записи ни один байт конфига не переписывается.
+Регистрация идемпотентна и тиха: при уже верной записи ни один байт
+конфига не переписывается.
 
 На рабочем столе имя/иконка появятся после перезапуска прошивки (десктоп
 читает view.json при старте, перечитывать его из работающего приложения
@@ -46,13 +46,33 @@ M.view_json_path_override = nil
 
 local APP_KEY = "U_RusLibrary"
 local APP_TITLE = "Rus.Library"
--- Вход пакета: лаунчер applications/ruslibrary.app (pbapp.sh — выбор
--- payload по float-ABI), иконка задачи рядом с бинарями. Пути в view.json —
--- ОТНОСИТЕЛЬНО корня накопителя (пример из документации конфига:
--- "path": "applications/my_app.app").
-local APP_PATH = "applications/ruslibrary.app"
-local APP_ICON = "applications/ruslibrary/icon.bmp"
 local DEFAULT_ROOT = "/mnt/ext1"
+
+-- ПУТИ В view.json — АБСОЛЮТНЫЕ. Живой прогон 2026-12-23 (видео с
+-- устройства): запись с относительным path («applications/ruslibrary.app»)
+-- прошивка читает — плитка с именем и нашей иконкой появляется, — но ПО
+-- ЗАПУСКУ относительный path не резолвит: тап, дефолтная иконка — и
+-- возврат на стол; лога нет, т.е. приложение даже не стартовало (из меню
+-- «Приложения» тот же лаунчер запускается). Рабочий пример того же
+-- поколения устройств (KOReader на Era): в view.json пути — абсолютные
+-- /mnt/ext1/... (jjrrw174/PocketBook-Desktop-and-App-Customizations).
+-- focused_icon ОБЯЗАТЕЛЕН: без него прошивка при тапе рисует дефолтную
+-- иконку из темы («моргает дефолтом»), хотя обычная icon — наша.
+-- Вход пакета: лаунчер applications/ruslibrary.app (pbapp.sh — выбор
+-- payload по float-ABI); icon — наша иконка задачи, focused_icon — её
+-- инвертированная копия (стиль «нажатой» плитки: светлый фон → тёмный,
+-- рисунок → светлый; тот же приём в паре koreader.bmp / _f.bmp у
+-- KOReader). Обе иконки обязаны быть в ZIP (Makefile/workflow).
+local function app_entry(root)
+    local app = root .. "/applications/ruslibrary.app"
+    local dir = root .. "/applications/ruslibrary"
+    return {
+        path = app,
+        title = APP_TITLE,
+        icon = { path = dir .. "/icon.bmp" },
+        focused_icon = { path = dir .. "/icon_focused.bmp" },
+    }
+end
 
 local host = require("host")
 
@@ -91,23 +111,25 @@ local function write_file(path, data)
     return true
 end
 
--- Наша запись в формате конфига: ровно те поля, что документированы в
--- самом view.json (_comment): path (обязателен), title (обязателен),
--- icon (объект { path }). visible не пишем — по умолчанию "1".
+-- Наша запись в формате конфига: path и title (обязательны), icon и
+-- focused_icon — объекты { path } (форма «object path» из _comment
+-- самого view.json). visible не пишем — по умолчанию "1".
 local function our_entry()
-    return {
-        path = APP_PATH,
-        title = APP_TITLE,
-        icon = { path = APP_ICON },
-    }
+    return app_entry(storage_root())
 end
 
--- Запись верна (идемпотентный случай): и path, и title, и icon совпадают.
-local function entry_matches(entry)
+-- Запись верна (идемпотентный случай): path, title, icon и focused_icon
+-- совпадают с текущим форматом. Старая запись (относительные пути,
+-- нет focused_icon) НЕ совпадает → «updated» → перезаписывается при
+-- первом запуске новой версии.
+local function entry_matches(entry, root)
+    local want = app_entry(root)
     return type(entry) == "table"
-        and entry.path == APP_PATH
-        and entry.title == APP_TITLE
-        and type(entry.icon) == "table" and entry.icon.path == APP_ICON
+        and entry.path == want.path
+        and entry.title == want.title
+        and type(entry.icon) == "table" and entry.icon.path == want.icon.path
+        and type(entry.focused_icon) == "table"
+        and entry.focused_icon.path == want.focused_icon.path
 end
 
 -- Группа, в которую допишем ярлык: первая из "view"."groups" (обычно
@@ -141,13 +163,15 @@ end
     message = string? }
   ok         — запись уже верна, файл не переписывался;
   registered — записи не было, добавили (первая регистрация, есть бэкап);
-  updated    — запись была, но stale (другой path/title/icon) — обновили;
+  updated    — запись была, но stale (другой path/title/icon/focused_icon)
+               — обновили;
   absent     — файла нет: создали минимальный с одним приложением;
   corrupt    — файл не декодируется: НЕ тронут;
   error      — запись/проверка не удались, файл откатен (или не создан).
 ]]
 function M.ensure_registered()
     local path = M.view_json_path()
+    local root = storage_root()
     local original = read_file(path)
 
     if original == nil then
@@ -191,7 +215,7 @@ function M.ensure_registered()
     if type(config.applications) ~= "table" then config.applications = {} end
     local current = config.applications[APP_KEY]
     local status
-    if entry_matches(current) then
+    if entry_matches(current, root) then
         -- идемпотентный случай: байт в файл не пишем
         local group_ok = true
         local view = config.view
@@ -211,7 +235,16 @@ function M.ensure_registered()
         status = "updated"
     end
 
-    config.applications[APP_KEY] = our_entry()
+    local entry = our_entry()
+    -- Диагностика «дефолтной иконки»: файлы иконок обязаны существовать —
+    -- иначе прошивка покажет дефолт, и это будет видно только в журнале.
+    for _, icon in ipairs({ entry.icon.path, entry.focused_icon.path }) do
+        if read_file(icon) == nil then
+            host.log("desktopreg: иконки нет на диске: " .. tostring(icon)
+                .. " — десктоп покажет дефолтную")
+        end
+    end
+    config.applications[APP_KEY] = entry
     local group = first_group(config)
     if group and not referenced_by_any_group(config) then
         local apps = group.apps
@@ -261,7 +294,8 @@ function M.verify(path)
     local json = require("yb_json")
     local config = json.decode(data)
     local entry = type(config) == "table" and config.applications
-    return entry_matches(type(entry) == "table" and entry[APP_KEY] or nil)
+    return entry_matches(type(entry) == "table" and entry[APP_KEY] or nil,
+        storage_root())
 end
 
 function M.encode(config)

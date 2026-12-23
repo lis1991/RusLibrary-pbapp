@@ -1630,10 +1630,13 @@ local r27 = DesktopReg27.ensure_registered()
 local cfg27 = body27() and jdecode27(body27())
 check("desktopreg: нет view.json — создан минимальный, запись+ярлык, verify ok",
     r27.status == "absent" and type(cfg27) == "table"
-        and cfg27.applications.U_RusLibrary.path == "applications/ruslibrary.app"
+        and cfg27.applications.U_RusLibrary.path
+            == "/mnt/ext1/applications/ruslibrary.app"
         and cfg27.applications.U_RusLibrary.title == "Rus.Library"
         and cfg27.applications.U_RusLibrary.icon.path
-            == "applications/ruslibrary/icon.bmp"
+            == "/mnt/ext1/applications/ruslibrary/icon.bmp"
+        and cfg27.applications.U_RusLibrary.focused_icon.path
+            == "/mnt/ext1/applications/ruslibrary/icon_focused.bmp"
         and cfg27.view.groups[1].apps[1] == "U_RusLibrary"
         and DesktopReg27.verify() == true,
     tostring(r27.status) .. "/" .. tostring(r27.message))
@@ -1661,16 +1664,20 @@ check("desktopreg: живой конфиг — мы добавлены, чужо
         and cfg27c.view.groups[2].apps[1] == "PB_Chess"
         and readFile(backup27) ~= nil,
     tostring(r27c.status) .. "/" .. tostring(r27c.message))
--- 4) stale запись (другой path, нет иконки) → обновлена на правильную;
---    повторная правка БЭКАП НЕ затирает (он про исходное состояние)
+-- 4) stale запись (относительный путь старого формата, нет focused_icon)
+--    → обновлена на правильную; повторная правка БЭКАП НЕ затирает
+--    (он про исходное состояние)
 os.remove(backup27)
 put27('{"applications":{"U_RusLibrary":{"path":"old/app","title":"Old"}},'
     .. '"view":{"groups":[{"title":"@General","apps":["U_RusLibrary"]}]}}')
 local r27d = DesktopReg27.ensure_registered()
+local cfg27d = jdecode27(body27())
 check("desktopreg: stale запись — обновлена (updated), verify ok",
     r27d.status == "updated"
-        and jdecode27(body27()).applications.U_RusLibrary.path
-            == "applications/ruslibrary.app"
+        and cfg27d.applications.U_RusLibrary.path
+            == "/mnt/ext1/applications/ruslibrary.app"
+        and cfg27d.applications.U_RusLibrary.focused_icon.path
+            == "/mnt/ext1/applications/ruslibrary/icon_focused.bmp"
         and DesktopReg27.verify() == true,
     tostring(r27d.status))
 -- 5) битый JSON — файл НЕ тронут
