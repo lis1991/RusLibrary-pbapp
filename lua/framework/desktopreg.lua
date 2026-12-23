@@ -27,7 +27,17 @@ PocketBook (<накопитель>/system/config/desktop/view.json).
      дописывает приложение в первую группу (обычно «@General»);
   5) ПРОВЕРЯЕТ результат перечитыванием файла с диска: запись обязана
      декодироваться с нужным path. Не сошлось — возвращает файл из
-     памяти (байты до правки) и пишет ошибку в журнал.
+     памяти (байты до правки) и пишет ошибку в журнал;
+  6) system/bin/ruslibrary.app — запасной вход для прошивок БЕЗ
+     «плиточного» десктопа (v15 не возит его в ZIP). Прошивка с view.json
+     показывает в меню приложений и applications/*.app, и
+     system/bin/*.app — второй вход там дубль. Поэтому: view.json НЕ БЫЛО
+     (прошивка без десктопа) — создаём system/bin-вход сами
+     (mkdir/chmod через os.execute); плиточный десктоп ПОДТВЕРЖДЁН
+     (в конфиге есть ссылки PB_* на приложения прошивки — в applications
+     или в ярлыках групп) — наш system/bin-файл лишний и удаляется, но
+     ТОЛЬКО если его содержимое — ровно наш скрипт (из v14 ZIP или
+     созданный нами). Чужой/изменённый файл не трогаем.
 Регистрация идемпотентна и тиха: при уже верной записи ни один байт
 конфига не переписывается.
 
@@ -43,6 +53,7 @@ local M = {}
 -- ДО первого вызова. На устройстве всегда умолчания.
 M.exec_dir_override = nil
 M.view_json_path_override = nil
+M.system_bin_path_override = nil
 
 local APP_KEY = "U_RusLibrary"
 local APP_TITLE = "Rus.Library"
@@ -109,6 +120,106 @@ local function write_file(path, data)
     f:write(data)
     f:close()
     return true
+end
+
+-- system/bin-вход: содержимое — ровно скрипт из v14 ZIP
+-- (host/pbapp-system.sh, бит-в-бит: и созданный нами, и оставшийся от
+-- старой установки файл неотличим — это и есть признак «наш» при уборке).
+-- Длинная строка начинается с перевода строки: Lua его съедает, байты
+-- совпадают с файлом (в конце "$@"\n).
+local SYSTEM_BIN_BODY = [[
+#!/bin/sh
+# system/bin-вход universal-пакета Rus.Library (как system_koreader.app у
+# KOReader: system/bin/koreader.app -> applications/koreader.app). Прошивка
+# показывает в меню приложений и system/bin/*.app, и applications/*.app —
+# оба входа ведут в один лаунчер.
+exec /mnt/ext1/applications/ruslibrary.app "$@"
+]]
+
+function M.system_bin_path()
+    if M.system_bin_path_override then return M.system_bin_path_override end
+    return storage_root() .. "/system/bin/ruslibrary.app"
+end
+
+-- Для нестандартного корня — тот же скрипт с переписанным путём (на
+-- устройстве root == /mnt/ext1 → байты совпадают с SYSTEM_BIN_BODY).
+local function system_bin_body(root)
+    if root == DEFAULT_ROOT then return SYSTEM_BIN_BODY end
+    return (SYSTEM_BIN_BODY:gsub("/mnt/ext1/applications/ruslibrary%.app",
+        root .. "/applications/ruslibrary.app"))
+end
+
+local function is_our_system_bin(data)
+    return data == SYSTEM_BIN_BODY
+        or data == system_bin_body(storage_root())
+end
+
+-- Создать system/bin-вход (прошивка без view.json). Best-effort: неудача
+-- не валит регистрацию — это лишь дополнительный вход в меню приложений.
+local function create_system_bin()
+    local path = M.system_bin_path()
+    local data = read_file(path)
+    if data ~= nil then
+        if is_our_system_bin(data) then return true end
+        host.log("desktopreg: system/bin занят чужим файлом — не трогаю: "
+            .. path)
+        return false
+    end
+    local dir = path:match("^(.*)/[^/]+$") or "."
+    os.execute("mkdir -p '" .. dir .. "'")
+    if not write_file(path, system_bin_body(storage_root())) then
+        host.log("desktopreg: system/bin вход не записался: " .. path)
+        return false
+    end
+    os.execute("chmod 755 '" .. path .. "'")
+    host.log("desktopreg: создан system/bin вход (view.json у прошивки не "
+        .. "было): " .. path)
+    return true
+end
+
+-- Убрать наш system/bin-вход (плиточный десктоп подтверждён записями PB_*
+-- в конфиге). Удаляем только байт-в-бит свой скрипт; чужой — журнал и нет.
+local function remove_system_bin()
+    local path = M.system_bin_path()
+    local data = read_file(path)
+    if data == nil then return true end
+    if not is_our_system_bin(data) then
+        host.log("desktopreg: system/bin файл не наш — не трогаю: " .. path)
+        return false
+    end
+    os.remove(path)
+    host.log("desktopreg: лишний system/bin вход удалён (десктоп есть): "
+        .. path)
+    return true
+end
+
+-- Плиточный десктоп подтверждён: в конфиге есть ссылки на приложения
+-- прошивки PB_* — в таблице applications ИЛИ в ярлыках групп. (В реальном
+-- view.json 6.x applications содержит только _comment и пользовательские
+-- U_* — имена PB_* перечислены в группах; наш минимальный конфиг не имеет
+-- ни того ни другого, поэтому freshly-созданный нами файл старую прошивку
+-- не «докажет».)
+local function firmware_desktop_confirmed(config)
+    local apps = type(config) == "table" and config.applications
+    if type(apps) == "table" then
+        for key in pairs(apps) do
+            if type(key) == "string" and key:find("^PB_") then return true end
+        end
+    end
+    local view = type(config) == "table" and config.view
+    local groups = type(view) == "table" and view.groups
+    if type(groups) ~= "table" then return false end
+    for _, group in ipairs(groups) do
+        local gapps = type(group) == "table" and group.apps
+        if type(gapps) == "table" then
+            for _, key in ipairs(gapps) do
+                if type(key) == "string" and key:find("^PB_") then
+                    return true
+                end
+            end
+        end
+    end
+    return false
 end
 
 -- Наша запись в формате конфига: path и title (обязательны), icon и
@@ -196,6 +307,8 @@ function M.ensure_registered()
         end
         local check = M.verify(path)
         if check then
+            -- прошивки без view.json = без плиточного десктопа: fallback
+            create_system_bin()
             return { status = "absent" }
         end
         -- не подтвердилось — не оставляем полусозданный файл
@@ -226,6 +339,7 @@ function M.ensure_registered()
             group_ok = referenced_by_any_group(config)
         end
         if group_ok then
+            if firmware_desktop_confirmed(config) then remove_system_bin() end
             return { status = "ok" }
         end
         status = "updated"
@@ -278,6 +392,7 @@ function M.ensure_registered()
     end
 
     if M.verify(path) then
+        if firmware_desktop_confirmed(config) then remove_system_bin() end
         return { status = status }
     end
     -- перечитанное не совпало — откат к исходным байтам

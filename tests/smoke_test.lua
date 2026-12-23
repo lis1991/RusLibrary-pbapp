@@ -678,14 +678,17 @@ check("Storage:writeFile пишет файл", Storage:writeFile(fpath, xml) and
 print("-- app.lua")
 
 -- desktopreg (хук EVT_INIT) в тестах пишет во ВРЕМЕННЫЙ файл — не в
--- /mnt/ext1 тестовой машины. Оверрайды ставим на ЕДИНЫЙ экземпляр модуля
--- (package.loaded), который подхватит app.lua; локалы — в do-блоке
--- (лимит LuaJIT: 200 локалов на чанк).
+-- /mnt/ext1 тестовой машины (это касается и system/bin-входа: иначе тест
+-- сделал бы mkdir /mnt/ext1/system/bin на ПК). Оверрайды ставим на ЕДИНЫЙ
+-- экземпляр модуля (package.loaded), который подхватит app.lua; локалы —
+-- в do-блоке (лимит LuaJIT: 200 локалов на чанк).
 do
 local DesktopReg = require("desktopreg")
 os.remove(TMP .. "/view_app_hook.json")
 os.remove(TMP .. "/view_app_hook.json.backup-ruslibrary")
+os.remove(TMP .. "/sbin_hook/ruslibrary.app")
 DesktopReg.view_json_path_override = TMP .. "/view_app_hook.json"
+DesktopReg.system_bin_path_override = TMP .. "/sbin_hook/ruslibrary.app"
 DesktopReg.exec_dir_override = "/mnt/ext1/applications/ruslibrary"
 end
 
@@ -1616,18 +1619,23 @@ end -- do (g2: сортировка скачанных)
 do
 local vjson27 = TMP .. "/view_unit.json"
 local backup27 = vjson27 .. ".backup-ruslibrary"
+local sbin27 = TMP .. "/sbin_unit/ruslibrary.app"
 local DesktopReg27 = require("desktopreg")
 DesktopReg27.view_json_path_override = vjson27
+DesktopReg27.system_bin_path_override = sbin27
 DesktopReg27.exec_dir_override = "/mnt/ext1/applications/ruslibrary"
 local jdecode27 = require("yb_json").decode
 local function put27(text)
     local f = io.open(vjson27, "wb") f:write(text) f:close()
 end
 local function body27() return readFile(vjson27) end
--- 1) файла нет → минимальный конфиг с записью и ярлыком, verify прошёл
-os.remove(vjson27) os.remove(backup27)
+-- 1) файла нет → минимальный конфиг с записью и ярлыком, verify прошёл;
+--    прошивка без view.json = без плиточного десктопа → создан и
+--    system/bin-вход (запасной вход в меню приложений)
+os.remove(vjson27) os.remove(backup27) os.remove(sbin27)
 local r27 = DesktopReg27.ensure_registered()
 local cfg27 = body27() and jdecode27(body27())
+local sbin_body27 = readFile(sbin27)
 check("desktopreg: нет view.json — создан минимальный, запись+ярлык, verify ok",
     r27.status == "absent" and type(cfg27) == "table"
         and cfg27.applications.U_RusLibrary.path
@@ -1638,13 +1646,22 @@ check("desktopreg: нет view.json — создан минимальный, з�
         and cfg27.applications.U_RusLibrary.focused_icon.path
             == "/mnt/ext1/applications/ruslibrary/icon_focused.bmp"
         and cfg27.view.groups[1].apps[1] == "U_RusLibrary"
-        and DesktopReg27.verify() == true,
-    tostring(r27.status) .. "/" .. tostring(r27.message))
--- 2) идемпотентность: повтор — ok, файл бит-в-бит тот же
+        and DesktopReg27.verify() == true
+        and sbin_body27 ~= nil
+        and sbin_body27:find("^#!/bin/sh") ~= nil
+        and sbin_body27:find("exec /mnt/ext1/applications/ruslibrary%.app",
+                              1, false) ~= nil,
+    tostring(r27.status) .. "/" .. tostring(r27.message)
+        .. "/sbin=" .. tostring(sbin_body27 ~= nil))
+-- 2) идемпотентность: повтор — ok, файл бит-в-бит тот же; записей PB_* в
+--    конфиге нет (десктоп не подтверждён) → system/bin-вход СОХРАНЁН
+--    (на старой прошивке он и нужен; иначе первый же повтор удалил бы
+--    то, что создал первый запуск)
 local bytes27 = body27()
 local r27b = DesktopReg27.ensure_registered()
 check("desktopreg: повторный запуск — ok, файл не переписывался",
-    r27b.status == "ok" and body27() == bytes27)
+    r27b.status == "ok" and body27() == bytes27
+        and readFile(sbin27) ~= nil)
 -- 3) живой конфиг с PB-приложениями и _comment: нас добавили, чужое цело,
 --    мы в первой группе, бэкап исходника появился
 os.remove(vjson27) os.remove(backup27)
@@ -1662,8 +1679,10 @@ check("desktopreg: живой конфиг — мы добавлены, чужо
         and cfg27c.applications.U_RusLibrary.title == "Rus.Library"
         and cfg27c.view.groups[1].apps[3] == "U_RusLibrary"
         and cfg27c.view.groups[2].apps[1] == "PB_Chess"
-        and readFile(backup27) ~= nil,
-    tostring(r27c.status) .. "/" .. tostring(r27c.message))
+        and readFile(backup27) ~= nil
+        and readFile(sbin27) == nil,
+    tostring(r27c.status) .. "/" .. tostring(r27c.message)
+        .. "/sbin удалён=" .. tostring(readFile(sbin27) == nil))
 -- 4) stale запись (относительный путь старого формата, нет focused_icon)
 --    → обновлена на правильную; повторная правка БЭКАП НЕ затирает
 --    (он про исходное состояние)
@@ -1686,10 +1705,46 @@ local broken27 = body27()
 local r27e = DesktopReg27.ensure_registered()
 check("desktopreg: битый конфиг — corrupt, байты не изменились",
     r27e.status == "corrupt" and body27() == broken27)
+-- 6) ЧУЖОЙ system/bin-файл при подтверждённом десктопе (PB_* есть):
+--    не наш — не трогаем, регистрация при этом штатно завершается
+local foreign27 = "#!/bin/sh\n# чужой скрипт — не наш\nexec /bin/true \"$@\"\n"
+local f27 = io.open(sbin27, "wb") f27:write(foreign27) f27:close()
+put27('{"applications":{"PB_Calc":{"title":"c"},'
+    ..'"U_RusLibrary":{"path":"old/app","title":"Old"}},'
+    ..'"view":{"groups":[{"title":"@General","apps":["U_RusLibrary"]}]}}')
+local r27f = DesktopReg27.ensure_registered()
+check("desktopreg: чужой system/bin — не тронут при подтверждённом десктопе",
+    r27f.status == "updated" and readFile(sbin27) == foreign27,
+    tostring(r27f.status))
+-- 7) идемпотентный ok при подтверждённом десктопе — тот же отказ
+local r27g = DesktopReg27.ensure_registered()
+check("desktopreg: ok + подтверждённый десктоп — чужой system/bin цел",
+    r27g.status == "ok" and readFile(sbin27) == foreign27,
+    tostring(r27g.status))
+-- 8) форма РЕАЛЬНОГО view.json 6.x: applications — только _comment и U_*,
+--    имена PB_* живут в ЯРЛЫКАХ групп; наш файл (байт-в-бит скрипт v14)
+--    удаляется и в этой форме
+local ours27 = [[
+#!/bin/sh
+# system/bin-вход universal-пакета Rus.Library (как system_koreader.app у
+# KOReader: system/bin/koreader.app -> applications/koreader.app). Прошивка
+# показывает в меню приложений и system/bin/*.app, и applications/*.app —
+# оба входа ведут в один лаунчер.
+exec /mnt/ext1/applications/ruslibrary.app "$@"
+]]
+put27('{"applications":{"_comment":["x"],'
+    ..'"U_RusLibrary":{"path":"old/app","title":"Old"}},'
+    ..'"view":{"groups":[{"title":"@General","apps":["PB_AudioBooks","U_RusLibrary"]}]}}')
+local f27b = io.open(sbin27, "wb") f27b:write(ours27) f27b:close()
+local r27h = DesktopReg27.ensure_registered()
+check("desktopreg: PB_* только в группах — десктоп подтверждён, наш system/bin удалён",
+    r27h.status == "updated" and readFile(sbin27) == nil,
+    tostring(r27h.status))
 -- уборка и сброс оверрайдов (секция 8 пользуется своим путём)
-os.remove(vjson27) os.remove(backup27)
+os.remove(vjson27) os.remove(backup27) os.remove(sbin27)
 DesktopReg27.view_json_path_override = nil
 DesktopReg27.exec_dir_override = nil
+DesktopReg27.system_bin_path_override = nil
 end -- do (g3: desktopreg)
 
 -- g4) поиск по сайту (требование 2026-12-22: «есть ли у ВСЕХ модулей

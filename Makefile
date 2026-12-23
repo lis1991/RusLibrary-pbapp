@@ -109,7 +109,9 @@ luajit:
 # набором из CI.
 # system/bin/<имя>.app убран (v15): второй вход на прошивке 6.x — лишний
 # дубль в меню приложений; плитке десктопа (view.json) и запуску он не
-# нужен (плитка пускает applications/ruslibrary.app напрямую).
+# нужен (плитка пускает applications/ruslibrary.app напрямую). На прошивках
+# БЕЗ view.json (нет плиточного десктопа) вход создаёт сам desktopreg при
+# первом запуске приложения (lua/framework/desktopreg.lua).
 package: $(APP_NAME)
         @rm -rf stage
         @mkdir -p stage/$(APP_DIR)/lua

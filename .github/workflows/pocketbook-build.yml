@@ -634,7 +634,8 @@ jobs:
           fi
           # Лаунчер: applications/<APP>.app выбирает payload по ABI
           # (host/pbapp.sh). system/bin/<APP>.app убран (v15): на прошивке
-          # 6.x это лишний дубль в меню приложений.
+          # 6.x это лишний дубль в меню приложений — на прошивках без
+          # view.json вход создаёт сам desktopreg при первом запуске.
           cp host/pbapp.sh "stage/applications/${APP}.app"
           chmod +x "stage/applications/${APP}.app"
           SHORT_SHA="${GITHUB_SHA::7}"
