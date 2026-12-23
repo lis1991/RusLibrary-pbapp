@@ -76,29 +76,29 @@ LDFLAGS   := -o $(APP_NAME) \
 .PHONY: pb package desktop-check luajit sqlite webp clean
 
 pb: | $(APP_NAME)
-        @test -n "$(PBSDK)" || { echo "ОШИБКА: укажите PBSDK=<путь к SDK-B288> (или используйте docker-образ из форка pocketbook-coolreader)"; exit 1; }
-        @test -f "$(WEBP_DIR)/src/webp/config.h" || { echo "ОШИБКА: нет libwebp — сначала 'make webp' (декод WebP для обложек)"; exit 1; }
-        @echo "OK"
+	@test -n "$(PBSDK)" || { echo "ОШИБКА: укажите PBSDK=<путь к SDK-B288> (или используйте docker-образ из форка pocketbook-coolreader)"; exit 1; }
+	@test -f "$(WEBP_DIR)/src/webp/config.h" || { echo "ОШИБКА: нет libwebp — сначала 'make webp' (декод WebP для обложек)"; exit 1; }
+	@echo "OK"
 
 $(APP_NAME): host/main.c host/http.c host/pbdb.c host/crashlog.c host/webp_conv.c \
              host/inkview_stub.h $(SQLITE_C) $(WEBP_C)
-        @test -n "$(PBSDK)" || { echo "ОШИБКА: укажите PBSDK=<путь к SDK-B288>"; exit 1; }
-        @test -f "$(WEBP_DIR)/src/dec/webp_dec.c" || { echo "ОШИБКА: нет libwebp — сначала 'make webp' (декод WebP для обложек)"; exit 1; }
-        $(CC) $(CFLAGS) host/main.c host/http.c host/pbdb.c host/crashlog.c \
-                host/webp_conv.c $(WEBP_C) $(SQLITE_C) $(LDFLAGS)
-        @echo "OK: $(APP_NAME) собран"
+	@test -n "$(PBSDK)" || { echo "ОШИБКА: укажите PBSDK=<путь к SDK-B288>"; exit 1; }
+	@test -f "$(WEBP_DIR)/src/dec/webp_dec.c" || { echo "ОШИБКА: нет libwebp — сначала 'make webp' (декод WebP для обложек)"; exit 1; }
+	$(CC) $(CFLAGS) host/main.c host/http.c host/pbdb.c host/crashlog.c \
+	host/webp_conv.c $(WEBP_C) $(SQLITE_C) $(LDFLAGS)
+	@echo "OK: $(APP_NAME) собран"
 
 # LuaJIT 2.1 для ARM: стандартная кросс-сборка LuaJIT (HOST_CC — хостовый gcc).
 # ВАЖНО: ABI прошивки PocketBook — softfp; флаги под конкретный SDK сверяйте
 # со сборкой LuaJIT в koreader-base (там тот же шаг для таргета pocketbook).
 luajit:
-        git clone --depth 1 -b v2.1 https://github.com/LuaJIT/LuaJIT.git $(LUAJIT_DIR)
-        $(MAKE) -C $(LUAJIT_DIR) clean
-        $(MAKE) -C $(LUAJIT_DIR) -j4 \
-                HOST_CC="gcc" \
-                CC="$(CC)" \
-                CROSS=$(CROSS) \
-                TARGET_SYS=Linux
+	git clone --depth 1 -b v2.1 https://github.com/LuaJIT/LuaJIT.git $(LUAJIT_DIR)
+	$(MAKE) -C $(LUAJIT_DIR) clean
+	$(MAKE) -C $(LUAJIT_DIR) -j4 \
+	HOST_CC="gcc" \
+	CC="$(CC)" \
+	CROSS=$(CROSS) \
+	TARGET_SYS=Linux
 
 # Пакет: applications/<имя>/ — раскладка приложений PocketBook
 # (распаковка в корень /mnt/ext1).
@@ -113,57 +113,67 @@ luajit:
 # БЕЗ view.json (нет плиточного десктопа) вход создаёт сам desktopreg при
 # первом запуске приложения (lua/framework/desktopreg.lua).
 package: $(APP_NAME)
-        @rm -rf stage
-        @mkdir -p stage/$(APP_DIR)/lua
-        cp $(APP_NAME) stage/$(APP_DIR)/
-        cp host/pbapp.sh stage/applications/$(APP_NAME).app
-        # Весь каталог lua/ целиком — как в CI (cp -a lua/.): не только *.lua
-        # и shim/, но и поставляемые шрифты FreeSans.ttf / UnifontExMono.ttf
-        # (ui.lua открывает их полным путём <exec_dir>/lua/...).
-        cp -a lua/. stage/$(APP_DIR)/lua/
-        @if [ -f ca-cert.pem ]; then cp ca-cert.pem stage/$(APP_DIR)/; \
-        else echo "ВНИМАНИЕ: нет ca-cert.pem — HTTPS будет работать без проверки цепочки (см. README)"; fi
-        # Иконка задачи рядом с бинарем (как в CI-упаковке): main.c грузит её
-        # на EVT_INIT через LoadBitmap(); без файла работает встроенный fallback.
-        @if [ -f assets/icon.bmp ]; then cp assets/icon.bmp stage/$(APP_DIR)/icon.bmp; \
-        else echo "ВНИМАНИЕ: нет assets/icon.bmp — задача останется без иконки (есть встроенный fallback)"; fi
-        # Иконки рабочего стола: icon_focused.bmp — инвертированный вариант
-        # (view.json: focused_icon; без него прошивка при тапе моргнёт дефолтом).
-        @if [ -f assets/icon_focused.bmp ]; then cp assets/icon_focused.bmp stage/$(APP_DIR)/icon_focused.bmp; \
-        else echo "ВНИМАНИЕ: нет assets/icon_focused.bmp — плитка десктопа при тапе покажет дефолт"; fi
-        chmod +x stage/applications/$(APP_NAME).app stage/$(APP_DIR)/$(APP_NAME)
-        cd stage && zip -r ../$(APP_NAME).zip applications
-        @echo "OK: $(APP_NAME).zip — распаковать в корень /mnt/ext1"
+	@rm -rf stage
+	@mkdir -p stage/$(APP_DIR)/lua
+	cp $(APP_NAME) stage/$(APP_DIR)/
+	cp host/pbapp.sh stage/applications/$(APP_NAME).app
+	# Весь каталог lua/ целиком — как в CI (cp -a lua/.): не только *.lua
+	# и shim/, но и поставляемые шрифты FreeSans.ttf / UnifontExMono.ttf
+	# (ui.lua открывает их полным путём <exec_dir>/lua/...).
+	cp -a lua/. stage/$(APP_DIR)/lua/
+	@if [ -f ca-cert.pem ]; then cp ca-cert.pem stage/$(APP_DIR)/; \
+	else echo "ВНИМАНИЕ: нет ca-cert.pem — HTTPS будет работать без проверки цепочки (см. README)"; fi
+	# Иконка задачи рядом с бинарем (как в CI-упаковке): main.c грузит её
+	# на EVT_INIT через LoadBitmap(); без файла работает встроенный fallback.
+	@if [ -f assets/icon.bmp ]; then cp assets/icon.bmp stage/$(APP_DIR)/icon.bmp; \
+	else echo "ВНИМАНИЕ: нет assets/icon.bmp — задача останется без иконки (есть встроенный fallback)"; fi
+	# Иконки рабочего стола: icon_focused.bmp — инвертированный вариант
+	# (view.json: focused_icon; без него прошивка при тапе моргнёт дефолтом).
+	@if [ -f assets/icon_focused.bmp ]; then cp assets/icon_focused.bmp stage/$(APP_DIR)/icon_focused.bmp; \
+	else echo "ВНИМАНИЕ: нет assets/icon_focused.bmp — плитка десктопа при тапе покажет дефолт"; fi
+	# CRLF-гвард: sh-скрипты пакета прошивка исполняет только с LF
+	# (shebang «#!/bin/sh^M» не находится — приложение не стартует).
+	# Ловим заражение ещё на сборке (Windows-копия без пере-чекейта
+	# после .gitattributes), а не на устройстве. grep -I пропускает
+	# бинари (payload, .bmp).
+	@cr=$$(grep -rIl -e "$$(printf '\r')" stage 2>/dev/null | head -1); \
+	if [ -n "$$cr" ]; then \
+	  echo "ОШИБКА: CRLF в $${cr} — упаковка прервана (прошивка исполняет sh только с LF; см. .gitattributes)"; \
+	  exit 1; \
+	fi
+	chmod +x stage/applications/$(APP_NAME).app stage/$(APP_DIR)/$(APP_NAME)
+	cd stage && zip -r ../$(APP_NAME).zip applications
+	@echo "OK: $(APP_NAME).zip — распаковать в корень /mnt/ext1"
 
 # SQLite-амальгамация: один файл sqlite3.c (+ sqlite3.h), PUBLIC DOMAIN.
 # Ничего не собираем — компилируется прямо в бинарь хоста (как LuaJIT/curl).
 sqlite:
-        curl -fsSL --retry 3 -o /tmp/sqlite-amalgamation.zip "$(SQLITE_URL)"
-        unzip -q -o /tmp/sqlite-amalgamation.zip -d $(SQLITE_DIR)/..
+	curl -fsSL --retry 3 -o /tmp/sqlite-amalgamation.zip "$(SQLITE_URL)"
+	unzip -q -o /tmp/sqlite-amalgamation.zip -d $(SQLITE_DIR)/..
 
 # libwebp: релизный тарбол 1.5.0; собираем только декод (см. WEBP_C выше).
 # Репозиторий libwebp не содержит config.h (его генерирует configure) —
 # копируем заглушку host/webp_config.h: все фичи-макросы опциональны,
 # дефолт — портируемый C без SIMD (NEON/SSE включаются компилятором сами).
 webp:
-        curl -fsSL --retry 3 -o /tmp/libwebp.tgz "$(WEBP_URL)"
-        rm -rf $(WEBP_DIR) && mkdir -p $(WEBP_DIR)
-        tar -xzf /tmp/libwebp.tgz -C $(WEBP_DIR) --strip-components=1
-        cp host/webp_config.h $(WEBP_DIR)/src/webp/config.h
-        test -f $(WEBP_DIR)/src/dec/webp_dec.c
-        test -f $(WEBP_DIR)/src/webp/config.h
+	curl -fsSL --retry 3 -o /tmp/libwebp.tgz "$(WEBP_URL)"
+	rm -rf $(WEBP_DIR) && mkdir -p $(WEBP_DIR)
+	tar -xzf /tmp/libwebp.tgz -C $(WEBP_DIR) --strip-components=1
+	cp host/webp_config.h $(WEBP_DIR)/src/webp/config.h
+	test -f $(WEBP_DIR)/src/dec/webp_dec.c
+	test -f $(WEBP_DIR)/src/webp/config.h
 
 # Проверка синтаксиса на ПК без PocketBook SDK: подставной inkview_stub.h,
 # настоящие заголовки LuaJIT, libcurl и SQLite.
 #   make desktop-check LUAJIT_INC=<src LuaJIT> CURL_INC=<include curl> [SQLITE_DIR=<амальгамация>]
 desktop-check:
-        gcc -fsyntax-only -std=gnu99 -Wall -DAT_HOST_DESKTOP \
-                -DAT_DEFAULT_DATA_DIR="\"$(DATA_DIR)\"" -DAT_APP_DIR="\"/mnt/ext1/$(APP_DIR)\"" \
-                -I$(LUAJIT_INC) -I$(CURL_INC) -I$(SQLITE_DIR) \
-                -I$(WEBP_DIR) -I$(WEBP_DIR)/src \
-                host/main.c host/http.c host/pbdb.c host/crashlog.c host/webp_conv.c
-        @echo "OK: синтаксис C-хоста корректен"
+	gcc -fsyntax-only -std=gnu99 -Wall -DAT_HOST_DESKTOP \
+	-DAT_DEFAULT_DATA_DIR="\"$(DATA_DIR)\"" -DAT_APP_DIR="\"/mnt/ext1/$(APP_DIR)\"" \
+	-I$(LUAJIT_INC) -I$(CURL_INC) -I$(SQLITE_DIR) \
+	-I$(WEBP_DIR) -I$(WEBP_DIR)/src \
+	host/main.c host/http.c host/pbdb.c host/crashlog.c host/webp_conv.c
+	@echo "OK: синтаксис C-хоста корректен"
 
 clean:
-        rm -f $(APP_NAME) $(APP_NAME).zip
-        rm -rf stage
+	rm -f $(APP_NAME) $(APP_NAME).zip
+	rm -rf stage

@@ -1650,7 +1650,8 @@ check("desktopreg: нет view.json — создан минимальный, з�
         and sbin_body27 ~= nil
         and sbin_body27:find("^#!/bin/sh") ~= nil
         and sbin_body27:find("exec /mnt/ext1/applications/ruslibrary%.app",
-                              1, false) ~= nil,
+                              1, false) ~= nil
+        and sbin_body27:find("\r", 1, true) == nil,
     tostring(r27.status) .. "/" .. tostring(r27.message)
         .. "/sbin=" .. tostring(sbin_body27 ~= nil))
 -- 1b) байты конфига — формат прошивки (образец с устройства, 2026-12-23):
@@ -1774,6 +1775,16 @@ local r27h = DesktopReg27.ensure_registered()
 check("desktopreg: PB_* только в группах — десктоп подтверждён, наш system/bin удалён",
     r27h.status == "updated" and readFile(sbin27) == nil,
     tostring(r27h.status))
+-- 8b) CRLF-вариант нашего шима (установка с Windows-копией desktopreg до
+--     рантайм-гварда) тоже «наш»: сравнение по LF-нормализованным байтам —
+--     при подтверждённом десктопе удаляется, как и LF-версия
+local f27c = io.open(sbin27, "wb")
+f27c:write((ours27:gsub("\n", "\r\n")))
+f27c:close()
+local r27i = DesktopReg27.ensure_registered()
+check("desktopreg: CRLF-вариант нашего шима — тоже наш, удалён",
+    r27i.status == "ok" and readFile(sbin27) == nil,
+    tostring(r27i.status))
 -- уборка и сброс оверрайдов (секция 8 пользуется своим путём)
 os.remove(vjson27) os.remove(backup27) os.remove(sbin27)
 DesktopReg27.view_json_path_override = nil

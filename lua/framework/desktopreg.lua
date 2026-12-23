@@ -135,14 +135,19 @@ end
 -- старой установки файл неотличим — это и есть признак «наш» при уборке).
 -- Длинная строка начинается с перевода строки: Lua его съедает, байты
 -- совпадают с файлом (в конце "$@"\n).
-local SYSTEM_BIN_BODY = [[
+-- Long-bracket тянет переводы строк БАЙТАМИ из исходника: из CRLF-копии
+-- desktopreg.lua (Windows поверх без пере-чекейта после .gitattributes)
+-- шим вышел бы CRLF — а прошивка исполняет sh только с LF (shebang
+-- «#!/bin/sh\r» не находится). Нормализация при определении — шим всегда
+-- LF; gsub в скобках — один результат, без счётчика.
+local SYSTEM_BIN_BODY = ([[
 #!/bin/sh
 # system/bin-вход universal-пакета Rus.Library (как system_koreader.app у
 # KOReader: system/bin/koreader.app -> applications/koreader.app). Прошивка
 # показывает в меню приложений и system/bin/*.app, и applications/*.app —
 # оба входа ведут в один лаунчер.
 exec /mnt/ext1/applications/ruslibrary.app "$@"
-]]
+]]):gsub("\r", "")
 
 function M.system_bin_path()
     if M.system_bin_path_override then return M.system_bin_path_override end
@@ -158,6 +163,10 @@ local function system_bin_body(root)
 end
 
 local function is_our_system_bin(data)
+    -- По LF-нормализованным байтам: CRLF-шим от старой установки (исходник
+    -- desktopreg был в CR LF до рантайм-гварда) тоже «наш» — при
+    -- подтверждённом десктопе удалится, а не останется мёртвым входом.
+    data = (data:gsub("\r", ""))
     return data == SYSTEM_BIN_BODY
         or data == system_bin_body(storage_root())
 end
