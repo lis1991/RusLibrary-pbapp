@@ -59,30 +59,38 @@ local APP_KEY = "U_RusLibrary"
 local APP_TITLE = "Rus.Library"
 local DEFAULT_ROOT = "/mnt/ext1"
 
--- ПУТИ В view.json — АБСОЛЮТНЫЕ. Живой прогон 2026-12-23 (видео с
--- устройства): запись с относительным path («applications/ruslibrary.app»)
--- прошивка читает — плитка с именем и нашей иконкой появляется, — но ПО
--- ЗАПУСКУ относительный path не резолвит: тап, дефолтная иконка — и
--- возврат на стол; лога нет, т.е. приложение даже не стартовало (из меню
--- «Приложения» тот же лаунчер запускается). Рабочий пример того же
--- поколения устройств (KOReader на Era): в view.json пути — абсолютные
--- /mnt/ext1/... (jjrrw174/PocketBook-Desktop-and-App-Customizations).
+-- Формат записи — из РАБОЧЕГО образца пользователя (плитка стартует).
+-- path — АБСОЛЮТНЫЙ: живой прогон 2026-12-23 (видео с устройства) —
+-- запись с относительным path («applications/ruslibrary.app») прошивка
+-- читает (плитка с именем и нашей иконкой появляется), но ПО ЗАПУСКУ
+-- относительный path не резолвит: тап, дефолтная иконка — и возврат на
+-- стол; лога нет, т.е. приложение даже не стартовало (из меню
+-- «Приложения» тот же лаунчер запускается). У KOReader на том же
+-- поколении устройств path в view.json тоже абсолютный
+-- (jjrrw174/PocketBook-Desktop-and-App-Customizations).
+-- Иконки — ОТНОСИТЕЛЬНЫЕ (от корня накопителя с конфигом): именно так в
+-- рабочем образце пользователя и в примерах _comment самого view.json
+-- (форма «object path»: { "path": "applications/icons/…bmp" }).
 -- focused_icon ОБЯЗАТЕЛЕН: без него прошивка при тапе рисует дефолтную
 -- иконку из темы («моргает дефолтом»), хотя обычная icon — наша.
+-- Порядок ключей записи — как в рабочем образце: focused_icon, path,
+-- icon, title; писатель encode() сериализует таблицу с метатаблицей
+-- __entry ровно в этом порядке.
 -- Вход пакета: лаунчер applications/ruslibrary.app (pbapp.sh — выбор
 -- payload по float-ABI); icon — наша иконка задачи, focused_icon — её
 -- инвертированная копия (стиль «нажатой» плитки: светлый фон → тёмный,
 -- рисунок → светлый; тот же приём в паре koreader.bmp / _f.bmp у
 -- KOReader). Обе иконки обязаны быть в ZIP (Makefile/workflow).
+local ENTRY_KEY_ORDER = { "focused_icon", "path", "icon", "title" }
+
 local function app_entry(root)
-    local app = root .. "/applications/ruslibrary.app"
-    local dir = root .. "/applications/ruslibrary"
-    return {
-        path = app,
-        title = APP_TITLE,
-        icon = { path = dir .. "/icon.bmp" },
+    local dir = "applications/ruslibrary"
+    return setmetatable({
         focused_icon = { path = dir .. "/icon_focused.bmp" },
-    }
+        path = root .. "/applications/ruslibrary.app",
+        icon = { path = dir .. "/icon.bmp" },
+        title = APP_TITLE,
+    }, { __entry = ENTRY_KEY_ORDER })
 end
 
 local host = require("host")
@@ -224,7 +232,8 @@ end
 
 -- Наша запись в формате конфига: path и title (обязательны), icon и
 -- focused_icon — объекты { path } (форма «object path» из _comment
--- самого view.json). visible не пишем — по умолчанию "1".
+-- самого view.json), пути иконок — относительные. visible не пишем —
+-- по умолчанию "1".
 local function our_entry()
     return app_entry(storage_root())
 end
@@ -352,9 +361,11 @@ function M.ensure_registered()
     local entry = our_entry()
     -- Диагностика «дефолтной иконки»: файлы иконок обязаны существовать —
     -- иначе прошивка покажет дефолт, и это будет видно только в журнале.
+    -- Пути иконок в записи ОТНОСИТЕЛЬНЫЕ — на диск смотрим от корня.
     for _, icon in ipairs({ entry.icon.path, entry.focused_icon.path }) do
-        if read_file(icon) == nil then
-            host.log("desktopreg: иконки нет на диске: " .. tostring(icon)
+        local disk = icon:sub(1, 1) == "/" and icon or root .. "/" .. icon
+        if read_file(disk) == nil then
+            host.log("desktopreg: иконки нет на диске: " .. tostring(disk)
                 .. " — десктоп покажет дефолтную")
         end
     end
@@ -413,9 +424,119 @@ function M.verify(path)
         storage_root())
 end
 
-function M.encode(config)
+-- ------------------------------------------------------------------
+-- Запись конфига байтами прошивки. Формат — рабочий образец с устройства
+-- пользователя (и view.json KOReader того же поколения устройств,
+-- jjrrw174/PocketBook-Desktop-and-App-Customizations):
+--   * ТОЛЬКО LF: сырое \r в файл не попадает никогда (пользователь 2026-12-23:
+--     конфиг с CR LF прошивка не принимает); \r внутри строковых значений
+--     уходит «\r»-последовательностью — экранирование делает yb_json;
+--   * отступ — табуляция, члены «"ключ": значение», файл кончается «}\n»;
+--   * «object path» ({ "path": … }) — однострочники, как в _comment;
+--   * массивы объектов — со слитной «[{» (как «groups» в образце),
+--     массивы скаляров — по элементу на строку, пустой массив — «[]»;
+--   * ключи нашей записи (метатаблица __entry) — в порядке рабочего
+--     образца (focused_icon, path, icon, title); прочие объекты — по
+--     алфавиту: байты детерминированы, повторная правка даёт тот же файл.
+-- yb_json остаётся кодеком DECODE (verify) и экранирования скаляров —
+-- раскладку байтов конфига он не задаёт (там компактный однострочник).
+-- ------------------------------------------------------------------
+
+local function scalar_json(value)
     local json = require("yb_json")
-    return json.encode(config)
+    return json.encode(value)
+end
+
+-- Пустая таблица — [] (как «apps»: [] в образце), таблица с [1] —
+-- массив, остальное — объект.
+local function is_array(t)
+    return t[1] ~= nil or next(t) == nil
+end
+
+-- «object path» из _comment: объект с единственным строковым "path".
+local function is_path_object(t)
+    if type(t) ~= "table" or t[1] ~= nil then return false end
+    local count = 0
+    for k, v in pairs(t) do
+        if k ~= "path" or type(v) ~= "string" then return false end
+        count = count + 1
+    end
+    return count == 1
+end
+
+local function sorted_keys(t)
+    local keys = {}
+    for k in pairs(t) do keys[#keys + 1] = k end
+    table.sort(keys, function(a, b)
+        local ta, tb = type(a), type(b)
+        if ta ~= tb then return ta < tb end
+        return a < b
+    end)
+    return keys
+end
+
+-- Ключи записи: __entry (порядок образца) первыми, незнакомые ключи
+-- дописываются по алфавиту — данные не теряются.
+local function entry_keys(t)
+    local order = getmetatable(t).__entry
+    local keys, seen = {}, {}
+    for _, k in ipairs(order) do
+        if rawget(t, k) ~= nil then
+            keys[#keys + 1] = k
+            seen[k] = true
+        end
+    end
+    for _, k in ipairs(sorted_keys(t)) do
+        if not seen[k] then keys[#keys + 1] = k end
+    end
+    return keys
+end
+
+local function enc(value, depth)
+    if depth > 64 then return nil, "слишком глубокая вложенность" end
+    if type(value) ~= "table" then return scalar_json(value) end
+    if is_path_object(value) then
+        local piece, err = scalar_json(value.path)
+        if piece == nil then return nil, err end
+        return '{ "path": ' .. piece .. ' }'
+    end
+    local ind = string.rep("\t", depth)
+    local closing = string.rep("\t", depth - 1)
+    if is_array(value) then
+        local pieces = {}
+        for i = 1, #value do
+            local piece, err = enc(value[i], depth + 1)
+            if piece == nil then return nil, err end
+            pieces[i] = piece
+        end
+        if #pieces == 0 then return "[]" end
+        if type(value[1]) == "table" then
+            -- массив объектов: «[{» слитно, как «groups» в образце
+            local out = { "[" .. pieces[1] }
+            for i = 2, #pieces do
+                out[#out + 1] = ",\n" .. ind .. pieces[i]
+            end
+            out[#out + 1] = "\n" .. closing .. "]"
+            return table.concat(out)
+        end
+        for i = 1, #pieces do pieces[i] = ind .. pieces[i] end
+        return "[\n" .. table.concat(pieces, ",\n") .. "\n" .. closing .. "]"
+    end
+    local mt = getmetatable(value)
+    local keys = mt and mt.__entry and entry_keys(value) or sorted_keys(value)
+    local members = {}
+    for i, k in ipairs(keys) do
+        local piece, err = enc(value[k], depth + 1)
+        if piece == nil then return nil, err end
+        members[i] = ind .. scalar_json(k) .. ": " .. piece
+    end
+    return "{\n" .. table.concat(members, ",\n") .. "\n" .. closing .. "}"
+end
+
+function M.encode(config)
+    local text, err = enc(config, 1)
+    if text == nil then return nil, err end
+    return text .. "\n"
 end
 
 return M

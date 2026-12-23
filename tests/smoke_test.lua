@@ -1642,9 +1642,9 @@ check("desktopreg: нет view.json — создан минимальный, з�
             == "/mnt/ext1/applications/ruslibrary.app"
         and cfg27.applications.U_RusLibrary.title == "Rus.Library"
         and cfg27.applications.U_RusLibrary.icon.path
-            == "/mnt/ext1/applications/ruslibrary/icon.bmp"
+            == "applications/ruslibrary/icon.bmp"
         and cfg27.applications.U_RusLibrary.focused_icon.path
-            == "/mnt/ext1/applications/ruslibrary/icon_focused.bmp"
+            == "applications/ruslibrary/icon_focused.bmp"
         and cfg27.view.groups[1].apps[1] == "U_RusLibrary"
         and DesktopReg27.verify() == true
         and sbin_body27 ~= nil
@@ -1653,6 +1653,28 @@ check("desktopreg: нет view.json — создан минимальный, з�
                               1, false) ~= nil,
     tostring(r27.status) .. "/" .. tostring(r27.message)
         .. "/sbin=" .. tostring(sbin_body27 ~= nil))
+-- 1b) байты конфига — формат прошивки (образец с устройства, 2026-12-23):
+--     только LF (ни одного CR), отступ табуляцией, ключи записи в порядке
+--     рабочего образца (focused_icon → path → icon → title), иконки
+--     относительные, «object path» — однострочники, файл кончается «}\n»
+local bytes1b = body27()
+local p_fi = bytes1b:find(
+    '"focused_icon": { "path": "applications/ruslibrary/icon_focused.bmp" }',
+    1, true)
+local p_pa = bytes1b:find(
+    '"path": "/mnt/ext1/applications/ruslibrary.app"', 1, true)
+local p_ic = bytes1b:find(
+    '"icon": { "path": "applications/ruslibrary/icon.bmp" }', 1, true)
+local p_ti = bytes1b:find('"title": "Rus.Library"', 1, true)
+check("desktopreg: байты — только LF, табы, порядок ключей рабочего образца",
+    bytes1b:find("\r", 1, true) == nil
+        and bytes1b:find("\t\t\"U_RusLibrary\": {", 1, true) ~= nil
+        and p_fi ~= nil and p_pa ~= nil and p_ic ~= nil and p_ti ~= nil
+        and p_fi < p_pa and p_pa < p_ic and p_ic < p_ti
+        and bytes1b:sub(-2) == "}\n",
+    "CR=" .. tostring(bytes1b:find("\r", 1, true) ~= nil)
+        .. " fi/pa/ic/ti=" .. tostring(p_fi) .. "/" .. tostring(p_pa)
+        .. "/" .. tostring(p_ic) .. "/" .. tostring(p_ti))
 -- 2) идемпотентность: повтор — ok, файл бит-в-бит тот же; записей PB_* в
 --    конфиге нет (десктоп не подтверждён) → system/bin-вход СОХРАНЁН
 --    (на старой прошивке он и нужен; иначе первый же повтор удалил бы
@@ -1696,9 +1718,21 @@ check("desktopreg: stale запись — обновлена (updated), verify o
         and cfg27d.applications.U_RusLibrary.path
             == "/mnt/ext1/applications/ruslibrary.app"
         and cfg27d.applications.U_RusLibrary.focused_icon.path
-            == "/mnt/ext1/applications/ruslibrary/icon_focused.bmp"
+            == "applications/ruslibrary/icon_focused.bmp"
         and DesktopReg27.verify() == true,
     tostring(r27d.status))
+-- 4b) миграция байт-в-байт в формат прошивки: в переписанном файле нет
+--     ни одного CR, ключи записи — в порядке образца
+local bytes4b = body27()
+local q_fi = bytes4b:find('"focused_icon"', 1, true)
+local q_pa = bytes4b:find('"path"', 1, true)
+local q_ic = bytes4b:find('"icon"', 1, true)
+local q_ti = bytes4b:find('"title"', 1, true)
+check("desktopreg: переписанный файл — LF без CR, порядок ключей образца",
+    bytes4b:find("\r", 1, true) == nil
+        and q_fi ~= nil and q_pa ~= nil and q_ic ~= nil and q_ti ~= nil
+        and q_fi < q_pa and q_pa < q_ic and q_ic < q_ti,
+    "CR=" .. tostring(bytes4b:find("\r", 1, true) ~= nil))
 -- 5) битый JSON — файл НЕ тронут
 put27('{"applications": { БИТЫЙ')
 local broken27 = body27()
