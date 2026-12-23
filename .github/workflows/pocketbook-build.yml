@@ -179,8 +179,9 @@
 #   2. job package: из артефактов + lua/ + host/pbapp.sh собирается ОДИН
 #      ZIP: applications/ruslibrary.app — ЛАУНЧЕР (выбор payload пробным
 #      запуском --abi-probe: бинарь чужого ABI падает ещё на ld.so, свой
-#      отвечает «abi-ok» до InkViewMain и получает exec — main.c),
-#      system/bin/ruslibrary.app — host/pbapp-system.sh;
+#      отвечает «abi-ok» до InkViewMain и получает exec — main.c).
+#      system/bin-вход убран: на прошивке 6.x это лишний дубль в меню
+#      приложений, плитка десктопа (view.json) пускает applications-вход.
 #   3. exec_dir в main.c: если <dirname>/<base> не каталог, берём
 #      dirname(exe) — payload лежит ВНУТРИ каталога приложения.
 #   Для справки: KOReader собирает те же два ABI ОТДЕЛЬНЫМИ jobs
@@ -618,6 +619,13 @@ jobs:
           else
             echo "::warning::Нет assets/icon.bmp — задача останется без иконки"
           fi
+          # Focused-иконка рабочего стола (view.json: focused_icon):
+          # инвертированный вариант — без него прошивка при тапе моргнёт дефолтом.
+          if [ -f assets/icon_focused.bmp ]; then
+            cp assets/icon_focused.bmp "stage/applications/${APP}/icon_focused.bmp"
+          else
+            echo "::warning::Нет assets/icon_focused.bmp — плитка десктопа при тапе покажет дефолт"
+          fi
           # CA-бандл для HTTPS (его ищет host/http.c по AT_APP_DIR).
           if [ -f ca-cert.pem ]; then
             cp ca-cert.pem "stage/applications/${APP}/"
@@ -625,18 +633,13 @@ jobs:
             echo "::warning::Нет ca-cert.pem в корне репо — HTTPS будет работать без проверки цепочки (MVP-режим http.c)"
           fi
           # Лаунчер: applications/<APP>.app выбирает payload по ABI
-          # (host/pbapp.sh); system/bin/<APP>.app — обёртка на него.
-          # stage/system/bin создаём ЗДЕСЬ: download-artifact приносит
-          # только stage/applications/<APP>/, а cp промежуточные каталоги
-          # не создаёт (прогон №61: "cp: cannot create regular file
-          # 'stage/system/bin/ruslibrary.app': No such file or directory").
-          mkdir -p "stage/system/bin"
+          # (host/pbapp.sh). system/bin/<APP>.app убран (v15): на прошивке
+          # 6.x это лишний дубль в меню приложений.
           cp host/pbapp.sh "stage/applications/${APP}.app"
-          cp host/pbapp-system.sh "stage/system/bin/${APP}.app"
-          chmod +x "stage/applications/${APP}.app" "stage/system/bin/${APP}.app"
+          chmod +x "stage/applications/${APP}.app"
           SHORT_SHA="${GITHUB_SHA::7}"
           mkdir -p dist
-          ( cd stage && zip -qr "../dist/${APP}-pb-${{ github.run_number }}-${SHORT_SHA}-${{ inputs.target }}.zip" applications system )
+          ( cd stage && zip -qr "../dist/${APP}-pb-${{ github.run_number }}-${SHORT_SHA}-${{ inputs.target }}.zip" applications )
           ls -lh dist/
 
       - name: Upload artifact
