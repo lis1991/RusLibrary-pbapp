@@ -2155,13 +2155,37 @@ function AuthorToday:buildWorkActionItems(lib_work)
             end,
         }
     end
+    -- «Открыть» и «Удалить» имеют смысл только при наличии файла;
+    -- «Настройки книги» — для любой книги: переопределения (режим
+    -- обновления, обложка, картинки) доступны с момента отметки для
+    -- синхронизации, до и независимо от скачивания (первый же синк
+    -- качает книгу уже с ними; смена настроек скачанной книги — повод
+    -- пересборки, см. workUnchangedSince)
+    local book_title = lib_work.title or (downloaded and downloaded.title)
     if downloaded then
-        for _, action in ipairs(self:downloadedWorkActions(downloaded,
-            _("Удалить скачанный файл и кеш"), function() self:refreshMenu() end)) do
-            items[#items + 1] = action
-        end
-    else
-        items[#items + 1] = infoItem(_("Настройки книги доступны после скачивания"))
+        items[#items + 1] = {
+            text = _("Открыть книгу (потребует выхода из плагина)"),
+            callback = function()
+                self:openBook(downloaded.path, downloaded.title)
+            end,
+        }
+    end
+    items[#items + 1] = {
+        text = _("Настройки книги"),
+        callback = function()
+            self:openSubmenu(T(_("Настройки книги — %1"),
+                book_title or work_id), function()
+                return self:buildBookSettingsItems(work_id, book_title)
+            end)
+        end,
+    }
+    if downloaded then
+        items[#items + 1] = {
+            text = _("Удалить скачанный файл и кеш"),
+            callback = function()
+                self:confirmRemoveWork(downloaded, function() self:refreshMenu() end)
+            end,
+        }
     end
     return items
 end
@@ -3627,37 +3651,6 @@ function AuthorToday:confirmRemoveWork(work, after)
     })
 end
 
---[[
-Общие действия над скачанной книгой: открыть, настройки, удалить.
-Используются и в браузере библиотеки, и в списке скачанных книг;
-текст пункта удаления и действие после удаления зависят от списка.
-]]
-function AuthorToday:downloadedWorkActions(work, delete_label, after_delete)
-    local work_id = tostring(work.id)
-    return {
-        {
-            text = _("Открыть книгу (потребует выхода из плагина)"),
-            callback = function()
-                self:openBook(work.path, work.title)
-            end,
-        },
-        {
-            text = _("Настройки книги"),
-            callback = function()
-                self:openSubmenu(T(_("Настройки книги — %1"), work.title or work_id), function()
-                    return self:buildBookSettingsItems(work_id)
-                end)
-            end,
-        },
-        {
-            text = delete_label,
-            callback = function()
-                self:confirmRemoveWork(work, after_delete)
-            end,
-        },
-    }
-end
-
 -- ------------------------------------------------------------------
 -- Покупка книги: сохранённый на сервере способ оплаты (баланс/карты)
 -- ------------------------------------------------------------------
@@ -3887,9 +3880,11 @@ function AuthorToday:buildChoiceItems(work_id, key, choices)
     end)
 end
 
-function AuthorToday:buildBookSettingsItems(work_id)
+function AuthorToday:buildBookSettingsItems(work_id, fallback_title)
     local work = Storage:getWork(work_id)
-    local title = work and work.title or tostring(work_id)
+    -- у нескачанной книги записи манифеста нет — название берём из списка,
+    -- откуда открыли меню (библиотека/цикл/подборка/автор)
+    local title = (work and work.title) or fallback_title or tostring(work_id)
 
     local mode_value = select(1, Storage:workSetting(work_id, "update_mode"))
     local cover_value = select(1, Storage:workSetting(work_id, "add_cover"))
@@ -4670,7 +4665,7 @@ end
 -- синхронизация статуса чтения, свежие даты/штампы в манифесте. Три вызова:
 -- серверный skip (workUnchangedSince), skip_rebuild (сборка из глав) и
 -- суточная перепроверка закрытых глав (см. rebuildAfterProbe).
-function AuthorToday:finishWorkUnchanged(work_id, details, lib_work, prev_entry, stats)
+function AuthorToday:finishWorkUnchanged(work_id, details, lib_work, prev_entry, stats, add_cover)
     -- честный отчёт: «новых глав нет» может означать и «новая глава
     -- закрыта платным доступом» — показываем, сколько глав прикрыто
     local locked_count = 0
@@ -4692,6 +4687,12 @@ function AuthorToday:finishWorkUnchanged(work_id, details, lib_work, prev_entry,
     prev_entry.in_library_state = current_state
     if details.lastModificationTime then
         prev_entry.last_modification_time = details.lastModificationTime
+    end
+    -- серверные записи старых версий не знают built_add_cover: ставим
+    -- текущую настройку как факт о файле — с этого момента её смена
+    -- вызывает перескачивание (см. workUnchangedSince)
+    if prev_entry.server_built and prev_entry.built_add_cover == nil then
+        prev_entry.built_add_cover = add_cover
     end
     if pushed then
         prev_entry.pushed_percent = pushed.percent
@@ -4811,9 +4812,13 @@ end
   - в манифесте нет \uXXXX-артефактов старых версий (нужно перекачать,
     чтобы имя файла стало авторским);
   - состав файла совпадает с текущими настройками: для серверной FB2 —
-    параметр withoutImages (переключение «Картинки в главах» меняет запрос),
+    параметр withoutImages и обложка («Картинки в главах» меняют запрос
+    сервера, «Обложка» — состав файла: обложка вставляется в строку),
     для собранной из глав — настройки обложки/картинок, с которыми файл
-    собирался последний раз.
+    собирался последний раз. У серверных записей старых версий поля
+    built_add_cover нет: факт неизвестен, в проверку он не включается —
+    штамп текущей настройки ставится при первом же пропуске
+    (finishWorkUnchanged), дальше смена обложки перекачивает файл.
 ]]
 function AuthorToday:workUnchangedSince(prev_entry, details, use_server_fb2, mode, add_cover, add_images)
     if not prev_entry then return false end
@@ -4833,6 +4838,13 @@ function AuthorToday:workUnchangedSince(prev_entry, details, use_server_fb2, mod
     end
     if not self:fileExists(prev_entry.path) then return false end
     if use_server_fb2 then
+        -- built_add_cover у записей старых версий нет (неизвестно, с
+        -- обложкой ли собран файл): проверяем только когда факт известен,
+        -- иначе обновление плагина заставило бы перекачать всю библиотеку
+        if prev_entry.built_add_cover ~= nil
+            and prev_entry.built_add_cover ~= add_cover then
+            return false
+        end
         return prev_entry.server_without_images == (not add_images)
     end
     return prev_entry.built_add_cover == add_cover
@@ -4933,7 +4945,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
     -- Статус чтения при этом синхронизируется как обычно (обе стороны).
     -- ---------------------------------------------------------------
     if self:workUnchangedSince(prev_entry, details, use_server_fb2, mode, add_cover, add_images) then
-        return self:finishWorkUnchanged(work_id, details, lib_work, prev_entry, stats)
+        return self:finishWorkUnchanged(work_id, details, lib_work, prev_entry, stats, add_cover)
     end
 
     -- ---------------------------------------------------------------
@@ -5044,6 +5056,9 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     -- изменения книги (lastUpdateTime меняется от активности
                     -- вокруг книги, для решения «качать ли» не годится)
                     server_without_images = without_images,
+                    -- настройка обложки, с которой файл собран (смена —
+                    -- повод перекачать, см. workUnchangedSince)
+                    built_add_cover = add_cover,
                     last_modification_time = details.lastModificationTime,
                     -- объём для дельт итогов синхронизации (±знаки, ±главы)
                     text_chars = file_chars,
@@ -5144,7 +5159,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
         and (self:workUnchangedSince(prev_entry, details, false, mode, add_cover, add_images)
             or dates_unknown)
     if skip_rebuild then
-        return self:finishWorkUnchanged(work_id, details, lib_work, prev_entry, stats)
+        return self:finishWorkUnchanged(work_id, details, lib_work, prev_entry, stats, add_cover)
     end
 
     local failed_chapters = {}
@@ -5314,7 +5329,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
             Trapper:info(T(_("Author.Today: %1 — перепроверка %2 глав не удалась (повторим при следующей синхронизации)"),
                 details.title or work_id, #failed_chapters))
         end
-        return self:finishWorkUnchanged(work_id, details, lib_work, prev_entry, stats)
+        return self:finishWorkUnchanged(work_id, details, lib_work, prev_entry, stats, add_cover)
     end
 
     -- сборка FB2 из всего кеша (в порядке сервера)

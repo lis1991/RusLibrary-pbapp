@@ -3735,6 +3735,187 @@ end
 smoke_section_at_summary()
 
 ------------------------------------------------------------------------
+-- AT: настройки книги (обложка/картинки/режим) — доступны с момента
+-- отметки для синхронизации (ДО скачивания), а их смена на скачанной
+-- книге — повод перескачивания. 2026-12-25: «опции мёртвые»: меню было
+-- только у скачанных, setWorkSetting молча терял выбор для нескачанных,
+-- а серверная FB2 не запоминала обложку — смена «Обложка» давала
+-- «без изменений» вместо перекачивания.
+
+local function smoke_section_at_settings()
+print("-- AuthorToday: настройки книги до скачивания и пересборка по смене")
+local ATst = require("author_today"):new()
+local Storage20 = require("AuthorTodayStorage")
+local Client20 = require("AuthorTodayClient")
+local Trapper20 = require("ui/trapper")
+Trapper20.info = function() return true end
+
+-- A. Переопределения работают до скачивания: записи манифеста нет
+Storage20:write("works", {})
+Storage20:write("work_settings", nil)
+Storage20:write("add_cover", true)
+Storage20:write("add_images", false)
+Storage20:setWorkSetting("700", "add_images", true)
+check("настройки: у нескачанной книги переопределение сохранено",
+    select(1, Storage20:workSetting("700", "add_images")) == true
+        and select(2, Storage20:workSetting("700", "add_images")) == true)
+Storage20._settings = nil -- форсируем перечитывание файла настроек
+check("настройки: переживают перезапуск (файл, а не память)",
+    select(1, Storage20:workSetting("700", "add_images")) == true)
+Storage20:setWorkSetting("700", "add_images", nil)
+check("настройки: сброс возвращает глобальное",
+    select(1, Storage20:workSetting("700", "add_images")) == false
+        and select(2, Storage20:workSetting("700", "add_images")) == false)
+
+-- legacy: старые версии хранили переопределения в записи манифеста
+Storage20:saveWork({ id = "701", title = "Легаси", add_images = true }, true)
+check("настройки: legacy-поле манифеста читается",
+    select(1, Storage20:workSetting("701", "add_images")) == true)
+Storage20:setWorkSetting("701", "add_images", false)
+check("настройки: новое переопределение сильнее legacy-поля",
+    select(1, Storage20:workSetting("701", "add_images")) == false)
+Storage20:setWorkSetting("701", "add_images", nil)
+check("настройки: сброс чистит и legacy-поле манифеста",
+    select(1, Storage20:workSetting("701", "add_images")) == false
+        and Storage20:getWork("701").add_images == nil)
+Storage20:removeWork("701")
+
+-- B. Меню книги: настройки — у любой книги, открыть/удалить — при файле
+local function texts20(items)
+    local t = {}
+    for _, it in ipairs(items) do t[#t + 1] = tostring(it.text) end
+    return table.concat(t, "|")
+end
+local fresh_texts = texts20(ATst:buildWorkActionItems(
+    { id = "801", title = "Новая книга" }))
+check("меню: нескачанная книга — есть «Настройки книги»",
+    fresh_texts:find("Настройки книги", 1, true) ~= nil, fresh_texts)
+check("меню: нескачанная книга — нет «Открыть» и заглушки «после скачивания»",
+    fresh_texts:find("Открыть книгу", 1, true) == nil
+        and fresh_texts:find("доступны после скачивания", 1, true) == nil,
+    fresh_texts)
+check("меню: подменю настроек нескачанной книги строится (4 пункта)",
+    #ATst:buildBookSettingsItems("801", "Новая книга") == 4)
+Storage20:saveWork({ id = "802", title = "Скачанная",
+    path = TMP .. "/menu802.fb2" }, true)
+local dl_texts = texts20(ATst:buildWorkActionItems(
+    { id = "802", title = "Скачанная" }))
+check("меню: скачанная книга — открыть/настройки/удалить",
+    dl_texts:find("Открыть книгу", 1, true) ~= nil
+        and dl_texts:find("Настройки книги", 1, true) ~= nil
+        and dl_texts:find("Удалить скачанный файл", 1, true) ~= nil,
+    dl_texts)
+Storage20:removeWork("802")
+
+-- C. workUnchangedSince: серверная ветка учитывает и обложку
+local D20 = "2026-12-01T10:00:00+00:00"
+local srv_path = TMP .. "/srv_unchanged.fb2"
+local f20 = io.open(srv_path, "wb"); f20:write("FB2"); f20:close()
+local det20 = { lastModificationTime = D20 }
+local entry_srv = { id = "900", server_built = true, path = srv_path,
+    server_without_images = true, built_add_cover = true,
+    last_modification_time = D20 }
+check("сервер: та же обложка, картинки выкл — без изменений",
+    ATst:workUnchangedSince(entry_srv, det20, true, "incremental", true, false) == true)
+check("сервер: сменили «Обложка» — пересборка",
+    ATst:workUnchangedSince(entry_srv, det20, true, "incremental", false, false) == false)
+check("сервер: сменили «Картинки» — пересборка",
+    ATst:workUnchangedSince(entry_srv, det20, true, "incremental", true, true) == false)
+local entry_legacy = { id = "901", server_built = true, path = srv_path,
+    server_without_images = true, last_modification_time = D20 }
+check("сервер legacy: обложка не влияет (факт о файле неизвестен)",
+    ATst:workUnchangedSince(entry_legacy, det20, true, "incremental", false, false) == true)
+check("сервер legacy: картинки влияют",
+    ATst:workUnchangedSince(entry_legacy, det20, true, "incremental", true, true) == false)
+
+-- D. Полный syncOneWork (серверный путь): опции до скачивания и
+-- смена опций на скачанной книге
+local orig_details = Client20.getWorkDetails
+local orig_fb2 = Client20.downloadWorkFB2
+local orig_status = ATst.syncReadingStatus
+local fb2_calls = {} -- without_images каждого вызова
+Client20.getWorkDetails = function(_, work_id)
+    return { ok = true, details = { id = tonumber(work_id),
+        title = "Опции книги", authorFIO = "Автор Тест",
+        coverUrl = "", lastModificationTime = D20, chapters = {} } }
+end
+Client20.downloadWorkFB2 = function(_, work_id, without_images)
+    fb2_calls[#fb2_calls + 1] = without_images
+    return { ok = true, data = "FB2DATA-" .. tostring(work_id) }
+end
+ATst.syncReadingStatus = function() return nil end
+local function stats20()
+    return { updated = 0, fresh = 0, unchanged = 0, failed = 0, locked = 0 }
+end
+
+-- D1: настройки заданы ДО первого скачивания: картинки вкл, обложка выкл
+Storage20:setWorkSetting("910", "add_images", true)
+Storage20:setWorkSetting("910", "add_cover", false)
+local st_d1 = stats20()
+local ok_d1 = ATst:syncOneWork({ id = "910", title = "Опции книги" }, st_d1)
+check("sync: новая книга скачана с опциями, заданными ДО скачивания",
+    ok_d1 == true and st_d1.fresh == 1 and #fb2_calls == 1 and fb2_calls[1] == false,
+    "fb2_calls=" .. #fb2_calls .. " без_картинок=" .. tostring(fb2_calls[1]))
+local entry_d1 = Storage20:getWork("910")
+check("sync: манифест помнит состав серверного файла",
+    entry_d1 ~= nil and entry_d1.server_built == true
+        and entry_d1.server_without_images == false
+        and entry_d1.built_add_cover == false,
+    entry_d1 and (tostring(entry_d1.server_without_images) .. "/"
+        .. tostring(entry_d1.built_add_cover)) or "нет записи")
+check("sync: файл скачан на место", entry_d1 ~= nil
+    and ATst:fileExists(entry_d1.path))
+
+-- D2: смена «Обложка» на скачанной — перескачивание (раньше: «без изменений»)
+Storage20:setWorkSetting("910", "add_cover", true)
+local st_d2 = stats20()
+local ok_d2 = ATst:syncOneWork({ id = "910", title = "Опции книги" }, st_d2)
+check("sync: смена «Обложка» перекачивает серверную книгу",
+    ok_d2 == true and st_d2.updated == 1 and #fb2_calls == 2,
+    "fb2_calls=" .. #fb2_calls)
+check("sync: манифест записал новую обложку",
+    (Storage20:getWork("910") or {}).built_add_cover == true)
+
+-- D3: опции те же, дата та же — без перескачивания
+local st_d3 = stats20()
+local ok_d3 = ATst:syncOneWork({ id = "910", title = "Опции книги" }, st_d3)
+check("sync: без изменений — файл не перекачивается",
+    ok_d3 == true and st_d3.unchanged == 1 and st_d3.updated == 0
+        and #fb2_calls == 2, "fb2_calls=" .. #fb2_calls)
+
+-- D4: legacy-серверная запись (без built_add_cover): пропуск ставит штамп
+local srv_path2 = TMP .. "/srv_legacy.fb2"
+local f20b = io.open(srv_path2, "wb"); f20b:write("FB2"); f20b:close()
+Storage20:saveWork({ id = "911", title = "Опции книги", server_built = true,
+    path = srv_path2, server_without_images = true,
+    last_modification_time = D20, chapters = {} }, true)
+local st_d4 = stats20()
+local ok_d4 = ATst:syncOneWork({ id = "911", title = "Опции книги" }, st_d4)
+check("sync: legacy-серверная книга — без изменений, но со штампом обложки",
+    ok_d4 == true and st_d4.unchanged == 1 and #fb2_calls == 2
+        and (Storage20:getWork("911") or {}).built_add_cover == true,
+    "fb2_calls=" .. #fb2_calls)
+-- после штампа смена обложки у вчерашней записи перекачивает
+Storage20:setWorkSetting("911", "add_cover", false)
+local st_d5 = stats20()
+local ok_d5 = ATst:syncOneWork({ id = "911", title = "Опции книги" }, st_d5)
+check("sync: смена обложки у legacy-записи после штампа перекачивает",
+    ok_d5 == true and st_d5.updated == 1 and #fb2_calls == 3
+        and (Storage20:getWork("911") or {}).built_add_cover == false,
+    "fb2_calls=" .. #fb2_calls)
+
+-- вернуть моки и настройки (секция последняя — но порядок не гарантируем)
+Client20.getWorkDetails = orig_details
+Client20.downloadWorkFB2 = orig_fb2
+ATst.syncReadingStatus = orig_status
+Storage20:write("works", {})
+Storage20:write("work_settings", nil)
+Storage20:write("add_cover", true)
+Storage20:write("add_images", false)
+end
+smoke_section_at_settings()
+
+------------------------------------------------------------------------
 
 print(string.format("\nИтого: %d ok, %d fail", passed, failed))
 -- вывод идёт в пайп (CI): os.exit() терял бы ещё не сброшенный буфер —

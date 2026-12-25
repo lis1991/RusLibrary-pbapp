@@ -152,20 +152,49 @@ end
 
 -- ------------------------------------------------------------------
 -- Per-book параметры с глобальным фолбэком
+-- Переопределения (update_mode/add_cover/add_images) живут в настройках
+-- (work_settings = { [workId] = { key = value } }), а НЕ в записи
+-- манифеста: они должны быть доступны с момента отметки книги для
+-- синхронизации, когда записи манифеста ещё нет (раньше setWorkSetting
+-- для нескачанной книги молча ничего не сохранял).
 -- ------------------------------------------------------------------
 
 function AuthorTodayStorage:workSetting(work_id, key)
+    -- порядок: переопределение книги → поле старой записи манифеста
+    -- (раньше переопределения хранились там) → глобальная настройка
+    local overrides = self:read("work_settings")
+    local own = type(overrides) == "table" and overrides[tostring(work_id)] or nil
+    if type(own) == "table" and own[key] ~= nil then return own[key], true end
     local work = self:getWork(work_id)
     if work and work[key] ~= nil then return work[key], true end
     return self:read(key), false
 end
 
 function AuthorTodayStorage:setWorkSetting(work_id, key, value)
-    -- value == nil сбрасывает переопределение до глобального
-    local work = self:getWork(work_id)
-    if not work then return end
-    work[key] = value
-    self:saveWork(work)
+    work_id = tostring(work_id)
+    local overrides = self:read("work_settings")
+    if type(overrides) ~= "table" or overrides == self.defaults.work_settings then
+        overrides = {}
+    end
+    local own = overrides[work_id]
+    if type(own) ~= "table" then own = {} end
+    own[key] = value
+    if next(own) ~= nil then
+        overrides[work_id] = own
+    else
+        overrides[work_id] = nil
+    end
+    self:write("work_settings", overrides)
+    -- value == nil сбрасывает переопределение до глобального; чистим и
+    -- старое место хранения (поля записи манифеста), иначе сброс не
+    -- победит переопределение, поставленное старой версией
+    if value == nil then
+        local work = self:getWork(work_id)
+        if work and work[key] ~= nil then
+            work[key] = nil
+            self:saveWork(work)
+        end
+    end
 end
 
 function AuthorTodayStorage:getDownloadFolder()
