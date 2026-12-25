@@ -3124,6 +3124,37 @@ check("bs: ЛитРес бейдж прогресса — Читаю/Прочи�
         and LitresMenuBS.progress_badge{ read_percent = 0 } == nil,
     tostring(LitresMenuBS.progress_badge{ read_percent = 82 }))
 
+-- 0012 (лог устройства 2026-12-24, 8 крашей «attempt to compare number
+-- with nil»): API отдаёт final_price без discount_percent — book_row
+-- должен показывать цену без скидки, а не падать
+local lr_row_nodisc = LitresMenuBS.book_row{
+    id = 55339991, title = "Без скидки", persons = {},
+    prices = { final_price = 299, currency = "RUB" } }
+local lr_row_disc = LitresMenuBS.book_row{
+    id = 55339992, title = "Со скидкой", persons = {},
+    prices = { final_price = 299, currency = "RUB", discount_percent = 25 } }
+local lr_row_free = LitresMenuBS.book_row{
+    id = 55339993, title = "Бесплатная", persons = {}, is_free = true }
+local LitresClientBS = require("LitresClient")
+local lr_row_cover = LitresMenuBS.book_row{
+    id = 55339994, title = "С обложкой", persons = {},
+    prices = { final_price = 100 },
+    cover_url = "/pub/c/cover/55339994_5.jpg" }
+check("bs: ЛитРес book_row без discount_percent — цена без скидки",
+    lr_row_nodisc.info == "цена: 299 руб."
+        and lr_row_nodisc.price_value == 299,
+    tostring(lr_row_nodisc.info))
+check("bs: ЛитРес book_row со скидкой — метка с процентом",
+    lr_row_disc.info == "цена: 299 руб. (скидка 25%)",
+    tostring(lr_row_disc.info))
+check("bs: ЛитРес book_row is_free — «бесплатно»",
+    lr_row_free.info == "бесплатно",
+    tostring(lr_row_free.info))
+check("bs: ЛитРес book_row cover_url — метод, путь на CDN",
+    lr_row_cover.cover_url == LitresClientBS.COVER_HOST
+        .. "/pub/c/cover/55339994_5.jpg",
+    tostring(lr_row_cover.cover_url))
+
 -- 17.7. WB Книги: антибот-498 человеческим текстом, POST тела поиска,
 -- ids повторами, шард обложки с ведущим нулём
 local WBClientBS = require("WBBooksClient")

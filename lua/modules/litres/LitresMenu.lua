@@ -227,7 +227,10 @@ local function book_row(art)
             price_label = string.format("цена: %.0f руб.",
                 art.prices.final_price)
         end
-        if tonumber(art.prices.discount_percent) > 0 then
+        -- API не всегда отдаёт discount_percent (лог устройства 2026-12-24:
+        -- «attempt to compare number with nil» — 8 крашей списка «читаю»)
+        local discount = tonumber(art.prices.discount_percent)
+        if discount and discount > 0 then
             price_label = price_label
                 .. " (скидка " .. tostring(art.prices.discount_percent) .. "%)"
         end
@@ -254,12 +257,16 @@ local function book_row(art)
         text = art.title or "?",
         subtitle = authors,
         info = #info > 0 and table.concat(info, " · ") or nil,
-        cover_url = LitresClient.cover_url(art.cover_url),
+        -- cover_url — метод (:): точечный вызов терял self и всегда
+        -- возвращал nil — обложки в этом списке не показывались вовсе
+        cover_url = LitresClient:cover_url(art.cover_url),
         cover_id = tostring(art.id),
         price_value = price_value,
         authors_line = authors or "",
     }
 end
+-- Экспорт для смок-теста (без экрана), как progress_badge
+M.book_row = book_row
 
 -- Список книг: строка сортировки + тулбарная «Сортировка», вид-карточек
 -- с обложками (RAM-пул, как у Яндекс Книг), «Ещё…» от вызывающего.
