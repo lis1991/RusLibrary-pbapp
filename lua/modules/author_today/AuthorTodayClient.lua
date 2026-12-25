@@ -1828,6 +1828,22 @@ function AuthorTodayClient:getSiteSearchPage(query, page)
     return { ok = true, search = ATWebParse.parseSearchWorksPage(result.html) }
 end
 
+--[[
+Витрина главной страницы (патч 0013): GET https://author.today/ — вкладка
+«Мои предпочтения», GET /?view=all — «Все книги». Личные фильтры аккаунта
+(любимые/нелюбимые жанры) сервер применяет сам — у залогиненной сессии
+наборы карточек вкладок различаются (проверено живой страницей 2026-12-25);
+отдельного API фильтров у сайта нет. В cookie-режиме запрос идёт с куками;
+разбор — ATWebParse.parseShowcase. { ok, showcase = { tabs, groups } }.
+]]
+function AuthorTodayClient:getShowcasePage(view)
+    local url = self.WEB .. "/"
+    if view == "all" then url = url .. "?view=all" end
+    local result = self:_fetchSitePage(url)
+    if not result.ok then return result end
+    return { ok = true, showcase = ATWebParse.parseShowcase(result.html) }
+end
+
 -- Циклы автора /u/{login}/series.
 function AuthorTodayClient:getAuthorSeriesPage(login)
     local result = self:getUserPage(login, "series")

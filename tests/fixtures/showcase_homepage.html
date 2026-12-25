@@ -1,0 +1,461 @@
+<!-- Фикстура витрины главной author.today (патч 0013): синтетическая,
+     разметка — по живой странице от 2026-12-25 (куки-вход). Восемь
+     контентных групп в порядке сайта; «Ожидают вашего внимания» (knockout-
+     панель спонсоров), «Персональные рекомендации» (JS-панель с «Обновить»)
+     и «Вы интересовались» (без статических карточек) парсер пропускает. -->
+<div class="panel panel-only-header mb-lg">
+    <div class="panel-heading panel-nav">
+        <div class="nav-pills-v2">
+            <ul class="nav nav-pills pull-left ml-lg">
+                    <li class="active">
+                        <a class="nav-link" href="/"
+                           rel="nofollow">Мои предпочтения</a>
+                    </li>
+                    <li class="">
+                        <a class="nav-link" href="/?view=all"
+                           rel="nofollow">Все книги</a>
+                    </li>
+            </ul>
+        </div>
+    </div>
+</div>
+<div class="panel">
+    <div class="panel-body">
+        <h2 class="section-title clearfix">
+            <a data-pjax href="/work/genre?sorting=popular">Популярное</a>
+            <span class="pull-right">
+                <a class="show-all-link" href="/work/genre?sorting=popular">
+                    показать все
+                </a>
+            </span>
+        </h2>
+        <h3 class="section-subtitle clearfix">
+            Самые популярные книги за сегодня. Список обновляется каждый час
+        </h3>
+        <div id="mostPopularWorks" class="book-row book-row-sm no-border slick-container">
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/706090" class="book-cover-content ">
+                        <noindex>
+                            <div class="ribbon"><span>Эксклюзив</span></div>
+                        </noindex>
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2026/12/21/a1.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/706090">Наследник &quot;уровня XIV&quot;</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/aesler/works">Андрей Еслер</a>, <a data-pjax="" href="/u/siriusdrejk/works">Сириус Дрейк</a></noindex>
+            </div>
+    </div>
+</div>
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/703516" class="book-cover-content ">
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2026/12/16/a2.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/703516">Наследники Предтеч</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/rus_dmitriy/works">Дмитрий Рус</a></noindex>
+            </div>
+    </div>
+</div>
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/703538" class="book-cover-content ">
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2026/12/24/a3.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/703538">Программист в мире магов. Том 1</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/boris_romanovski/works">Борис Романовский</a></noindex>
+            </div>
+    </div>
+</div>
+        </div>
+    </div>
+</div>
+<!--ko if: (placements() && placements().length > 0)-->
+<noindex style="display:none;" data-bind="visible: true">
+    <div class="panel">
+        <div class="panel-body pb-sm">
+            <h2 class="section-title clearfix">
+                Ожидают вашего внимания
+                <div class="pull-right">
+                    <div class="dropdown">
+                        <button class="btn btn-default btn-sm dropdown-toggle" type="button" data-toggle="dropdown" aria-haspopup="true" aria-expanded="true">
+                            Промо
+                            <span class="caret"></span>
+                        </button>
+                        <ul class="dropdown-menu dropdown-menu-right" style="min-width: 80px">
+                            <li><a href="/post/969899">Что это?</a></li>
+                        </ul>
+                    </div>
+                </div>
+            </h2>
+            <h3 class="section-subtitle clearfix">
+                Книги от наших спонсоров
+            </h3>
+        </div>
+    </div>
+</noindex>
+<!-- /ko -->
+<div class="panel">
+    <div class="panel-body">
+        <h2 class="section-title clearfix">
+            <i class="icon-fire text-warning"></i>  <a data-pjax href="/work/genre?pub=3&amp;sorting=popular">Горячие новинки</a>
+            <span class="pull-right">
+                <a class="show-all-link" href="/work/genre?pub=3&amp;sorting=popular">
+                    показать все
+                </a>
+            </span>
+        </h2>
+        <h3 class="section-subtitle clearfix">
+            Популярные новинки за последние две недели
+        </h3>
+        <div id="hotNewWorks" class="book-row book-row-sm no-border slick-container">
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/698985" class="book-cover-content ">
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2026/12/20/b1.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/698985">Тёмный Дракон Скайрима</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/tasadar/works">Tasadar</a></noindex>
+            </div>
+    </div>
+</div>
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/701455" class="book-cover-content ">
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2026/12/23/b2.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/701455">Возрождение механизмов. Том 6</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/vongor/works">Георгий Вологдин</a></noindex>
+            </div>
+    </div>
+</div>
+        </div>
+    </div>
+</div>
+<div class="panel">
+    <div class="panel-body">
+        <h2 class="section-title">
+            Персональные рекомендации
+            <div class="pull-right">
+                <button data-bind="btn: loading, disable: loading, click: refreshRecPanel" class="btn btn-default btn-sm">Обновить</button>
+            </div>
+        </h2>
+        <h3 class="section-subtitle clearfix">
+            Книги, подобранные специально для вас
+        </h3>
+        <div id="personalRecs" data-bind="visible: true"></div>
+    </div>
+</div>
+<div class="panel">
+    <div class="panel-body">
+        <h2 class="section-title clearfix">
+            <a data-pjax href="/work/genre?sorting=recent">Последние обновления</a>
+            <span class="pull-right">
+                <a class="show-all-link" href="/work/genre?sorting=recent">
+                    показать все
+                </a>
+            </span>
+        </h2>
+        <h3 class="section-subtitle clearfix">
+            Новые главы и фрагменты книг. Авторы выкладывают продолжение
+        </h3>
+        <div id="lastUpdatedWorks" class="book-row book-row-sm no-border slick-container">
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/671897" class="book-cover-content ">
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2026/12/19/c1.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/671897">Выживший в ночь</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/kostyl/works">Костян</a></noindex>
+            </div>
+    </div>
+</div>
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/676118" class="book-cover-content ">
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2026/12/18/c2.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/676118">Краткая история исчезающих котов</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/jnrz/works">Джонни РЗР</a>, <a data-pjax="" href="/u/another/works">Второй Автор</a></noindex>
+            </div>
+    </div>
+</div>
+        </div>
+    </div>
+</div>
+<div class="panel">
+    <div class="panel-body">
+        <h2 class="section-title">
+            Бестселлеры <img class="emojione" alt="🌟" src="/distCommon/emojione/assets/N/png/64/1f31f.png" style="margin-top: -5px">
+        </h2>
+        <h3 class="section-subtitle clearfix">
+            Самые популярные платные книги
+        </h3>
+        <div id="bestsellers" class="book-row book-row-sm no-border slick-container">
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/650547" class="book-cover-content ">
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2026/11/02/d1.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/650547">Лекарь. Том 5</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/pjhar/works">Пётр Пеккий</a>, <a data-pjax="" href="/u/mozgov/works">Виктор Мозгов</a></noindex>
+            </div>
+    </div>
+</div>
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/698069" class="book-cover-content ">
+                        <noindex>
+                            <div class="ribbon"><span>Эксклюзив</span></div>
+                        </noindex>
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2026/12/10/d2.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/698069">Сосуд смерти</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/markreverse/works">Mark Reverse</a></noindex>
+            </div>
+    </div>
+</div>
+        </div>
+    </div>
+</div>
+<div class="panel">
+    <div class="panel-body">
+        <h2 class="section-title">Вы интересовались</h2>
+        <h3 class="section-subtitle clearfix">
+            Книги, которые вы недавно просматривали
+        </h3>
+        <div id="recentlyViewed" data-bind="visible: recentWorks().length > 0"></div>
+    </div>
+</div>
+<div class="panel">
+    <div class="panel-body">
+        <h2 class="section-title clearfix">
+            <a data-pjax href="/work/genre?sorting=recent&amp;pub=2">Новые поступления</a>
+            <span class="pull-right">
+                <a class="show-all-link" href="/work/genre?sorting=recent&amp;pub=2">
+                    показать все
+                </a>
+            </span>
+        </h2>
+        <h3 class="section-subtitle clearfix">
+            Только что опубликованные произведения
+        </h3>
+        <div id="newArrivals" class="book-row book-row-sm no-border slick-container">
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/708172" class="book-cover-content ">
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2026/12/25/e1.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/708172">Рыцарь ордена Стаpогон</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/starogon/works">Владимир Старогон</a></noindex>
+            </div>
+    </div>
+</div>
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/708211" class="book-cover-content ">
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2026/12/25/e2.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/708211">Товарищ 11</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/tov11/works">Товарищ Одиннадцатый</a></noindex>
+            </div>
+    </div>
+</div>
+        </div>
+    </div>
+</div>
+<div class="panel">
+    <div class="panel-body">
+        <h2 class="section-title">Что сейчас читают</h2>
+        <h3 class="section-subtitle clearfix">
+            Книги, которые были добавлены в библиотеку
+        </h3>
+        <div id="nowReading" class="book-row book-row-sm no-border slick-container">
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/466832" class="book-cover-content ">
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2024/01/05/f1.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/466832">Наследник с Земли</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/kravets/works">Юрий Кравец</a></noindex>
+            </div>
+    </div>
+</div>
+        </div>
+    </div>
+</div>
+<div class="panel">
+    <div class="panel-body">
+        <h2 class="section-title">Читателям нравится</h2>
+        <h3 class="section-subtitle clearfix">
+            Произведения, которым поставили <i class="icon-heart heart-color ml-sm"></i>
+        </h3>
+        <div id="readersLike" class="book-row book-row-sm no-border slick-container">
+<div class="bookcard">
+    <div class="bookcard-content">
+        <div class="book-cover">
+            <a data-pjax href="/work/329951" class="book-cover-content ">
+                                    <div class="cover-image ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2023/06/11/g1.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="/>
+                    </div>
+                            </a>
+        </div>
+    </div>
+    <div class="bookcard-footer">
+        <div class="bookcard-title">
+                <noindex>
+                    <a href="/work/329951">Гемши Лорд Утман</a>
+                </noindex>
+        </div>
+            <div class="bookcard-authors">
+                    <noindex><a data-pjax="" href="/u/tihiro/works">Тихийор Азаров</a>, <a data-pjax="" href="/u/sova/works">Алексей Сова</a></noindex>
+            </div>
+    </div>
+</div>
+        </div>
+    </div>
+</div>

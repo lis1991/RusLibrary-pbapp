@@ -759,6 +759,98 @@ function ATWebParse.parseSearchWorksPage(html)
 end
 
 --[[
+Витрина главной страницы author.today (патч 0013; живая разметка от
+2026-12-25). Над панелями групп — вкладки «Мои предпочтения» (href "/")
+и «Все книги» ("/?view=all"): они есть только у залогиненной сессии,
+личные фильтры аккаунта (модал «Настроить мои предпочтения»: любимые/
+нелюбимые жанры) сервер применяет сам — наборы карточек вкладок различаются.
+Каждая группа: h2.section-title (ссылка «показать все» может отсутствовать),
+h3.section-subtitle, контейнер с div.bookcard (обложка/название/авторы,
+лента «Эксклюзив»).
+Разбор: { tabs, groups = { { title, subtitle, show_all, works = {…} } } }
+works — в порядке сайта, БЕЗ сортировок: { id, title, author, cover_url,
+exclusive }. Секции без статических карточек пропускаются: «Ожидают вашего
+внимания» (спонсоры, knockout-панель — реклама), «Персональные рекомендации»
+(догружается скриптом с «Обновить») и «Вы интересовались» (тоже JS) — в
+статическом HTML карточек у них нет.
+]]
+local SHOWCASE_SKIP_TITLES = {
+    -- префиксы заголовков секций, которые в статике пусты (JS) —
+    -- таблица нужна, чтобы не тащить рекламные панели в витрину
+    ["Ожидают вашего внимания"] = true,
+    ["Персональные рекомендации"] = true,
+}
+
+local function parseShowcaseCard(chunk, work_id)
+    local card = { id = tonumber(work_id) }
+    local raw_title = chunk:match('<a href="/work/' .. work_id
+        .. '">([%s%S]-)</a>')
+    if raw_title then card.title = ATUtils.trim(toText(raw_title)) end
+    local authors = {}
+    for author in chunk:gmatch('<a data%-pjax[^>]*href="/u/[^"]-/works">'
+        .. '([%s%S]-)</a>') do
+        local name = ATUtils.trim(toText(author))
+        if name ~= "" then authors[#authors + 1] = name end
+    end
+    if #authors > 0 then card.author = table.concat(authors, ", ") end
+    local cover = chunk:match('data%-src="([^"]+)"')
+    if cover then card.cover_url = ATUtils.decodeEntities(cover) end
+    local ribbon = chunk:match('<div class="ribbon"><span>([^<]-)</span></div>')
+    if ribbon then card.exclusive = ATUtils.trim(toText(ribbon)) end
+    return card
+end
+
+function ATWebParse.parseShowcase(html)
+    local result = { tabs = false, groups = {} }
+    if type(html) ~= "string" or html == "" or ATWebParse.isChallengePage(html) then
+        return result
+    end
+    -- вкладки над группами — признак залогиненной сессии и серверной
+    -- фильтрации по предпочтениям; «Мои предпочтения» = "/", «Все
+    -- книги» = "/?view=all"
+    result.tabs = html:find('href="/%?view%=all"', 1, false) ~= nil
+    for _, chunk in ipairs(chunkBy(html, '<h2 class="section%-title')) do
+        local h2 = chunk:match('^<h2[^>]*>([%s%S]-)</h2>')
+        if h2 then
+            -- у контентных групп заголовок — первая ссылка на /work/…
+            -- («показать все» ведёт туда же, но стоит правее); у секций
+            -- без ссылки заголовок — просто текст (emojione-смайлы
+            -- восстанавливаются по alt)
+            local href, raw_title =
+                h2:match('<a[^>]*href="(/work/[^"]+)"[^>]*>([%s%S]-)</a>')
+            local title = raw_title and ATUtils.trim(toText(raw_title))
+                or ATUtils.trim(toText(h2))
+            local skip = false
+            for prefix in pairs(SHOWCASE_SKIP_TITLES) do
+                if title:sub(1, #prefix) == prefix then skip = true end
+            end
+            if not skip and title ~= "" then
+                local subtitle = chunk:match(
+                    '<h3 class="section%-subtitle[^>]*>([%s%S]-)</h3>')
+                local group = {
+                    title = title,
+                    subtitle = subtitle and ATUtils.trim(toText(subtitle)) or nil,
+                    show_all = href and ATUtils.decodeEntities(href) or nil,
+                    works = {},
+                }
+                for card_chunk in chunk:gmatch('<div class="bookcard">'
+                    .. '([%s%S]-)</div>%s*</div>%s*</div>') do
+                    local work_id = card_chunk:match('href="/work/(%d+)"')
+                    if work_id then
+                        group.works[#group.works + 1] =
+                            parseShowcaseCard(card_chunk, work_id)
+                    end
+                end
+                if #group.works > 0 then
+                    result.groups[#result.groups + 1] = group
+                end
+            end
+        end
+    end
+    return result
+end
+
+--[[
 Страница циклов автора /u/{login}/series:
   { series = { { id, title, status, description } } }
 ]]

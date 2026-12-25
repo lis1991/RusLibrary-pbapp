@@ -185,6 +185,21 @@ local mock_routes = {
           end
           return 200, { ["content-type"] = "text/html" }, html
       end },
+    -- витрина главной (патч 0013): "/" — «Мои предпочтения», "/?view=all" —
+    -- «Все книги»; маркер URL пишется в журнал, чтобы тест смены вкладки
+    -- проверил адрес запроса
+    { pattern = "author%.today/%?view%=all",
+      response = function(url)
+          requests_seen[#requests_seen + 1] = { url = url, method = "GET" }
+          return 200, { ["content-type"] = "text/html" },
+              plug("showcase_homepage.html")
+      end },
+    { pattern = "author%.today/$",
+      response = function(url)
+          requests_seen[#requests_seen + 1] = { url = url, method = "GET" }
+          return 200, { ["content-type"] = "text/html" },
+              plug("showcase_homepage.html")
+      end },
 }
 
 local mock_state = { font = nil,       -- шрифт и т.п.
@@ -2187,6 +2202,154 @@ check("search: «Загрузить ещё» — 20 работ, пункта б�
 plugin25:closeMenu()
 Storage:write("row_list_view", {})
 end -- do (g4: поиск)
+
+-- g5) витрина главной author.today (патч 0013): группы в порядке сайта,
+-- пропуск JS-секций (спонсоры/рекомендации/«вы интересовались»), вкладки
+-- «Мои предпочтения»/«Все книги» в центре тулбара вместо «Сортировки»,
+-- списки групп без сортировки как бы её ни просили
+do
+    -- ATWebParse5 объявлен в чужом do-блоке — здесь свой require
+    local ATWebParse_vt = require("ATWebParse")
+    local sc_html = plug("showcase_homepage.html")
+    local sc = ATWebParse_vt.parseShowcase(sc_html)
+    local sc_titles = {}
+    for _, g in ipairs(sc.groups) do
+        sc_titles[#sc_titles + 1] = g.title
+    end
+    check("vt: парсер — 7 групп в порядке сайта, вкладки есть",
+        sc.tabs == true and #sc.groups == 7
+            and table.concat(sc_titles, "|") == "Популярное|Горячие новинки"
+                .. "|Последние обновления|Бестселлеры 🌟|Новые поступления"
+                .. "|Что сейчас читают|Читателям нравится",
+        table.concat(sc_titles, "|"))
+    check("vt: ссылки «показать все» — декодированы, у «Бестселлеров» нет",
+        sc.groups[1].show_all == "/work/genre?sorting=popular"
+            and sc.groups[2].show_all == "/work/genre?pub=3&sorting=popular"
+            and sc.groups[5].show_all == "/work/genre?sorting=recent&pub=2"
+            and sc.groups[4].show_all == nil,
+        tostring(sc.groups[1].show_all) .. "/" .. tostring(sc.groups[4].show_all))
+    local sc_card = sc.groups[1].works[1]
+    check("vt: карточка — id/название(&quot;)/авторы(x2)/обложка(&amp;)/эксклюзив",
+        sc_card.id == 706090
+            and sc_card.title == "Наследник \"уровня XIV\""
+            and sc_card.author == "Андрей Еслер, Сириус Дрейк"
+            and tostring(sc_card.cover_url):find("width=153&height=200", 1, false)
+                ~= nil
+            and sc_card.exclusive == "Эксклюзив"
+            and sc.groups[1].works[2].exclusive == nil,
+        tostring(sc_card.title) .. "/" .. tostring(sc_card.author))
+    check("vt: JS-секции (спонсоры/рекомендации/интересовались) — мимо",
+        #sc.groups == 7
+            and sc.groups[1].subtitle ~= nil
+            and sc.groups[3].subtitle ~= nil,
+        tostring(#sc.groups))
+    -- анонимная главная: вкладок нет, группа одна
+    local anon = ATWebParse_vt.parseShowcase(
+        '<h2 class="section-title clearfix"><a data-pjax '
+        .. 'href="/work/genre?sorting=popular">Популярное</a></h2>'
+        .. '<div class="bookcard"><div class="bookcard-content">'
+        .. '<div class="book-cover"><a data-pjax href="/work/111">'
+        .. '<div class="cover-image"><img data-src="https://cm.author.today/x.jpg'
+        .. '?width=153&amp;height=200"/></div></a></div></div>'
+        .. '<div class="bookcard-footer"><div class="bookcard-title">'
+        .. '<a href="/work/111">Тест-книга</a></div>'
+        .. '<div class="bookcard-authors"><a data-pjax="" href="/u/t/works">'
+        .. 'Тест Автор</a></div></div></div>')
+    check("vt: анонимная главная — вкладок нет, группа разобрана",
+        anon.tabs == false and #anon.groups == 1
+            and anon.groups[1].works[1].id == 111
+            and anon.groups[1].works[1].author == "Тест Автор",
+        tostring(anon.tabs) .. "/" .. tostring(#anon.groups))
+
+    -- клиент: вкладки ходят по разным адресам. Корень "/" уже замокирован
+    -- ранее (проверка веб-сессии, фикстура 267 байт) — на время витринного
+    -- блока ставим свой маршрут в начало списка и убираем после
+    local vt_root_route = { pattern = "author%.today/$",
+        response = function(url)
+            requests_seen[#requests_seen + 1] = { url = url, method = "GET" }
+            return 200, { ["content-type"] = "text/html" },
+                plug("showcase_homepage.html")
+        end }
+    table.insert(mock_routes, 1, vt_root_route)
+    local got_vt = Client:getShowcasePage("preferences")
+    local url_pref = requests_seen[#requests_seen].url
+    local got_vt_all = Client:getShowcasePage("all")
+    local url_all = requests_seen[#requests_seen].url
+    check("vt: клиент — ok, группы; адреса вкладок / и /?view=all",
+        got_vt.ok and #got_vt.showcase.groups == 7 and got_vt.showcase.tabs
+            and tostring(url_pref):find("author%.today/$") ~= nil
+            and got_vt_all.ok and #got_vt_all.showcase.groups == 7
+            and tostring(url_all):find("view%=all", 1, false) ~= nil,
+        tostring(url_pref) .. "/" .. tostring(url_all))
+
+    -- пункт главного меню
+    local has_vt = false
+    for _, it in ipairs(plugin25:buildMainMenuItems()) do
+        if it.text == "Витрина сайта" then has_vt = true end
+    end
+    check("vt: пункт «Витрина сайта» в главном меню", has_vt)
+
+    -- уровень групп: тулбар — переключатель вкладок (там, где у списков
+    -- «Сортировка»), «Вида» нет; строки — группы с количеством
+    Storage:write("row_list_view", "cards")
+    local ok_vt = pcall(function() plugin25:openShowcase() end)
+    local top_vt = plugin25._menu_stack and plugin25._menu_stack[#plugin25._menu_stack]
+    local vt_items = top_vt and top_vt.build() or {}
+    check("vt: окно «Витрина сайта» — кнопка вкладки с текстом, 7 групп",
+        ok_vt and tostring(top_vt.title) == "Витрина сайта"
+            and top_vt.sort ~= nil and top_vt.sort.text == "Мои предпочтения"
+            and top_vt.toggle == nil
+            and #vt_items == 7
+            and tostring(vt_items[1].text) == "Популярное (3)",
+        tostring(top_vt and top_vt.sort and top_vt.sort.text) .. "/"
+            .. tostring(#vt_items))
+    -- группа — отдельный список в порядке сайта: без «Сортировки» (sort nil),
+    -- с переключателем вида и обложками; порядок не пересортировывается
+    vt_items[1].callback()
+    local top_g = plugin25._menu_stack[#plugin25._menu_stack]
+    local g_items = top_g.build()
+    check("vt: группа «Популярное» — список без сортировки, 3 карточки",
+        tostring(top_g.title) == "Популярное"
+            and top_g.sort == nil and top_g.toggle ~= nil
+            and #g_items == 3
+            and g_items[1].card ~= nil
+            and g_items[1].card.author == "Андрей Еслер, Сириус Дрейк"
+            and g_items[1].card.cover_url ~= nil,
+        tostring(top_g.title) .. "/items=" .. tostring(#g_items))
+    -- даже с заданным ключом сортировки порядок сайта не трогается
+    Storage:write("row_list_sort", { key = "title", dir = "asc" })
+    local g_items_sorted = top_g.build()
+    check("vt: сортировка включена — витрина всё равно в порядке сайта",
+        #g_items_sorted == 3
+            and tostring(g_items_sorted[1].text) == "Наследник \"уровня XIV\""
+            and tostring(g_items_sorted[3].text) == "Программист в мире магов. Том 1",
+        tostring(g_items_sorted[1].text))
+    Storage:write("row_list_sort", {})
+    plugin25:popMenu()
+    -- смена вкладки: окно из центра тулбара, выбор «Все книги» — новый
+    -- адрес, подпись кнопки и группы обновились
+    top_vt.sort.callback()
+    local top_switch = plugin25._menu_stack[#plugin25._menu_stack]
+    local switch_items = top_switch.build()
+    check("vt: окно вкладок — два пункта, активный помечен",
+        #switch_items == 2
+            and tostring(switch_items[1].text) == "• Мои предпочтения"
+            and tostring(switch_items[2].text) == "  Все книги",
+        tostring(switch_items[1].text) .. "/" .. tostring(switch_items[2].text))
+    switch_items[2].callback()
+    local top_vt2 = plugin25._menu_stack[#plugin25._menu_stack]
+    local vt2_items = top_vt2.build()
+    check("vt: вкладка «Все книги» — адрес ?view=all, кнопка перерисована",
+        tostring(top_vt2.sort.text) == "Все книги"
+            and #vt2_items == 7
+            and tostring(requests_seen[#requests_seen].url)
+                :find("view%=all", 1, false) ~= nil,
+        tostring(top_vt2.sort.text) .. "/"
+            .. tostring(requests_seen[#requests_seen].url))
+    plugin25:closeMenu()
+    Storage:write("row_list_view", {})
+    table.remove(mock_routes, 1) -- вернуть корневой маршрут веб-сессии
+end -- do (g5: витрина)
 
 -- h) платные книги: качаются только доступные главы (по требованию
 -- пользователя) — бесплатные первые N; закрытые из манифеста не дёргаются

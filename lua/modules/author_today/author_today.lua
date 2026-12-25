@@ -716,6 +716,12 @@ function AuthorToday:buildMainMenuItems()
             self:editSiteSearch()
         end,
     }
+    items[#items + 1] = {
+        text = _("Витрина сайта"),
+        callback = function()
+            self:openShowcase()
+        end,
+    }
     local unread_notifications = self:notificationUnreadCount()
     items[#items + 1] = {
         text = unread_notifications > 0
@@ -2418,6 +2424,17 @@ local ROW_LIST_SORTS = {
     { value = "updated", label = _("по дате обновления") },
 }
 
+-- Витрина главной author.today (патч 0013): вкладки сайта над группами.
+-- «Мои предпочтения» = "/" — сервер сам применяет личные фильтры аккаунта
+-- (любимые/нелюбимые жанры, модал «Настроить мои предпочтения» на сайте);
+-- «Все книги» = "/?view=all" — без фильтра. Отдельного API фильтров у
+-- сайта нет (проверено живой страницей 2026-12-25: наборы карточек
+-- групп между вкладками различаются во всех группах).
+local SHOWCASE_VIEWS = {
+    { view = "preferences", label = _("Мои предпочтения") },
+    { view = "all",         label = _("Все книги") },
+}
+
 -- «По порядку добавления» у скачанных нет: манифесты не хранят штамп
 -- добавления, а порядок пар Lua не детерминирован. Дефолт — «по автору»,
 -- ровно то, что listWorks сортировала намертво до появления выбора.
@@ -2615,11 +2632,15 @@ local function buildRowListItems(rows, state, plugin)
     end
     -- общий ключ сортировки списков сайта (тулбар «Сортировка»);
     -- «как на сервере» — порядок загрузки не трогается (у цикла это
-    -- порядок книг в цикле, у подборки/автора — порядок страницы)
+    -- порядок книг в цикле, у подборки/автора — порядок страницы);
+    -- витрина сайта (state.no_sort) списка не сортируется вовсе и
+    -- сортировку не показывает — порядок отдаёт главная страница
     local sort_state = listSortState("row_list_sort", "default")
-    rows = sortListRows(rows, sort_state.key,
-        sort_state.dir or listSortDefaultDir(sort_state.key == "default"
-            and "title" or sort_state.key))
+    if not (state and state.no_sort) then
+        rows = sortListRows(rows, sort_state.key,
+            sort_state.dir or listSortDefaultDir(sort_state.key == "default"
+                and "title" or sort_state.key))
+    end
     local with_cover = plugin:rowListView() == "cards"
     for _, row in ipairs(rows) do
         local prefix = ""
@@ -2702,6 +2723,142 @@ function AuthorToday:openSiteSearch(query)
             end,
         })
     end)
+end
+
+-- ------------------------------------------------------------------
+-- Витрина сайта (главная author.today, патч 0013)
+-- ------------------------------------------------------------------
+
+--[[
+Витрина главной author.today «на наш манер»: список групп — «Популярное»,
+«Горячие новинки», «Последние обновления», … — каждая группа отдельным
+списком карточек, порядок группы ровно как отдал сайт (никаких
+сортировок: тулбарной «Сортировки» нет ни на уровне групп, ни в списках).
+В центре тулбара — там, где у списков стоит «Сортировка», — переключатель
+витрины сайта: «Мои предпочтения» / «Все книги» (у сайта это вкладки над
+группами). «Мои предпочтения» = адрес "/" — сервер сам фильтрует группы по
+настройкам аккаунта («Настроить мои предпочтения» на сайте: любимые/
+нелюбимые жанры); «Все книги» = "/?view=all". JS-секции сайта (спонсоры
+«Ожидают вашего внимания», «Персональные рекомендации», «Вы
+интересовались») в статическом HTML пусты — в витрину не попадают.
+]]
+
+-- Подпись активной вкладки витрины.
+function AuthorToday:showcaseViewLabel(view)
+    for _, v in ipairs(SHOWCASE_VIEWS) do
+        if v.view == view then return v.label end
+    end
+    return SHOWCASE_VIEWS[1].label
+end
+
+-- Загрузить витрину вкладкой view и нарисовать уровень групп.
+-- Таблица состояния переживает перерисовки: build читает groups на момент
+-- отрисовки, смена вкладки обновляет state и перерисовывает этот уровень.
+function AuthorToday:openShowcase(view)
+    view = view or "preferences"
+    networkJob(function()
+        Trapper:info(_("Author.Today: загрузка витрины…"))
+        local result = Client:getShowcasePage(view)
+        Trapper:reset()
+        if not result.ok then
+            showError(result.error, 6)
+            return
+        end
+        local groups = result.showcase.groups or {}
+        if #groups == 0 then
+            showError(_("Витрина пуста: сайт не отдал ни одной группы"), 6)
+            return
+        end
+        local state = {
+            view = view,
+            tabs = result.showcase.tabs,
+            groups = groups,
+            -- кнопка тулбара одна на уровень; текст мутируем при смене
+            -- вкладки (koshim перерисовывает при refreshMenu)
+            _sort_btn = nil,
+        }
+        state._sort_btn = state.tabs and {
+            text = self:showcaseViewLabel(view),
+            callback = function()
+                self:openSubmenu(_("Витрина — чьи книги"), function()
+                    return self:buildShowcaseViewItems(state)
+                end)
+            end,
+        } or nil
+        self:openSubmenu(_("Витрина сайта"), function()
+            return self:buildShowcaseItems(state)
+        end, {
+            sort = state._sort_btn,
+            card_page_pool = {},
+        })
+    end)
+end
+
+-- Пункты выбора вкладки («Мои предпочтения» / «Все книги») — окно из
+-- центра тулбара витрины. Выбор грузит новую вкладку, обновляет state
+-- (группы, активная подпись кнопки) и перерисовывает уровень групп.
+function AuthorToday:buildShowcaseViewItems(state)
+    local items = {}
+    -- переменная цикла не «_»: внутри используется gettext-функция _()
+    for _index, v in ipairs(SHOWCASE_VIEWS) do
+        items[#items + 1] = {
+            text = v.view == state.view
+                and T(_("• %1"), v.label) or T(_("  %1"), v.label),
+            callback = function()
+                if v.view == state.view then
+                    self:popMenu()
+                    return
+                end
+                networkJob(function()
+                    Trapper:info(_("Author.Today: загрузка витрины…"))
+                    local result = Client:getShowcasePage(v.view)
+                    Trapper:reset()
+                    if not result.ok then
+                        showError(result.error, 6)
+                        return
+                    end
+                    state.view = v.view
+                    state.tabs = result.showcase.tabs
+                    state.groups = result.showcase.groups or {}
+                    if state._sort_btn then
+                        state._sort_btn.text = self:showcaseViewLabel(v.view)
+                    end
+                    self:popMenu()      -- закрыть окно выбора вкладки
+                    self:refreshMenu()  -- группы и подпись кнопки — новые
+                end)
+            end,
+        }
+    end
+    return items
+end
+
+-- Уровень групп витрины: одна строка — одна группа сайта, порядок сайта.
+-- Переменная цикла не «_»: внутри используется gettext-функция _().
+function AuthorToday:buildShowcaseItems(state)
+    local items = {}
+    for _index, group in ipairs(state.groups) do
+        items[#items + 1] = {
+            text = T(_("%1 (%2)"), group.title, #group.works),
+            callback = function()
+                self:openShowcaseGroup(group)
+            end,
+        }
+    end
+    return items
+end
+
+-- Группа витрины — отдельный список карточек в порядке сайта: та же
+-- раскладка, что у списков книг, но без «Сортировки» (state.no_sort).
+function AuthorToday:openShowcaseGroup(group)
+    self:openSubmenu(group.title, function()
+        return buildRowListItems(group.works, { no_sort = true }, self)
+    end, {
+        toggle = self:rowListToggle(),
+        card_page_pool = {},
+        card_page_fetch = function(card)
+            return ATCovers.fetch_card(card)
+        end,
+    })
 end
 
 -- ------------------------------------------------------------------
