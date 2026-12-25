@@ -197,6 +197,139 @@ local function profileId(conn)
     return (rows and rows[1] and tonumber(rows[1][1])) or 1
 end
 
+-- Первый символ для first_*_letter (books_impl): латиница — 1 байт,
+-- кириллица — 2 (U+0410–U+044F). Точность не критична: при рескане
+-- сканер обновит метаданные, как напарсил файл.
+local function firstLetter(s)
+    if type(s) ~= "string" or s == "" then return "" end
+    return s:sub(1, s:byte(1) < 128 and 1 or 2)
+end
+
+-- 16 байт fast_hash (BLOB, как у сканера) — детерминированно из имени и
+-- mtime (4 раунда FNV-1a с разными солями; содержимое файла тут не читаем).
+-- Если сканер сочтёт хэш «чужим», он просто обновит метаданные строки.
+local function fastHash(path, mtime)
+    local ok, bit = pcall(require, "bit")
+    if not ok or type(bit) ~= "table" then
+        return string.format("fh-%s-%s", tostring(mtime), tostring(#path))
+    end
+    local out = {}
+    for round = 0, 3 do
+        local h = 2166136261 + round * 40503
+        local src = path .. "#" .. round .. "@" .. tostring(mtime)
+        for i = 1, #src do
+            h = bit.bxor(h, src:byte(i))
+            h = bit.band(h * 16777619, 4294967295)
+        end
+        out[#out + 1] = string.char(
+            bit.band(bit.rshift(h, 24), 255), bit.band(bit.rshift(h, 16), 255),
+            bit.band(bit.rshift(h, 8), 255), bit.band(h, 255))
+    end
+    return table.concat(out)
+end
+
+-- ------------------------------------------------------------------
+-- Ручная прописка книги в базу (сканер explorer не успел)
+-- ------------------------------------------------------------------
+
+--[[
+Прописать скачанный файл в базу explorer, пока сканер его не увидел, — и
+тогда books_settings (позиция) можно писать СРАЗУ, не дожидаясь рескана.
+Разбор реальной базы (пример пользователя, explorer-3.db):
+  folders(id, storageid, name, UNIQUE(storageid, name)); storages.type = 1
+  — InternalStorage (/mnt/ext1); books_impl — справочник книг;
+  files.book_id -> books_impl.id; books_settings.bookid -> books_impl.id.
+Сканер идемпотентен по (folder_id, filename): в примере на 1612 файлов
+дублей нет, book_id всегда указывает на живую книгу. Валидность по меркам
+PbDbFixer — «у каждой books_impl есть файл, у каждой настройки есть
+книга»: связка, создаваемая здесь, сирот не порождает. Метаданные
+минимальны (title/author/размер из манифеста и stat) — сканер при рескане
+обновит их из FB2. Возвращает bookid | nil.
+]]
+function PB.ensureBook(conn, path, meta)
+    meta = meta or {}
+    if type(path) ~= "string" or path == "" then return nil end
+    local folder, file = folderFile(path)
+    if not folder or folder == "" or not file or file == "" then return nil end
+    -- файла нет на диске — в базу его прописывать нельзя (сирота)
+    if host.fs_mode and host.fs_mode(path) ~= "file" then return nil end
+
+    if not host.db_exec(conn, "BEGIN IMMEDIATE") then
+        host.log("pb_progress: база занята (скан идёт?), прописка отложена")
+        return nil
+    end
+    local bookid = nil
+    local created = false
+    local ok, err = pcall(function()
+        local rows = host.db_query(conn,
+            "SELECT id FROM storages WHERE type = 1 LIMIT 1")
+        local sid = (rows and rows[1] and tonumber(rows[1][1])) or 1
+        rows = host.db_query(conn,
+            "SELECT id FROM folders WHERE storageid = ? AND name = ? LIMIT 1",
+            sid, folder)
+        local folder_id = rows and rows[1] and tonumber(rows[1][1])
+        if not folder_id then
+            if not host.db_exec(conn,
+                "INSERT INTO folders (storageid, name) VALUES (?, ?)", sid, folder) then
+                error("INSERT folders failed")
+            end
+            rows = host.db_query(conn, "SELECT last_insert_rowid()")
+            folder_id = rows and rows[1] and tonumber(rows[1][1])
+            if not folder_id then error("folders rowid?") end
+        end
+        -- гонка со сканером, часть 2: файл могли проиндексировать между
+        -- внешней проверкой bookId и нашим BEGIN IMMEDIATE. Проверка ВНУТРИ
+        -- транзакции: пока мы держим блокировку записи, сканер вставить не
+        -- может — дубля (folder_id, filename) не будет (в реальной базе на
+        -- 1612 файлов дублей ноль; PbDbFixer их и не «чинит», а сироты)
+        rows = host.db_query(conn,
+            "SELECT f.book_id FROM files f JOIN folders d ON d.id = f.folder_id"
+            .. " WHERE d.id = ? AND f.filename = ? LIMIT 1", folder_id, file)
+        local existing = rows and rows[1] and tonumber(rows[1][1])
+        if existing then
+            bookid = existing -- сканер успел первым: ничего не пишем
+            created = false
+            return
+        end
+        created = true
+        local title = meta.title or file
+        local author = meta.author or ""
+        if not host.db_exec(conn,
+            "INSERT INTO books_impl (title, first_title_letter, author,"
+            .. " firstauthor, first_author_letter, sort_title, size,"
+            .. " creationtime, updated, hidden)"
+            .. " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)",
+            title, firstLetter(title), author, author, firstLetter(author),
+            title, meta.size or 0, meta.mtime or 0) then
+            error("INSERT books_impl failed")
+        end
+        rows = host.db_query(conn, "SELECT last_insert_rowid()")
+        bookid = rows and rows[1] and tonumber(rows[1][1])
+        if not bookid then error("books_impl rowid?") end
+        local ext = file:match("%.(%w+)$")
+        if not host.db_exec(conn,
+            "INSERT INTO files (storageid, folder_id, book_id, filename,"
+            .. " size, modification_time, fast_hash, ext)"
+            .. " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            sid, folder_id, bookid, file, meta.size or 0, meta.mtime or 0,
+            fastHash(path, meta.mtime), ext and ext:lower() or "") then
+            bookid = nil
+            error("INSERT files failed")
+        end
+    end)
+    if ok and bookid then
+        host.db_exec(conn, "COMMIT")
+        bookid_cache[path] = bookid
+        return bookid, created
+    end
+    host.db_exec(conn, "ROLLBACK")
+    if err then
+        host.log("pb_progress: прописка книги в базу не удалась:",
+            tostring(err), path)
+    end
+    return nil
+end
+
 -- ------------------------------------------------------------------
 -- Чтение и запись прогресса (контракт SYNC_SPEC.md)
 -- ------------------------------------------------------------------
@@ -385,21 +518,42 @@ function PB.syncBook(ctx)
     end
 
     local db = PB.readProgress(conn, path)
+    -- манифест (title/author для прописи, progress_base для пересчёта)
+    local manifest = nil
+    if type(storage.getWork) == "function" then
+        manifest = storage:getWork(tostring(work_id))
+    end
     -- причина, по которой пуш на сервер не состоялся (для журнала).
     -- Инцидент PB632, узел 3: «нет позиции» склеивала разные случаи —
-    -- файл ещё не просканирован explorer'ом (гонка скачивания, запись
-    -- откладывается до следующего синка) и строка без позиции (ридер ещё
-    -- не открывал файл). Разводим честно: по первому лог видно, что
-    -- синхронизацию надо ПОВТОРИТЬ после скана.
+    -- файл ещё не просканирован explorer'ом и строка без позиции (ридер
+    -- ещё не открывал файл). Разводим честно.
     local skip_reason
     if not db then
         if bookId(conn, path) then
             skip_reason = "строки books_settings нет или cpage=0 (файл не открыт читалкой)"
         else
-            skip_reason = "файла ещё нет в базе explorer (скан не догнал скачивание) — повторить синхронизацию"
+            -- Сканер explorer ещё не проиндексировал файл (гонка скачивания,
+            -- 2026-12-25 work 536391). Прописываем книгу в базу САМИ
+            -- (folders/files/books_impl по схеме реальной базы) — и позицию
+            -- сервера можно записать немедленно, не дожидаясь рескана.
+            local ensured, created_book = PB.ensureBook(conn, path, {
+                title = manifest and manifest.title,
+                author = manifest and manifest.author,
+                size = type(host.fs_size) == "function" and host.fs_size(path) or nil,
+                mtime = type(host.fs_mtime) == "function" and host.fs_mtime(path) or nil,
+            })
+            if ensured then
+                db = PB.readProgress(conn, path)
+                skip_reason = db and nil
+                    or "строки books_settings нет (книга прописана в базу, читалка ещё не открывала)"
+                host.log("pb_progress:", tostring(work_id),
+                    created_book and "книга прописана в базу explorer (скан не успел):"
+                        or "файл уже в базе explorer (сканер успел):", path)
+            else
+                skip_reason = "файла ещё нет в базе explorer (прописка не удалась) — повторить синхронизацию"
+            end
         end
     end
-
     -- ------------------------------------------------------------------
     -- 0. Пересчёт после довоза глав (требование пользователя): манифест
     --    хранит progress_base — позицию, пересчитанную В МОМЕНТ ПОЛУЧЕНИЯ
@@ -407,10 +561,6 @@ function PB.syncBook(ctx)
     --    файла), устарела — исправляем её до пересчитанной, иначе на сервер
     --    уйдут вечные 100% (см. PB.staleDeviceFraction).
     -- ------------------------------------------------------------------
-    local manifest = nil
-    if type(storage.getWork) == "function" then
-        manifest = storage:getWork(tostring(work_id))
-    end
     local corrected = nil
     if db then
         corrected = PB.staleDeviceFraction(db.time, db.fraction,

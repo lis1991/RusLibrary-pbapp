@@ -298,6 +298,9 @@ local pb_db = {
     files = {},                   -- [folder_id .. "|" .. filename] = book_id
     profiles = { Basic = 1 },
     books = {},                   -- [book_id .. "|" .. profileid] = { cpage, npage, completed, opentime }
+    books_impl = {},              -- [book_id] = { title, author, size, creationtime }
+    next_id = 5000,
+    last_rowid = 0,
 }
 
 local function pb_key(bookid, pid)
@@ -326,6 +329,13 @@ mock_host.db_query = function(_, sql, ...)
     elseif sql:find("SELECT npage", 1, true) then
         local row = pb_db.books[pb_key(params[1], params[2])]
         return row and { { row.npage } } or {}
+    elseif sql:find("SELECT id FROM storages", 1, true) then
+        return { { 1 } } -- InternalStorage (type=1), как в реальной базе
+    elseif sql:find("SELECT id FROM folders", 1, true) then
+        local fid = pb_db.folders[params[2]] -- (storageid, name)
+        return fid and { { fid } } or {}
+    elseif sql:find("SELECT last_insert_rowid", 1, true) then
+        return { { pb_db.last_rowid } }
     end
     return {}
 end
@@ -342,8 +352,24 @@ mock_host.db_exec = function(_, sql, ...)
             completed = params[5], opentime = params[6],
         }
         return 1
+    elseif sql:find("INSERT INTO folders", 1, true) then
+        pb_db.next_id = pb_db.next_id + 1
+        pb_db.last_rowid = pb_db.next_id
+        pb_db.folders[params[2]] = pb_db.next_id
+        return 1
+    elseif sql:find("INSERT INTO books_impl", 1, true) then
+        pb_db.next_id = pb_db.next_id + 1
+        pb_db.last_rowid = pb_db.next_id
+        pb_db.books_impl[pb_db.next_id] = {
+            title = params[1], author = params[3],
+            size = params[7], creationtime = params[8],
+        }
+        return 1
+    elseif sql:find("INSERT INTO files", 1, true) then
+        pb_db.files[tostring(params[2]) .. "|" .. params[4]] = params[3]
+        return 1
     end
-    return 0
+    return 0 -- BEGIN IMMEDIATE / COMMIT / ROLLBACK и прочее
 end
 
 -- системная база «существует» только в моке
@@ -980,6 +1006,57 @@ local rN2 = PBProgress.adoptBeforeOpen(ghost_path)
 check("pb N: без деталей — тихий отказ, книга открывается как раньше",
     rN2 == nil and pb_db.books["5551|1"] == nil)
 ClientPB.getWorkDetails = orig_details9
+
+-- O. Ручная прописка в базу (explorer-3.db): файл есть на диске, сканер
+--    ещё не видел — ensureBook создаёт folders/books_impl/files, позиция
+--    сервера пишется СРАЗУ (без ожидания рескана)
+Storage:write("pb_progress_pending_adopt", nil)
+Storage:saveWork({ id = "557", title = "Прописка тест", author = "Тест Автор",
+    path = nil }, true) -- заменим путь ниже
+local ensure_dir = TMP .. "/pb_ensure9"
+local ensure_path = ensure_dir .. "/manual.fb2"
+os.execute("mkdir -p '" .. ensure_dir .. "'")
+local fh = io.open(ensure_path, "w"); fh:write("x"); fh:close()
+local m557 = Storage:getWork("557")
+m557.path = ensure_path
+Storage:saveWork(m557, true)
+PBProgress.resetCache()
+clear_pushed()
+local rO = PBProgress.syncBook({ work_id = "557", details = { chapters = chapters },
+    path = ensure_path,
+    lib_work = { lastReadTime = iso(server_t9), lastChapterId = 22, lastChapterProgress = 100 } })
+local o_folder = pb_db.folders[ensure_dir]
+local o_bookid = o_folder and pb_db.files[tostring(o_folder) .. "|manual.fb2"]
+local o_meta = o_bookid and pb_db.books_impl[o_bookid]
+check("pb O: ensureBook прописал папку/книгу/файл, позиция усыновлена сразу",
+    rO ~= nil and rO.adopted == true and not rO.pushed
+        and o_folder ~= nil and o_bookid ~= nil
+        and o_meta ~= nil and o_meta.title == "Прописка тест"
+        and o_meta.author == "Тест Автор",
+    rO and ("adopted=" .. tostring(rO.adopted)) or "nil")
+local rowO = pb_db.books[pb_key(o_bookid, 1)]
+check("pb O: в books_settings доля 2/3 (cpage=667 из 1000)",
+    rowO ~= nil and rowO.cpage == 667 and rowO.npage == 1000,
+    rowO and ("cpage=" .. tostring(rowO.cpage)) or "nil")
+-- повторный прогон: дублей строк нет (сканер тоже идемпотентен)
+local ids_before = pb_db.next_id
+PBProgress.syncBook({ work_id = "557", details = { chapters = chapters },
+    path = ensure_path,
+    lib_work = { lastReadTime = iso(server_t9), lastChapterId = 22, lastChapterProgress = 100 } })
+check("pb O: повтор — без новых строк (идемпотентно)",
+    pb_db.next_id == ids_before
+        and pb_db.folders[ensure_dir] == o_folder)
+-- уборка за кейсом O
+os.remove(ensure_path)
+os.execute("rmdir '" .. ensure_dir .. "'")
+Storage:removeWork("557")
+if o_folder then pb_db.folders[ensure_dir] = nil end
+if o_bookid then
+    pb_db.files[tostring(o_folder) .. "|manual.fb2"] = nil
+    pb_db.books_impl[o_bookid] = nil
+    pb_db.books[pb_key(o_bookid, 1)] = nil
+end
+
 -- уборка за кейсами I–N
 Storage:write("pb_progress_pending_adopt", nil)
 Storage:removeWork("556")
