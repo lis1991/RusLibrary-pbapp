@@ -3652,6 +3652,68 @@ end
 smoke_section_at_probe()
 
 ------------------------------------------------------------------------
+-- AT: итог синхронизации — какие книги обновлены, ±знаки, ±главы
+-- (запрос 2026-12-25; знаки считаем по textLength сайта)
+
+local function smoke_section_at_summary()
+print("-- AuthorToday: итог синхронизации (±знаки, ±главы)")
+local ATsum = require("author_today"):new()
+local AU = require("ATUtils")
+
+check("groupDigits: разряды", AU.groupDigits(1234567) == "1 234 567"
+    and AU.groupDigits(999) == "999" and AU.groupDigits(1000) == "1 000"
+    and AU.groupDigits(0) == "0" and AU.groupDigits(-340) == "-340",
+    AU.groupDigits(1234567))
+check("pluralRu: формы 1/2/5/11/21/0", AU.pluralRu(1, "глава", "главы", "глав") == "глава"
+    and AU.pluralRu(2, "глава", "главы", "глав") == "главы"
+    and AU.pluralRu(5, "глава", "главы", "глав") == "глав"
+    and AU.pluralRu(11, "глава", "главы", "глав") == "глав"
+    and AU.pluralRu(21, "глава", "главы", "глав") == "глава"
+    and AU.pluralRu(0, "глава", "главы", "глав") == "глав", "формы множественных")
+check("формат: новая книга", ATsum:formatBookUpdateLine{ fresh = true,
+    title = "Книга", chars_total = 512000, chapters_total = 29 }
+    == "• Книга: 512 000 знаков, 29 глав",
+    ATsum:formatBookUpdateLine{ fresh = true, title = "Книга",
+        chars_total = 512000, chapters_total = 29 })
+check("формат: +знаки +главы", ATsum:formatBookUpdateLine{ title = "Онгоинг",
+    chars_delta = 12340, chapters_added = 2 }
+    == "• Онгоинг: +12 340 знаков, +2 главы",
+    ATsum:formatBookUpdateLine{ title = "Онгоинг", chars_delta = 12340, chapters_added = 2 })
+check("формат: −знаки −глава (автор убрал)", ATsum:formatBookUpdateLine{ title = "Роман",
+    chars_delta = -340, chapters_removed = 1 } == "• Роман: -340 знаков, -1 глава",
+    ATsum:formatBookUpdateLine{ title = "Роман", chars_delta = -340, chapters_removed = 1 })
+check("формат: главы в обе стороны", ATsum:formatBookUpdateLine{ title = "К2",
+    chars_delta = 0, chapters_added = 3, chapters_removed = 1 } == "• К2: +3/-1 главы",
+    ATsum:formatBookUpdateLine{ title = "К2", chars_delta = 0,
+        chapters_added = 3, chapters_removed = 1 })
+check("формат: знаки неизвестны (старый кеш)", ATsum:formatBookUpdateLine{ title = "К3",
+    chars_delta = 0, chars_known = false, chapters_added = 1 }
+    == "• К3: знаки: неизвестно, +1 глава",
+    ATsum:formatBookUpdateLine{ title = "К3", chars_delta = 0,
+        chars_known = false, chapters_added = 1 })
+local ok_sum, res_sum = pcall(function()
+    return ATsum:buildSyncSummary({ failed = 0, updated = 1, fresh = 0,
+        unchanged = 3, locked = 0,
+        book_updates = { { title = "Тестовая", chars_delta = 0,
+            chapters_added = 2, chapters_removed = 0, chars_known = true } } }, {})
+end)
+check("итог: сводка со списком книг", ok_sum
+    and res_sum:find("обновлено книг: 1", 1, true) ~= nil
+    and res_sum:find("без изменений: 3", 1, true) ~= nil
+    and res_sum:find("• Тестовая: +2 главы", 1, true) ~= nil,
+    tostring(res_sum))
+local ok_sum2, res_sum2 = pcall(function()
+    return ATsum:buildSyncSummary({ failed = 0, updated = 0, fresh = 0,
+        unchanged = 4, locked = 0 }, {})
+end)
+check("итог: всё актуально — списка нет", ok_sum2
+    and res_sum2:find("актуальны", 1, true) ~= nil
+    and res_sum2:find("•", 1, true) == nil,
+    tostring(res_sum2))
+end
+smoke_section_at_summary()
+
+------------------------------------------------------------------------
 
 print(string.format("\nИтого: %d ok, %d fail", passed, failed))
 -- вывод идёт в пайп (CI): os.exit() терял бы ещё не сброшенный буфер —

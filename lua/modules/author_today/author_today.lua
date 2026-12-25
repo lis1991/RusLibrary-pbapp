@@ -31,6 +31,12 @@ main.lua — точка входа KOReader-плагина author_today.koplugin
     сканеры книг PocketBook не считали их книгами, метаданные глав —
     meta.json (crc32 + дата изменения), готовый FB2 — в обычной папке
     загрузки;
+  - итог синхронизации: какие книги обновлены, ±знаков, ±глав — знаки
+    считаются по textLength сайта (как в интерфейсе Author.Today); у
+    платных некупленных книг суточная перепроверка закрытых глав НЕ
+    пересобирает файл: если ничего не скачалось, книга попадает в
+    «без изменений», а не в «обновлено» (раньше такие книги ежедневно
+    пересобирались — жалоба 2026-12-25, «Хтонь мохнатый»);
   - изображения готовятся к встраиванию методом AuthorTodayExtractor
     (Ox90, MIT): у CDN запрашивается не-webp формат, скачанный webp
     перекодируется в PNG (порт FB2Image.convert);
@@ -1061,6 +1067,24 @@ function AuthorToday:buildSyncSummary(stats, failed_titles)
             lines[#lines + 1] = T(_("закрытых глав пропущено: %1 (ознакомительный фрагмент)"), stats.locked)
         end
         summary = _("Author.Today синхронизация завершена: ") .. table.concat(lines, ", ")
+        -- Что именно изменилось: какие книги обновлены, ±знаков, ±глав
+        -- (запрос 2026-12-25). Числа — по textLength сайта (как в
+        -- интерфейсе Author.Today); для книг, у которых точных данных нет
+        -- (старый кеш без meta.json / старый серверный манифест), честно
+        -- пишем «неизвестно».
+        local updates = stats.book_updates or {}
+        if #updates > 0 then
+            local MAX_LINES = 40
+            local detail = {}
+            for i, u in ipairs(updates) do
+                if i > MAX_LINES then break end
+                detail[#detail + 1] = self:formatBookUpdateLine(u)
+            end
+            if #updates > MAX_LINES then
+                detail[#detail + 1] = T(_("…и ещё %1 книг"), #updates - MAX_LINES)
+            end
+            summary = summary .. "\n\n" .. table.concat(detail, "\n")
+        end
         if failed_titles and #failed_titles > 0 then
             summary = summary .. "\n\n" .. table.concat(failed_titles, "\n")
         end
@@ -4716,6 +4740,60 @@ function AuthorToday:rebuildAfterProbe(prev_entry, opts)
     return false
 end
 
+-- Запись книги в итоговый список синхронизации (stats.book_updates):
+-- какие книги обновлены/скачаны, ±знаков, ±глав (запрос 2026-12-25).
+local function recordBookUpdate(stats, entry)
+    if not stats then return end
+    stats.book_updates = stats.book_updates or {}
+    stats.book_updates[#stats.book_updates + 1] = entry
+end
+
+--[[
+Строка одной книги в итоговом списке синхронизации. u:
+  title, fresh; для новой книги — chars_total/chapters_total;
+  для обновлённой — chars_delta (±), chars_known (false = старый кеш без
+  длины главы), chapters_added/chapters_removed (пересчитанные напрямую);
+  chapters_known (false = старый серверный манифест без chapter_count).
+Знаки считаем по textLength сайта — как в интерфейсе Author.Today.
+Объявлено для проверки в smoke-тесте.
+]]
+function AuthorToday:formatBookUpdateLine(u)
+    local chars_part, chapters_part
+    if u.fresh then
+        local n = u.chars_total or 0
+        chars_part = ATUtils.groupDigits(n) .. " "
+            .. ATUtils.pluralRu(n, "знак", "знака", "знаков")
+        local c = u.chapters_total or 0
+        chapters_part = tostring(c) .. " " .. ATUtils.pluralRu(c, "глава", "главы", "глав")
+    else
+        if u.chars_known == false then
+            chars_part = _("знаки: неизвестно")
+        elseif (u.chars_delta or 0) > 0 then
+            chars_part = "+" .. ATUtils.groupDigits(u.chars_delta) .. " "
+                .. ATUtils.pluralRu(u.chars_delta, "знак", "знака", "знаков")
+        elseif (u.chars_delta or 0) < 0 then
+            chars_part = "-" .. ATUtils.groupDigits(-u.chars_delta) .. " "
+                .. ATUtils.pluralRu(-u.chars_delta, "знак", "знака", "знаков")
+        end
+        local added, removed = u.chapters_added or 0, u.chapters_removed or 0
+        if added > 0 and removed > 0 then
+            chapters_part = "+" .. added .. "/-" .. removed .. " "
+                .. ATUtils.pluralRu(added + removed, "глава", "главы", "глав")
+        elseif added > 0 then
+            chapters_part = "+" .. added .. " " .. ATUtils.pluralRu(added, "глава", "главы", "глав")
+        elseif removed > 0 then
+            chapters_part = "-" .. removed .. " " .. ATUtils.pluralRu(removed, "глава", "главы", "глав")
+        elseif u.chapters_known == false then
+            chapters_part = _("главы: неизвестно")
+        end
+    end
+    local bits = {}
+    if chars_part then bits[#bits + 1] = chars_part end
+    if chapters_part then bits[#bits + 1] = chapters_part end
+    if #bits == 0 then bits[1] = _("файл пересобран") end
+    return "• " .. tostring(u.title or "?") .. ": " .. table.concat(bits, ", ")
+end
+
 --[[
 Меняется ли книга с прошлой синхронизации? Сверяем lastModificationTime
 (изменение текста/глав книги) с сохранённым при прошлой синхронизации.
@@ -4838,6 +4916,9 @@ function AuthorToday:syncOneWork(lib_work, stats)
     local mode = select(1, Storage:workSetting(work_id, "update_mode"))
 
     local prev_entry = Storage:getWork(work_id)
+    -- книга была в манифесте до этой синхронизации (fresh/updated в stats;
+    -- ниже prev_entry может быть заменён заглушкой progress_base)
+    local had_before = prev_entry ~= nil
     local prev_chapters = (prev_entry and prev_entry.chapters) or {}
     local use_server_fb2 = not Storage:read("web_mode")
         and ((prev_entry and prev_entry.server_built) or #prev_chapters == 0)
@@ -4890,6 +4971,15 @@ function AuthorToday:syncOneWork(lib_work, stats)
                             fb2_data, cover_data, cover_mime)
                         if injected then fb2_data = injected end
                     end
+                end
+            end
+            -- знаки и главы файла: серверная FB2 содержит все доступные
+            -- главы — считаем по textLength из details (итог синхронизации)
+            local file_chars, file_chapters = 0, 0
+            for _, ch in ipairs(details.chapters or {}) do
+                if ch.isAvailable ~= false and ch.isDraft ~= true then
+                    file_chapters = file_chapters + 1
+                    file_chars = file_chars + (tonumber(ch.textLength) or 0)
                 end
             end
             local meta = {
@@ -4952,6 +5042,9 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     -- вокруг книги, для решения «качать ли» не годится)
                     server_without_images = without_images,
                     last_modification_time = details.lastModificationTime,
+                    -- объём для дельт итогов синхронизации (±знаки, ±главы)
+                    text_chars = file_chars,
+                    chapter_count = file_chapters,
                     pushed_percent = pushed and pushed.percent
                         or (prev_entry and prev_entry.pushed_percent),
                     pushed_at = pushed and pushed.at or (prev_entry and prev_entry.pushed_at),
@@ -4967,11 +5060,27 @@ function AuthorToday:syncOneWork(lib_work, stats)
                 if pushed then updateProgressBase(entry, pushed.percent, pushed.at) end
                 Storage:saveWork(entry, true)
                 if stats then
-                    if prev_entry then
-                        stats.updated = stats.updated + 1
-                    else
+                    if not had_before then
                         stats.fresh = stats.fresh + 1
+                    else
+                        stats.updated = stats.updated + 1
                     end
+                    -- дельта против прежней записи (у старых манифестов без
+                    -- text_chars/chapter_count точных данных нет — честно
+                    -- показываем «неизвестно»)
+                    local prev_chars = had_before and tonumber(prev_entry.text_chars) or nil
+                    local prev_ch = had_before and tonumber(prev_entry.chapter_count) or nil
+                    recordBookUpdate(stats, {
+                        title = meta.title,
+                        fresh = not had_before,
+                        chars_delta = file_chars - (prev_chars or file_chars),
+                        chars_known = (not had_before) or prev_chars ~= nil,
+                        chars_total = file_chars,
+                        chapters_added = math.max(0, file_chapters - (prev_ch or 0)),
+                        chapters_removed = math.max(0, (prev_ch or 0) - file_chapters),
+                        chapters_known = (not had_before) or prev_ch ~= nil,
+                        chapters_total = file_chapters,
+                    })
                 end
                 return true, nil
             end
@@ -5052,6 +5161,10 @@ function AuthorToday:syncOneWork(lib_work, stats)
     -- сколько глав реально скачалось (для решения «пересобирать ли файл,
     -- когда ничего не изменилось» — см. rebuildAfterProbe)
     local fetched_ok = 0
+    -- дельта объёма книги для итогового списка синхронизации (±знаки,
+    -- ±главы): знаки считаем по textLength сайта — как в интерфейсе AT
+    local delta_chars, delta_known = 0, true
+    local chapters_added_n, chapters_removed_n = 0, 0
     -- одноразовая за синхронизацию диагностика сессии при отказе на главу
     local session_checked, session_error = false, nil
     -- батч-предзагрузка текстов мобильным API (many-texts, до
@@ -5082,6 +5195,9 @@ function AuthorToday:syncOneWork(lib_work, stats)
             chapter_result = Client:fetchChapter(work_id, chapter.id)
         end
         if chapter_result.ok then
+            local was_cached = cached_ids[chapter.id] == true
+            local old_len = was_cached and cached_meta[chapter.id]
+                and tonumber(cached_meta[chapter.id].text_length) or nil
             Storage:writeFile(ATUtils.chapterCachePath(cache_root, work_id, chapter.id), chapter_result.html)
             cached_ids[chapter.id] = true
             fetched_ok = fetched_ok + 1
@@ -5095,6 +5211,18 @@ function AuthorToday:syncOneWork(lib_work, stats)
             -- снимаем с учёта, иначе фильтр chaptersForSync прятал бы её вечно
             locked_chapters[chapter.id] = nil
             locked_at[chapter.id] = nil
+            -- итог: новая глава — целиком; изменённая — разница с длиной
+            -- прошлой версии (старый кеш без meta.json — точных знаков нет)
+            local new_len = tonumber(chapter.textLength)
+            if not was_cached then
+                chapters_added_n = chapters_added_n + 1
+                delta_chars = delta_chars + (new_len or 0)
+                if not new_len then delta_known = false end
+            elseif old_len and new_len then
+                delta_chars = delta_chars + (new_len - old_len)
+            else
+                delta_known = false
+            end
         elseif isLockedChapterError(chapter_result.error) then
             -- закрытая глава платной книги (не сбой сети): запоминаем с
             -- временем — повторная проверка не раньше чем через сутки
@@ -5139,6 +5267,16 @@ function AuthorToday:syncOneWork(lib_work, stats)
     for _, entry in ipairs(Storage:listDir(cache_dir) or {}) do
         local chapter_id = entry:match("^(%d+)%.html%.cache$")
         if chapter_id and not remote_ids[chapter_id] then
+            -- глава удалена автором/модерацией: её знаки уходят из книги
+            -- (итог синхронизации: −главы, −знаки)
+            chapters_removed_n = chapters_removed_n + 1
+            local old_len = cached_meta[chapter_id]
+                and tonumber(cached_meta[chapter_id].text_length) or nil
+            if old_len then
+                delta_chars = delta_chars - old_len
+            else
+                delta_known = false
+            end
             pcall(os.remove, cache_dir .. "/" .. entry)
         end
     end
@@ -5210,6 +5348,16 @@ function AuthorToday:syncOneWork(lib_work, stats)
             diag = diag .. "\n" .. _("Первая ошибка: ") .. failed_chapters[1]
         end
         return false, diag
+    end
+
+    -- объём файла (для дельт следующих синхронизаций): сумма знаков глав,
+    -- вошедших в сборку, — textLength из details/кеша
+    local file_chars = 0
+    for _, chapter in ipairs(chapters_for_fb2) do
+        local m = cached_meta[chapter.id]
+        if m and tonumber(m.text_length) then
+            file_chars = file_chars + tonumber(m.text_length)
+        end
     end
 
     local annotation_html = details.annotation or ""
@@ -5296,6 +5444,9 @@ function AuthorToday:syncOneWork(lib_work, stats)
         built_add_cover = add_cover,
         built_add_images = add_images,
         last_modification_time = details.lastModificationTime,
+        -- объём для дельт итогов синхронизации (±знаки, ±главы)
+        text_chars = file_chars,
+        chapter_count = #chapters_for_fb2,
         -- поля для фильтров и сортировок браузера библиотеки
         work_form = details.workForm,
         series_id = details.seriesId,
@@ -5316,7 +5467,6 @@ function AuthorToday:syncOneWork(lib_work, stats)
     Storage:saveWork(manifest_entry, true)
 
     if stats then
-        local had_before = prev_entry ~= nil
         local fresh_chapters = #to_fetch - #failed_chapters
         if not had_before then
             stats.fresh = stats.fresh + 1
@@ -5325,6 +5475,16 @@ function AuthorToday:syncOneWork(lib_work, stats)
         else
             stats.unchanged = stats.unchanged + 1
         end
+        recordBookUpdate(stats, {
+            title = work.title,
+            fresh = not had_before,
+            chars_delta = delta_chars,
+            chars_known = delta_known,
+            chars_total = file_chars,
+            chapters_added = chapters_added_n,
+            chapters_removed = chapters_removed_n,
+            chapters_total = #chapters_for_fb2,
+        })
     end
 
     -- ошибки отдельных глав не считаем фатальными: книга скачана (возможно, частично)

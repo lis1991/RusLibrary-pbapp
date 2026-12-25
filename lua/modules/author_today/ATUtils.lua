@@ -978,6 +978,28 @@ function ATUtils.trim(s)
     return tostring(s or ""):match("^%s*(.-)%s*$")
 end
 
+-- Группировка разрядов для итогов синхронизации: 1234567 → «1 234 567».
+function ATUtils.groupDigits(n)
+    local s = tostring(math.floor(tonumber(n) or 0))
+    local neg = s:sub(1, 1) == "-"
+    if neg then s = s:sub(2) end
+    s = s:reverse()
+    s = s:gsub("(%d%d%d)", "%1 ")
+    s = s:reverse()
+    s = s:gsub("^ ", "")
+    return (neg and "-" or "") .. s
+end
+
+-- Русские множественные формы: 1 глава, 2 главы, 5 глав (итоги синхронизации).
+-- Объявлено для проверки в smoke-тесте.
+function ATUtils.pluralRu(n, one, few, many)
+    n = math.floor(math.abs(tonumber(n) or 0))
+    local m10, m100 = n % 10, n % 100
+    if m10 == 1 and m100 ~= 11 then return one end
+    if m10 >= 2 and m10 <= 4 and (m100 < 12 or m100 > 14) then return few end
+    return many
+end
+
 -- Полный путь к главе кеша: {folder}/{workId}/{chapterId}.html.cache
 -- Расширение именно .html.cache (а не .html): системные сканеры книг
 -- (PocketBook) считали служебные html-файлы кеша «новыми книгами».
