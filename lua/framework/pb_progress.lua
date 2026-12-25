@@ -166,21 +166,24 @@ local function folderFile(path)
 end
 
 -- bookid кешируем на файл: в цикле синхронизации книга встречается один раз,
--- но repeat-сценарии (тесты/повтор) не должны спамить базу
+-- но repeat-сценарии (тесты/повтор) не должны спамить базу. ПРОМАХ НЕ
+-- КЕШИРУЕМ: после скачивания файл появляется в базе explorer, когда её
+-- догонит сканер (2026-12-25, «скачал — открылось с начала»: закешированное
+-- «нет» на всю сессию отменяло повтор добора даже после скана)
 local bookid_cache = {}
 
 local function bookId(conn, path)
-    if bookid_cache[path] ~= nil then return bookid_cache[path] end
+    local cached = bookid_cache[path]
+    if cached ~= nil then return cached or nil end
     local folder, file = folderFile(path)
     if not folder or folder == "" or not file or file == "" then
-        bookid_cache[path] = false
         return nil
     end
     local rows = host.db_query(conn,
         "SELECT f.book_id FROM files f JOIN folders d ON d.id = f.folder_id"
         .. " WHERE d.name = ? AND f.filename = ? LIMIT 1", folder, file)
     local id = rows and rows[1] and tonumber(rows[1][1]) or nil
-    bookid_cache[path] = id or false
+    if id then bookid_cache[path] = id end
     return id
 end
 
@@ -363,6 +366,23 @@ function PB.syncBook(ctx)
     local pushed_percent = tonumber(pushed_store[tostring(work_id)])
     local result = { pushed = false, adopted = false }
     local new_pushed = nil
+    -- Недоданное усыновление (см. блок 0a): серверная позиция, которую не
+    -- удалось записать в базу, пока сканер explorer не проиндексировал файл
+    local pending_store = storage:read("pb_progress_pending_adopt") or {}
+    local pending = pending_store[tostring(work_id)]
+    local pending_changed = false
+    local function pending_set(value)
+        local key = tostring(work_id)
+        if value == nil then
+            if pending_store[key] ~= nil then
+                pending_store[key] = nil
+                pending_changed = true
+            end
+        else
+            pending_store[key] = value
+            pending_changed = true
+        end
+    end
 
     local db = PB.readProgress(conn, path)
     -- причина, по которой пуш на сервер не состоялся (для журнала).
@@ -413,11 +433,50 @@ function PB.syncBook(ctx)
     end
 
     -- ------------------------------------------------------------------
+    -- 0a. Добор недоданного усыновления (фикс «скачал — открылось с
+    --     начала», 2026-12-25, work 536391). Если при скачивании позицию
+    --     сервера не удалось записать (файла ещё нет в базе explorer —
+    --     скан не догнал), читалка, открывшая книгу до добора, пишет
+    --     «начальную» строку: доля ~0, opentime свежий. Формально она
+    --     «свежее сервера» — по правилу «самое свежее» такая строка
+    --     уехала бы на сервер и затёрла чтение с телефона. Доля
+    --     <= CHANGED_DELTA («с позиции не читали») считается артефактом
+    --     открытия — перезаписываем серверной позицией. Если устройство
+    --     реально читало с начала (>= CHANGED_DELTA) — метка снимается,
+    --     работает честный арбитраж («перечитывание» уходит на сервер).
+    -- ------------------------------------------------------------------
+    if pending and db and db.fraction <= CHANGED_DELTA
+        and server_fraction and server_read_time
+        and db.time and db.time + NEWER_TOLERANCE >= server_read_time then
+        local ok, err = PB.writeProgress(conn, path, server_fraction,
+            server_read_time,
+            PB.npageEstimate(db, manifest and manifest.progress_base or nil))
+        if ok then
+            db = PB.readProgress(conn, path) or db
+            result.adopted = true
+            -- сервер уже знает эту позицию: помечаем «отправленной»,
+            -- чтобы направление 1 не отправило её обратно
+            new_pushed = { percent = server_fraction, at = server_read_time }
+            pending_set(nil)
+        else
+            host.log("pb_progress: добор усыновления не удался:",
+                tostring(err), path)
+        end
+    elseif pending and db and db.fraction > CHANGED_DELTA then
+        pending_set(nil) -- устройство реально читало с начала — арбитраж как обычно
+    end
+
+    -- ------------------------------------------------------------------
     -- 1. Устройство прочитало свежее сервера → позицию базы на сервер.
     --    Источник записи в базе: системная читалка и/или KOReader
     --    (pocketbooktools) — оба пишут opentime = момент чтения.
+    --    adopt_only (добор перед открытием книги) пушит НЕЛЬЗЯ: читалка
+    --    ещё не стартовала, и её «начальная» строка могла бы затереть
+    --    позицию сервера. И когда в этом прогоне уже усыновили позицию
+    --    сервера (0a/направление 2) — она и так на сервере, пуш вернул бы
+    --    только что принятую позицию обратно (эхо).
     -- ------------------------------------------------------------------
-    if db and db.fraction > 0 then
+    if db and db.fraction > 0 and not ctx.adopt_only and not result.adopted then
         local device_newer
         if server_read_time then
             device_newer = db.time + NEWER_TOLERANCE >= server_read_time
@@ -432,7 +491,10 @@ function PB.syncBook(ctx)
         -- а тем, что обе стороны теперь известны (fallback reading-progress
         -- выше): старая строка проигрывает свежему серверу по opentime и
         -- лечится усыновлением, а не попадает на сервер.
-        if not device_newer then
+        if pending and db.fraction <= CHANGED_DELTA then
+            skip_reason = "начальная строка после недоданного усыновления —"
+                .. " не отправляем (добор при следующем синке/открытии)"
+        elseif not device_newer then
             skip_reason = "сервер свежее устройства (дельта часов > 60 сек)"
         elseif not changed then
             skip_reason = string.format(
@@ -502,9 +564,16 @@ function PB.syncBook(ctx)
                     -- сервер уже знает эту позицию: помечаем «отправленной»,
                     -- чтобы направление 1 не отправило её обратно на сервер
                     new_pushed = { percent = server_fraction, at = server_read_time }
+                    pending_set(nil)
                 else
                     host.log("pb_progress: запись позиции не удалась:",
                         tostring(err), path)
+                    if tostring(err):find("не найдена в базе", 1, true) then
+                        -- гонка скачивания и скана: файл появится в базе,
+                        -- когда сканер догонит; до добора «начальную» строку
+                        -- читалки на сервер не пускает блок 0a
+                        pending_set({ percent = server_fraction, at = os.time() })
+                    end
                 end
             end
         end
@@ -513,6 +582,9 @@ function PB.syncBook(ctx)
     if new_pushed then
         pushed_store[tostring(work_id)] = new_pushed.percent
         storage:write("pb_progress_pushed", pushed_store)
+    end
+    if pending_changed then
+        storage:write("pb_progress_pending_adopt", pending_store)
     end
     -- база расчёта позиции в манифесте: держим её равной фактической позиции
     -- устройства после этого прогона (отправили/усыновили/исправили) —
@@ -558,6 +630,60 @@ function PB.syncBook(ctx)
         host.log(unpack(parts))
     end
     return result
+end
+
+-- ------------------------------------------------------------------
+-- Добор серверной позиции ПЕРЕД открытием книги
+-- ------------------------------------------------------------------
+
+-- Запись манифеста по пути файла (открытие знает только путь).
+local function manifestForPath(storage, path)
+    if type(storage.listWorks) ~= "function" then return nil end
+    for _, work in ipairs(storage:listWorks()) do
+        if work.path == path then return work end
+    end
+    return nil
+end
+
+--[[
+Добор серверной позиции перед стартом читалки (фикс «скачал — открылось
+с начала», 2026-12-25, work 536391). Усыновление при синхронизации не
+состоялось, пока сканер explorer не проиндексировал свежий файл; окно до
+следующего синка пользователь закрыл открытием — и получил начало книги,
+а «начальная» строка читалки затем уехала бы на сервер. Здесь, ДО
+host.open_book (читалка ещё не стартовала и ничего не перезапишет),
+записываем серверную позицию в books_settings.
+
+lib_work берётся из кеша библиотеки (lastReadTime/lastChapterId), длины
+глав — из API getWorkDetails (в манифесте chapters пуст; meta.json хранит
+длины без порядка сервера, а доля считается по порядку). Один запрос; без
+сети или без данных книга молча открывается как раньше — добор повторится
+при следующей синхронизации (метка pending защищает позицию сервера).
+]]
+function PB.adoptBeforeOpen(path)
+    if type(path) ~= "string" or path == "" then return nil end
+    local manifest = manifestForPath(Storage, path)
+    if not manifest or not manifest.id then return nil end
+    local work_id = tostring(manifest.id)
+    local lib_work = {}
+    local cache = Storage:read("library_cache")
+    if cache and type(cache.works) == "table" then
+        for _, work in ipairs(cache.works) do
+            if tostring(work.id) == work_id then lib_work = work break end
+        end
+    end
+    local details
+    pcall(function()
+        local result = Client:getWorkDetails(manifest.id)
+        if type(result) == "table" and result.ok then details = result.details end
+    end)
+    if not details then
+        host.log("pb_progress: добор перед открытием отменён —",
+            "детали книги недоступны (сеть?), повтор при синхронизации")
+        return nil
+    end
+    return PB.syncBook({ work_id = work_id, path = path, details = details,
+        lib_work = lib_work, adopt_only = true })
 end
 
 return PB

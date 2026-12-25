@@ -886,6 +886,111 @@ local rH = PBProgress.syncBook({ work_id = work_id, details = { chapters = chapt
 check("pb H: настройка отключает мост", rH == nil)
 Storage:write("pb_sync_progress", nil) -- вернуть умолчание (включено)
 
+-- I. Гонка скачивания и скана (2026-12-25, «скачал — открылось с начала»,
+--    work 536391): файла ещё нет в базе explorer — усыновление откладывается
+--    с меткой pending, а не теряется. Функцией: лимит 200 локалов чанка.
+local function run_pb_race_tests()
+PBProgress.resetCache()
+clear_pushed()
+Storage:write("pb_progress_pending_adopt", nil)
+local ghost_dir = TMP .. "/ghost_dir9"
+local ghost_path = ghost_dir .. "/late.fb2"
+local server_t9 = os.time() - 1800
+local rI = PBProgress.syncBook({ work_id = "555", details = { chapters = chapters },
+    path = ghost_path,
+    lib_work = { lastReadTime = iso(server_t9), lastChapterId = 22, lastChapterProgress = 100 } })
+check("pb I: файла нет в базе — усыновление отложено, метка pending поставлена",
+    rI ~= nil and not rI.pushed and not rI.adopted
+        and (Storage:read("pb_progress_pending_adopt") or {})["555"] ~= nil)
+-- сканер догнал (папка+файл в базе), но читалка уже открыла книгу:
+-- «начальная» строка — доля ~0, opentime свежий
+pb_db.folders[ghost_dir] = 9
+pb_db.files["9|late.fb2"] = 5551
+pb_db.books["5551|1"] = { cpage = 1, npage = 3000, completed = 0, opentime = os.time() }
+local rJ = PBProgress.syncBook({ work_id = "555", details = { chapters = chapters },
+    path = ghost_path,
+    lib_work = { lastReadTime = iso(server_t9), lastChapterId = 22, lastChapterProgress = 100 } })
+check("pb J: сканер догнал — «начальная» строка перезаписана сервером",
+    rJ ~= nil and rJ.adopted == true and not rJ.pushed)
+local rowJ = pb_db.books["5551|1"]
+check("pb J: в базе 2/3 с серверным штампом, pending снят, эха нет",
+    rowJ ~= nil and rowJ.cpage == math.floor(2 / 3 * 3000 + 0.5)
+        and rowJ.opentime == server_t9
+        and (Storage:read("pb_progress_pending_adopt") or {})["555"] == nil
+        and math.abs((tonumber((Storage:read("pb_progress_pushed") or {})["555"])
+            or 0) - 2 / 3) < 0.001,
+    rowJ and ("cpage=" .. tostring(rowJ.cpage) .. " opentime=" .. tostring(rowJ.opentime)))
+
+-- K. Реальное чтение с начала (>0.5%) снимает pending: честный арбитраж
+clear_pushed()
+Storage:write("pb_progress_pending_adopt",
+    { ["555"] = { percent = 2 / 3, at = os.time() } })
+pb_db.books["5551|1"] = { cpage = 1000, npage = 3000, completed = 0, opentime = os.time() }
+local rK = PBProgress.syncBook({ work_id = "555", details = { chapters = chapters },
+    path = ghost_path,
+    lib_work = { lastReadTime = iso(server_t9), lastChapterId = 22, lastChapterProgress = 100 } })
+check("pb K: реально читали с начала — позиция ушла на сервер, pending снят",
+    rK ~= nil and rK.pushed == true
+        and (Storage:read("pb_progress_pending_adopt") or {})["555"] == nil)
+
+-- L. adopt_only (добор перед открытием): пуша быть не должно
+clear_pushed()
+PBProgress.resetCache()
+pb_db.books["5551|1"] = { cpage = 2400, npage = 3000, completed = 0, opentime = os.time() }
+local n_upd_L = count_req("/v1/reader/update-progress")
+local rL = PBProgress.syncBook({ work_id = "555", details = { chapters = chapters },
+    path = ghost_path, adopt_only = true,
+    lib_work = { lastReadTime = iso(server_t9), lastChapterId = 22, lastChapterProgress = 100 } })
+check("pb L: adopt_only — устройство новее: ни пуша, ни записи",
+    rL ~= nil and not rL.pushed and not rL.adopted
+        and count_req("/v1/reader/update-progress") == n_upd_L)
+PBProgress.resetCache()
+pb_db.books["5551|1"] = nil
+local rM = PBProgress.syncBook({ work_id = "555", details = { chapters = chapters },
+    path = ghost_path, adopt_only = true,
+    lib_work = { lastReadTime = iso(server_t9), lastChapterId = 22, lastChapterProgress = 100 } })
+check("pb M: adopt_only — серверная позиция записана в пустую базу",
+    rM ~= nil and rM.adopted == true and pb_db.books["5551|1"] ~= nil)
+
+-- N. adoptBeforeOpen: манифест + кеш библиотеки + детали API → усыновление
+--    в базу до старта читалки
+Storage:saveWork({ id = "556", title = "Добор", path = ghost_path }, true)
+Storage:write("library_cache", { works = { { id = "556", title = "Добор",
+    lastReadTime = iso(server_t9 - 60), lastChapterId = 11, lastChapterProgress = 100 } } })
+local ClientPB = require("AuthorTodayClient")
+local orig_details9 = ClientPB.getWorkDetails
+ClientPB.getWorkDetails = function(_, work_id)
+    return { ok = true, details = { id = tonumber(work_id), title = "Добор",
+        chapters = { { id = 11, textLength = 100 }, { id = 22, textLength = 100 },
+            { id = 33, textLength = 100 } } } }
+end
+PBProgress.resetCache()
+clear_pushed()
+pb_db.books["5551|1"] = nil
+local rN = PBProgress.adoptBeforeOpen(ghost_path)
+check("pb N: adoptBeforeOpen — серверная позиция в базе до открытия (глава 1 = 1/3)",
+    rN ~= nil and rN.adopted == true and pb_db.books["5551|1"] ~= nil
+        and pb_db.books["5551|1"].cpage == 333,
+    rN and ("adopted=" .. tostring(rN.adopted)) or "nil")
+-- без деталей (нет сети) — тихий отказ, открытию не мешает
+ClientPB.getWorkDetails = function() return { ok = false, error = "offline" } end
+PBProgress.resetCache()
+pb_db.books["5551|1"] = nil
+local rN2 = PBProgress.adoptBeforeOpen(ghost_path)
+check("pb N: без деталей — тихий отказ, книга открывается как раньше",
+    rN2 == nil and pb_db.books["5551|1"] == nil)
+ClientPB.getWorkDetails = orig_details9
+-- уборка за кейсами I–N
+Storage:write("pb_progress_pending_adopt", nil)
+Storage:removeWork("556")
+Storage:write("library_cache", nil)
+clear_pushed()
+pb_db.books["5551|1"] = nil
+pb_db.files["9|late.fb2"] = nil
+pb_db.folders[ghost_dir] = nil
+end
+run_pb_race_tests()
+
 ------------------------------------------------------------------------
 -- 10. koshim/refresh: полная перерисовка каждый 20-й экран
 ------------------------------------------------------------------------

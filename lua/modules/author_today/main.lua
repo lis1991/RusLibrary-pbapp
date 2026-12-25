@@ -17,7 +17,9 @@ app.lua без изменений логики):
   - импорт cookies.txt при старте;
   - мост прогресса чтения с системной базой PocketBook (pb_progress —
     framework/): каждая книга после движка плагина проходит через
-    PBProgress.syncBook (позиция устройство ↔ сервер);
+    PBProgress.syncBook (позиция устройство ↔ сервер), а перед открытием
+    книги выполняется добор серверной позиции (adoptBeforeOpen —
+    «скачал — открылось с начала», когда скан не догнал скачивание);
   - обложка для серверных FB2 (сервер отдаёт файл без coverpage).
 Пункт «Яндекс Книги…» в меню AT больше НЕ встраивается: Яндекс Книги —
 отдельный модуль Rus.Library (корневое меню приложения).
@@ -53,6 +55,22 @@ local function install_progress_bridge(plugin)
             host.log("pb_progress: syncBook failed:", tostring(err))
         end
         return result
+    end
+end
+
+--[[ Добор серверной позиции ПЕРЕД открытием книги (pb_progress:adoptBeforeOpen):
+усыновление при синхронизации могло не состояться (файл ещё не был в базе
+explorer — скан не догнал скачивание), и книга открылась бы с начала,
+а «начальная» строка читалки потом уехала бы на сервер. Ошибка добора
+(нет сети/данных) открытию не мешает. ]]
+local function install_open_bridge(plugin)
+    local orig_open = plugin.openBook
+    plugin.openBook = function(self, path, title, already_confirmed)
+        local ok, err = pcall(PBProgress.adoptBeforeOpen, path)
+        if not ok then
+            host.log("pb_progress: adoptBeforeOpen failed:", tostring(err))
+        end
+        return orig_open(self, path, title, already_confirmed)
     end
 end
 
@@ -153,6 +171,7 @@ local M = {
     init = function()
         plugin = AuthorToday:new()
         install_progress_bridge(plugin)
+        install_open_bridge(plugin)
         install_cover_bridge(plugin)
         plugin:init()
     end,
@@ -161,6 +180,7 @@ local M = {
         if not plugin then
             plugin = AuthorToday:new()
             install_progress_bridge(plugin)
+            install_open_bridge(plugin)
             install_cover_bridge(plugin)
             plugin:init()
         end
