@@ -331,6 +331,102 @@ function PB.ensureBook(conn, path, meta)
 end
 
 -- ------------------------------------------------------------------
+-- Чистка базы после удаления книги (0011)
+-- ------------------------------------------------------------------
+
+-- Таблица существует? Наборы таблиц на разных прошивках отличаются
+-- (books_fast_hashes/social могут отсутствовать) — не заваливаем чистку.
+local function tableExists(conn, name)
+    local rows = host.db_query(conn,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+        .. " LIMIT 1", name)
+    return rows and rows[1] ~= nil
+end
+
+--[[
+Удалить книгу из базы explorer: пользователь удалил её в приложении
+(confirmRemoveWork убирает файл/кеш/манифест), и база не должна копить
+мусор за программой. Без чистки сканер при рескане удалил бы только
+строку files, а books_impl/books_settings оставались бы сиротами — то,
+что в реальной базе накопилось 546 штук и что чистит PbDbFixer. Чистим
+сразу всё, что связано с bookid: books_settings (все профили),
+bookshelfs_books, booktogenre, social, books_fast_hashes, затем files и
+books_impl — FTS-строку search удаляет триггер прошивки
+(trigger_on_delete_books_impl). file_props НЕ трогаем: он ключится по
+fast_hash без bookid (и PbDbFixer его не чистит). Папка удаляется,
+только если на неё не ссылается ни один файл И каталога нет на диске —
+обычно в ruslibrary/author.today лежат другие книги. Если файла в базе
+нет — успех (чистить нечего). Возвращает true | nil, errmsg.
+]]
+function PB.forgetBook(conn, path)
+    local folder, file = folderFile(path)
+    if not folder or folder == "" or not file or file == "" then
+        return nil, "bad path"
+    end
+    if not host.db_exec(conn, "BEGIN IMMEDIATE") then
+        return nil, "база занята (скан идёт?) — строки удалит сканер/PbDbFixer"
+    end
+    local ok, err = pcall(function()
+        local rows = host.db_query(conn,
+            "SELECT f.id, f.book_id, f.folder_id FROM files f"
+            .. " JOIN folders d ON d.id = f.folder_id"
+            .. " WHERE d.name = ? AND f.filename = ? LIMIT 1", folder, file)
+        local row = rows and rows[1]
+        if not row then return end -- файла в базе нет — чистить нечего
+        local file_id = tonumber(row[1])
+        local bookid = tonumber(row[2])
+        local folder_id = tonumber(row[3])
+        -- спутники bookid; на старых прошивках таблицы может не быть
+        for _, what in ipairs({
+            { "books_settings", "bookid" },
+            { "bookshelfs_books", "bookid" },
+            { "booktogenre", "bookid" },
+            { "social", "bookid" },
+            { "books_fast_hashes", "book_id" },
+        }) do
+            if tableExists(conn, what[1]) then
+                host.db_exec(conn,
+                    "DELETE FROM " .. what[1] .. " WHERE " .. what[2] .. " = ?",
+                    bookid)
+            end
+        end
+        host.db_exec(conn, "DELETE FROM files WHERE id = ?", file_id)
+        -- search почистит триггер trigger_on_delete_books_impl
+        host.db_exec(conn, "DELETE FROM books_impl WHERE id = ?", bookid)
+        -- папка: только если опустела и каталога нет на диске
+        if host.fs_mode and host.fs_mode(folder) ~= "directory" then
+            rows = host.db_query(conn,
+                "SELECT COUNT(*) FROM files WHERE folder_id = ?", folder_id)
+            if rows and rows[1] and tonumber(rows[1][1]) == 0 then
+                host.db_exec(conn, "DELETE FROM folders WHERE id = ?", folder_id)
+            end
+        end
+    end)
+    if ok then
+        host.db_exec(conn, "COMMIT")
+        bookid_cache[path] = nil
+        return true
+    end
+    host.db_exec(conn, "ROLLBACK")
+    return nil, tostring(err)
+end
+
+--[[ Состояние синхронизации книги в хранилище AT: метки «отправлено»
+(pb_progress_pushed) и недоданного усыновления (pb_progress_pending_adopt)
+ключены по work_id — после удаления книги записи должны уйти, иначе
+переустановленная книга с тем же id унаследует чужой штамп отправки. ]]
+function PB.forgetWorkState(storage, work_id)
+    local key = tostring(work_id)
+    for _, name in ipairs({ "pb_progress_pushed", "pb_progress_pending_adopt" }) do
+        local store = storage:read(name)
+        if type(store) == "table" and store[key] ~= nil then
+            store[key] = nil
+            storage:write(name, store)
+        end
+    end
+end
+
+-- ------------------------------------------------------------------
 -- Чтение и запись прогресса (контракт SYNC_SPEC.md)
 -- ------------------------------------------------------------------
 

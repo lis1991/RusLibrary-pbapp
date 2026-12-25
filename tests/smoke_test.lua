@@ -299,6 +299,8 @@ local pb_db = {
     profiles = { Basic = 1 },
     books = {},                   -- [book_id .. "|" .. profileid] = { cpage, npage, completed, opentime }
     books_impl = {},              -- [book_id] = { title, author, size, creationtime }
+    sat = { booktogenre = {}, books_fast_hashes = {} }, -- спутники bookid
+    no_tables = {},               -- [имя] = true — «таблицы нет» (старая прошивка)
     next_id = 5000,
     last_rowid = 0,
 }
@@ -336,6 +338,20 @@ mock_host.db_query = function(_, sql, ...)
         return fid and { { fid } } or {}
     elseif sql:find("SELECT last_insert_rowid", 1, true) then
         return { { pb_db.last_rowid } }
+    elseif sql:find("SELECT name FROM sqlite_master", 1, true) then
+        if pb_db.no_tables[params[1]] then return {} end
+        return { { params[1] } }
+    elseif sql:find("SELECT f.id, f.book_id, f.folder_id", 1, true) then
+        -- чистка (forgetBook): (file_id, book_id, folder_id); file_id = book_id
+        local fid = pb_db.folders[params[1]]
+        local bookid = fid and pb_db.files[fid .. "|" .. params[2]]
+        return bookid and { { bookid, bookid, fid } } or {}
+    elseif sql:find("SELECT COUNT(*) FROM files", 1, true) then
+        local n, prefix = 0, tostring(params[1]) .. "|"
+        for key in pairs(pb_db.files) do
+            if key:sub(1, #prefix) == prefix then n = n + 1 end
+        end
+        return { { n } }
     end
     return {}
 end
@@ -368,6 +384,32 @@ mock_host.db_exec = function(_, sql, ...)
     elseif sql:find("INSERT INTO files", 1, true) then
         pb_db.files[tostring(params[2]) .. "|" .. params[4]] = params[3]
         return 1
+    elseif sql:find("DELETE FROM books_settings", 1, true) then
+        local prefix = tostring(params[1]) .. "|"
+        for key in pairs(pb_db.books) do
+            if key:sub(1, #prefix) == prefix then pb_db.books[key] = nil end
+        end
+        return 1
+    elseif sql:find("DELETE FROM", 1, true) then
+        -- спутники bookid (booktogenre, books_fast_hashes…), files/books_impl/folders
+        local tbl = sql:match("^DELETE FROM ([%w_]+) WHERE")
+        local list = pb_db.sat[tbl]
+        if list then list[params[1]] = nil; return 1 end
+        if tbl == "files" then
+            for key, bookid in pairs(pb_db.files) do
+                if bookid == params[1] then pb_db.files[key] = nil end
+            end
+            return 1
+        elseif tbl == "books_impl" then
+            pb_db.books_impl[params[1]] = nil
+            return 1
+        elseif tbl == "folders" then
+            for path, id in pairs(pb_db.folders) do
+                if id == params[1] then pb_db.folders[path] = nil end
+            end
+            return 1
+        end
+        return 0
     end
     return 0 -- BEGIN IMMEDIATE / COMMIT / ROLLBACK и прочее
 end
@@ -1056,6 +1098,85 @@ if o_bookid then
     pb_db.books_impl[o_bookid] = nil
     pb_db.books[pb_key(o_bookid, 1)] = nil
 end
+
+-- P. Чистка базы при удалении книги (0011): forgetBook убирает
+--    books_settings/спутников/files/books_impl; папка живёт, пока каталог
+--    на диске (в ней другие книги), и уходит вместе с пустым каталогом
+Storage:write("pb_progress_pending_adopt", nil)
+Storage:saveWork({ id = "558", title = "Чистка тест", author = "Автор Чистка",
+    path = nil }, true)
+local forget_dir = TMP .. "/pb_forget11"
+local forget_path = forget_dir .. "/forget.fb2"
+os.execute("mkdir -p '" .. forget_dir .. "'")
+fh = io.open(forget_path, "w"); fh:write("x"); fh:close()
+local m558 = Storage:getWork("558")
+m558.path = forget_path
+Storage:saveWork(m558, true)
+PBProgress.resetCache()
+clear_pushed()
+Storage:write("pb_progress_pushed", { ["558"] = 0.9 }) -- чужой штамп для чистки
+Storage:write("pb_progress_pending_adopt", { ["558"] = { fraction = 0.4 } })
+PBProgress.syncBook({ work_id = "558", details = { chapters = chapters },
+    path = forget_path,
+    lib_work = { lastReadTime = iso(server_t9), lastChapterId = 22, lastChapterProgress = 100 } })
+local f_folder = pb_db.folders[forget_dir]
+local f_bookid = f_folder and pb_db.files[tostring(f_folder) .. "|forget.fb2"]
+check("pb P: книга создана (ensureBook), bookid получен",
+    f_bookid ~= nil, "bookid=" .. tostring(f_bookid))
+pb_db.sat.booktogenre[f_bookid] = true          -- как у сканера (2146 строк)
+pb_db.sat.books_fast_hashes[f_bookid] = true    -- колонка book_id
+local connP = PBProgress._conn()
+local okF, errF = PBProgress.forgetBook(connP, forget_path)
+check("pb P: forgetBook — строки книги удалены, папка и каталог живы",
+    okF == true
+        and pb_db.files[tostring(f_folder) .. "|forget.fb2"] == nil
+        and pb_db.books_impl[f_bookid] == nil
+        and pb_db.books[pb_key(f_bookid, 1)] == nil
+        and pb_db.sat.booktogenre[f_bookid] == nil
+        and pb_db.sat.books_fast_hashes[f_bookid] == nil
+        and pb_db.folders[forget_dir] == f_folder,
+    (okF and "ok" or tostring(errF)))
+PBProgress.forgetWorkState(Storage, "558")
+local pushed_after = Storage:read("pb_progress_pushed") or {}
+local pending_after = Storage:read("pb_progress_pending_adopt") or {}
+check("pb P: forgetWorkState — штамп отправки и pending удалены",
+    pushed_after["558"] == nil and pending_after["558"] == nil)
+-- P2: удаление пустой папки, когда каталога на диске больше нет
+os.remove(forget_path)
+os.execute("rmdir '" .. forget_dir .. "'")
+pb_db.folders[forget_dir] = f_folder
+pb_db.files[tostring(f_folder) .. "|forget.fb2"] = f_bookid
+pb_db.books_impl[f_bookid] = { title = "x", author = "y" }
+okF, errF = PBProgress.forgetBook(connP, forget_path)
+check("pb P2: каталог удалён с диска — папка ушла из базы",
+    okF == true and pb_db.folders[forget_dir] == nil
+        and pb_db.files[tostring(f_folder) .. "|forget.fb2"] == nil,
+    (okF and "ok" or tostring(errF)))
+-- P3: книги нет в базе — успех без действий
+okF, errF = PBProgress.forgetBook(connP, forget_path)
+check("pb P3: forgetBook по отсутствующей книге — no-op успех",
+    okF == true, (okF and "ok" or tostring(errF)))
+-- P4: таблицы-спутники отсутствуют (старая прошивка) — чистка не падает
+pb_db.folders[forget_dir] = f_folder
+pb_db.files[tostring(f_folder) .. "|forget.fb2"] = f_bookid
+pb_db.books_impl[f_bookid] = { title = "x", author = "y" }
+pb_db.books[pb_key(f_bookid, 1)] = { cpage = 5, npage = 10 }
+pb_db.no_tables.booktogenre = true
+pb_db.no_tables.books_fast_hashes = true
+pb_db.no_tables.social = true
+okF, errF = PBProgress.forgetBook(connP, forget_path)
+pb_db.no_tables.booktogenre = nil
+pb_db.no_tables.books_fast_hashes = nil
+pb_db.no_tables.social = nil
+check("pb P4: нет таблиц-спутников — основное всё равно удалено",
+    okF == true and pb_db.books_impl[f_bookid] == nil
+        and pb_db.folders[forget_dir] == nil,
+    (okF and "ok" or tostring(errF)))
+-- уборка за кейсом P
+Storage:removeWork("558")
+Storage:write("pb_progress_pushed", nil)
+Storage:write("pb_progress_pending_adopt", nil)
+PBProgress.resetCache()
 
 -- уборка за кейсами I–N
 Storage:write("pb_progress_pending_adopt", nil)

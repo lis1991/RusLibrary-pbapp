@@ -163,6 +163,34 @@ local function install_cover_bridge(plugin)
     end
 end
 
+--[[ Чистка системной базы после удаления книги в приложении (0011).
+confirmRemoveWork убирает файл/кеш/манифест, а строки explorer-3.db
+(files/books_impl/books_settings и спутники bookid) оставались до скана
+и PbDbFixer — база копила мусор за программой. Мост оборачивает
+after-колбэк: чистка (PBProgress.forgetBook + forgetWorkState) выполняется
+уже ПОСЛЕ os.remove в ok_callback, ошибки чистки удаление не роняют. ]]
+local function install_delete_bridge(plugin)
+    local orig_remove = plugin.confirmRemoveWork
+    plugin.confirmRemoveWork = function(self, work, after)
+        if not (work and work.path and work.id) then
+            return orig_remove(self, work, after)
+        end
+        return orig_remove(self, work, function()
+            local ok, err = pcall(function()
+                PBProgress.resetCache() -- сброс sticky db_error/кеша bookid
+                local conn = PBProgress._conn()
+                if conn then PBProgress.forgetBook(conn, work.path) end
+                PBProgress.forgetWorkState(Storage, tostring(work.id))
+            end)
+            if not ok then
+                host.log("pb_progress: cleanup after delete failed:",
+                    tostring(err))
+            end
+            if after then after() end
+        end)
+    end
+end
+
 -- Дескриптор модуля (контракт Rus.Library).
 local M = {
     name = "author_today",
@@ -173,6 +201,7 @@ local M = {
         install_progress_bridge(plugin)
         install_open_bridge(plugin)
         install_cover_bridge(plugin)
+        install_delete_bridge(plugin)
         plugin:init()
     end,
 
@@ -182,6 +211,7 @@ local M = {
             install_progress_bridge(plugin)
             install_open_bridge(plugin)
             install_cover_bridge(plugin)
+            install_delete_bridge(plugin)
             plugin:init()
         end
         plugin:onOpenAuthorTodayMenu()
