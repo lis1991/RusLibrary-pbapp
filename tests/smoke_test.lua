@@ -580,6 +580,27 @@ local idx = ATUtils.parseReaderIndex(plug("reader_index_sample.html"))
 check("parseReaderIndex: 46 глав, userId/workId есть",
     #idx.chapters == 46 and idx.userId ~= nil and idx.workId ~= nil)
 
+-- og:image → coverUrl: обложка для фолбэка cookie-режима (жалоба
+-- 2026-12-25 «у скачанных книг нет обложек» — последний фолбэк собирал
+-- details со страницы ридера, не глядя на og:image)
+do
+    local idx_og = ATUtils.parseReaderIndex('<html><script>userId: 7, workId: 623310,</script>'
+        .. '<meta property="og:image" content="https://cm.author.today/content/a.jpg?width=265"/>'
+        .. '<script>chapters: [{"id": 1, "title": "Г1"}]</script></html>')
+    check("parseReaderIndex: og:image → coverUrl (property → content)",
+        idx_og ~= nil and idx_og.coverUrl == "https://cm.author.today/content/a.jpg?width=265",
+        tostring(idx_og and idx_og.coverUrl))
+    local idx_og2 = ATUtils.parseReaderIndex(
+        '<meta content="https://cm.author.today/b.jpg" property="og:image"/>')
+    check("parseReaderIndex: og:image → coverUrl (content → property)",
+        idx_og2 ~= nil and idx_og2.coverUrl == "https://cm.author.today/b.jpg",
+        tostring(idx_og2 and idx_og2.coverUrl))
+    local idx_noog = ATUtils.parseReaderIndex('<html><script>workId: 5,</script></html>')
+    check("parseReaderIndex: без og:image — coverUrl не выдумывается",
+        idx_noog ~= nil and idx_noog.coverUrl == nil,
+        tostring(idx_noog and idx_noog.coverUrl))
+end
+
 local ch = Client:fetchChapter(idx.workId, idx.chapters[1].id, idx.userId)
 check("fetchChapter: расшифровка == эталону плагина",
     ch.ok == true and ch.html == plug("chapter_expected.html"), tostring(ch.error))

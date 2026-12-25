@@ -4644,9 +4644,11 @@ function AuthorToday:chaptersForSync(details, chapters_remote, prev_entry)
         if free and free > 0 then limit = free end
     end
     -- доступ к книге известен достоверно, только если у деталей есть цена
-    -- (мобильный API); купленная или бесплатная книга закрытых глав иметь
+    -- (мобильный API; в cookie-режиме детали тоже приходят из API —
+    -- см. syncOneWork); купленная или бесплатная книга закрытых глав иметь
     -- не может — блокировки снимаются сразу, без ожидания интервала повтора.
-    -- В cookie-режиме цены в деталях нет: работает только суточный повтор.
+    -- Цены нет только при фолбэке на страницы (API недоступен) — тогда
+    -- работает только суточный повтор закрытых глав.
     local ownership_known = details ~= nil and details.price ~= nil
     local lock_filter_active = not ownership_known or paidNotOwned(details)
     local now = os.time()
@@ -4856,15 +4858,17 @@ function AuthorToday:syncOneWork(lib_work, stats)
     pcall(function() Storage:migrateWorkCache(work_id) end)
     pcall(function() Storage:migrateChapterExtensions(work_id) end)
 
-    -- метаданные книги: мобильный API, при неудаче — страница ридера;
-    -- в cookie-режиме API недоступен (Bearer-токена нет), берём сразу ридер
+    -- метаданные книги: мобильный API — в том числе в cookie-режиме.
+    -- Bearer-токен по кукам выдаётся и им же качаются главы, а у API есть
+    -- coverUrl/цена/даты, которых на страницах нет. Раньше cookie-режим
+    -- шёл сразу на страницу ридера — и скачанные книги оставались БЕЗ
+    -- ОБЛОЖЕК (жалоба 2026-12-25, «Хтонь мохнатый»: cover.img даже не
+    -- создавался). При неудаче API — оглавление мобильным API (/content,
+    -- массив ChapterInfo — дешевле страницы ридера и не зависит от
+    -- вёрстки), метаданные подставляем из записи библиотеки; если и его
+    -- нет — страница ридера (там og:image с обложкой).
     local details, chapters_remote, err
-    local details_result
-    if Storage:read("web_mode") then
-        details_result = { ok = false, error = "cookie-режим: метаданные со страницы книги" }
-    else
-        details_result = Client:getWorkDetails(work_id)
-    end
+    local details_result = Client:getWorkDetails(work_id)
     if details_result.ok then
         details = details_result.details
         chapters_remote = details.chapters or {}
@@ -4874,8 +4878,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
         -- (/content, массив ChapterInfo — дешевле страницы ридера и не
         -- зависит от вёрстки), метаданные подставляем из записи библиотеки;
         -- если и его нет — страница ридера, как раньше
-        local content = (not Storage:read("web_mode"))
-            and Client:getWorkContent(work_id) or nil
+        local content = Client:getWorkContent(work_id)
         if content and content.ok and #content.chapters > 0 then
             details = {
                 id = tonumber(work_id) or work_id,
@@ -4901,7 +4904,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
                 title = parsed.workTitle or lib_work.title,
                 authorFIO = parsed.authorName or lib_work.authorFIO,
                 workForm = parsed.workForm,
-                coverUrl = lib_work.coverUrl,
+                coverUrl = parsed.coverUrl or lib_work.coverUrl,
                 annotation = lib_work.annotation,
                 tags = {},
             }

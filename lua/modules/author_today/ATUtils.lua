@@ -590,6 +590,13 @@ function ATUtils.parseReaderIndex(html)
             end
         end
     end
+    -- обложка: og:image страницы ридера. Нужна для последнего фолбэка
+    -- cookie-режима (мобильный API недоступен → метаданные со страницы):
+    -- без неё скачанная книга оставалась без обложки (жалоба 2026-12-25,
+    -- «Хтонь мохнатый»)
+    local cover = html:match('property="og:image"%s+content="([^"]+)"')
+        or html:match('content="([^"]+)"%s+property="og:image"')
+    if cover then result.coverUrl = ATUtils.decodeEntities(cover) end
     return result
 end
 
