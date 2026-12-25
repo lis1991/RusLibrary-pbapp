@@ -3593,6 +3593,65 @@ end
 smoke_section19()
 
 ------------------------------------------------------------------------
+-- AT: суточная перепроверка закрытых глав платной некупленной книги не
+-- должна пересобирать файл (2026-12-25, «Хтонь мохнатый»: 15 закрытых
+-- глав, текст не менялся с 14 декабря, а файл пересобирался ежедневно)
+
+local function smoke_section_at_probe()
+print("-- AuthorToday: probe-only перепроверка закрытых глав")
+local ATprobe = require("author_today"):new()
+local entry_same = { built_add_cover = true, built_add_images = false }
+local D = "2026-12-14T09:00:00+00:00"
+local function probe(opts, entry)
+    return ATprobe:rebuildAfterProbe(entry or entry_same, opts)
+end
+local inc = { mode = "incremental", file_ok = true,
+    remote_date = D, local_date = D, add_cover = true, add_images = false }
+
+check("probe-only: ничего не скачалось, всё то же — файл не трогаем",
+    probe({ fetched_ok = 0, mode = "incremental", file_ok = true,
+        remote_date = D, local_date = D, add_cover = true, add_images = false }) == false,
+    "ожидали false (не пересобирать)")
+check("probe-only: главы скачались — пересобираем",
+    probe({ fetched_ok = 2, mode = "incremental", file_ok = true,
+        remote_date = D, local_date = D, add_cover = true, add_images = false }) == true,
+    "ожидали true")
+check("probe-only: режим «полная перекачка» — пересобираем",
+    probe({ fetched_ok = 0, mode = "full", file_ok = true,
+        remote_date = D, local_date = D, add_cover = true, add_images = false }) == true,
+    "ожидали true")
+check("probe-only: файла книги нет — пересобираем",
+    probe({ fetched_ok = 0, mode = "incremental", file_ok = false,
+        remote_date = D, local_date = D, add_cover = true, add_images = false }) == true,
+    "ожидали true")
+check("probe-only: дата книги новее (правка без изменения глав) — пересобираем",
+    probe({ fetched_ok = 0, mode = "incremental", file_ok = true,
+        remote_date = "2026-12-20T10:00:00+00:00", local_date = D,
+        add_cover = true, add_images = false }) == true,
+    "ожидали true")
+check("probe-only: даты неизвестны (cookie-режим) — файл не трогаем",
+    probe({ fetched_ok = 0, mode = "incremental", file_ok = true,
+        remote_date = nil, local_date = nil, add_cover = true, add_images = false }) == false,
+    "ожидали false")
+check("probe-only: сменились настройки сборки — пересобираем",
+    probe({ fetched_ok = 0, mode = "incremental", file_ok = true,
+        remote_date = D, local_date = D, add_cover = false, add_images = false }) == true,
+    "ожидали true")
+check("probe-only: \\uXXXX-артефакты в манифесте — пересобираем",
+    probe({ fetched_ok = 0, mode = "incremental", file_ok = true,
+        remote_date = D, local_date = D, add_cover = true, add_images = false },
+        { built_add_cover = true, built_add_images = false,
+          title = "Книга \\u0412тест" }) == true,
+    "ожидали true")
+check("probe-only: книги ещё нет в манифесте — пересобираем",
+    ATprobe:rebuildAfterProbe(nil, { fetched_ok = 0, mode = "incremental",
+        file_ok = false, remote_date = D, local_date = nil,
+        add_cover = true, add_images = false }) == true,
+    "ожидали true")
+end
+smoke_section_at_probe()
+
+------------------------------------------------------------------------
 
 print(string.format("\nИтого: %d ok, %d fail", passed, failed))
 -- вывод идёт в пайп (CI): os.exit() терял бы ещё не сброшенный буфер —

@@ -4640,6 +4640,82 @@ function AuthorToday:chaptersForSync(details, chapters_remote, prev_entry)
     return result
 end
 
+-- Общий хвост «книга не менялась»: сообщение (с числом закрытых глав),
+-- синхронизация статуса чтения, свежие даты/штампы в манифесте. Три вызова:
+-- серверный skip (workUnchangedSince), skip_rebuild (сборка из глав) и
+-- суточная перепроверка закрытых глав (см. rebuildAfterProbe).
+function AuthorToday:finishWorkUnchanged(work_id, details, lib_work, prev_entry, stats)
+    -- честный отчёт: «новых глав нет» может означать и «новая глава
+    -- закрыта платным доступом» — показываем, сколько глав прикрыто
+    local locked_count = 0
+    if prev_entry.locked_chapters then
+        for _ in pairs(prev_entry.locked_chapters) do locked_count = locked_count + 1 end
+    end
+    if locked_count > 0 then
+        Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем (закрытых платных глав: %2)"),
+            details.title or lib_work.title or work_id, locked_count))
+    else
+        Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем"),
+            details.title or lib_work.title or work_id))
+    end
+    local current_state = lib_work.inLibraryState
+        or (prev_entry and prev_entry.in_library_state)
+    local pushed = self:syncReadingStatus(work_id, details, prev_entry.path,
+        current_state, prev_entry, lib_work)
+    prev_entry.last_sync = os.time()
+    prev_entry.in_library_state = current_state
+    if details.lastModificationTime then
+        prev_entry.last_modification_time = details.lastModificationTime
+    end
+    if pushed then
+        prev_entry.pushed_percent = pushed.percent
+        prev_entry.pushed_at = pushed.at
+        -- база длины: позиция теперь относительно текущего файла
+        updateProgressBase(prev_entry, pushed.percent, pushed.at)
+    end
+    Storage:saveWork(prev_entry, true)
+    if stats then stats.unchanged = stats.unchanged + 1 end
+    return true, nil
+end
+
+--[[
+Пересобирать ли FB2, если за синхронизацию НЕ скачалась ни одна глава
+(fetched_ok == 0)? Пересборка нужна (true), если:
+  - что-то скачалось — файл изменился;
+  - режим «полная перекачка» (явное требование пользователя);
+  - файла книги нет (пропускать пересборку не с чего);
+  - дата книги новее сохранённой: правка аннотации/названия без изменения
+    глав не качает главы, но файл должен подхватить свежие метаданные
+    (неизвестные даты, как и в основном skip_rebuild, — «не изменились»);
+  - настройки сборки (обложка/картинки) не совпадают с сохранёнными;
+  - в манифесте \uXXXX-артефакты старых версий.
+Иначе (false) файл не трогаем. Типичный случай — платная некупленная
+книга: раз в сутки «остывшая» закрытая глава уходит в to_fetch, сервер
+снова отказывает, и без этой проверки файл ежедневно пересобирался, а
+книга попадала в «обновлено», хотя текст не менялся (2026-12-25,
+«Хтонь мохнатый»: 15 закрытых глав, дата книги не менялась с 14 декабря).
+Метод объявлен для проверки в smoke-тесте.
+]]
+function AuthorToday:rebuildAfterProbe(prev_entry, opts)
+    if (opts.fetched_ok or 0) > 0 then return true end
+    if opts.mode == "full" then return true end
+    if not prev_entry then return true end
+    if not opts.file_ok then return true end
+    local remote_stamp = ATUtils.parseIsoDate(opts.remote_date)
+    local local_stamp = ATUtils.parseIsoDate(opts.local_date)
+    if remote_stamp and local_stamp and remote_stamp > local_stamp then
+        return true
+    end
+    if prev_entry.built_add_cover ~= opts.add_cover
+        or prev_entry.built_add_images ~= opts.add_images then
+        return true
+    end
+    if hasRawJSEscapes(prev_entry.author) or hasRawJSEscapes(prev_entry.title) then
+        return true
+    end
+    return false
+end
+
 --[[
 Меняется ли книга с прошлой синхронизации? Сверяем lastModificationTime
 (изменение текста/глав книги) с сохранённым при прошлой синхронизации.
@@ -4773,37 +4849,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
     -- Статус чтения при этом синхронизируется как обычно (обе стороны).
     -- ---------------------------------------------------------------
     if self:workUnchangedSince(prev_entry, details, use_server_fb2, mode, add_cover, add_images) then
-        -- честный отчёт: «новых глав нет» может означать и «новая глава
-        -- закрыта платным доступом» — показываем, сколько глав прикрыто
-        local locked_count = 0
-        if prev_entry.locked_chapters then
-            for _ in pairs(prev_entry.locked_chapters) do locked_count = locked_count + 1 end
-        end
-        if locked_count > 0 then
-            Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем (закрытых платных глав: %2)"),
-                details.title or lib_work.title or work_id, locked_count))
-        else
-            Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем"),
-                details.title or lib_work.title or work_id))
-        end
-        local current_state = lib_work.inLibraryState
-            or (prev_entry and prev_entry.in_library_state)
-        local pushed = self:syncReadingStatus(work_id, details, prev_entry.path,
-            current_state, prev_entry, lib_work)
-        prev_entry.last_sync = os.time()
-        prev_entry.in_library_state = current_state
-        if details.lastModificationTime then
-            prev_entry.last_modification_time = details.lastModificationTime
-        end
-        if pushed then
-            prev_entry.pushed_percent = pushed.percent
-            prev_entry.pushed_at = pushed.at
-            -- база длины: позиция теперь относительно текущего файла
-            updateProgressBase(prev_entry, pushed.percent, pushed.at)
-        end
-        Storage:saveWork(prev_entry, true)
-        if stats then stats.unchanged = stats.unchanged + 1 end
-        return true, nil
+        return self:finishWorkUnchanged(work_id, details, lib_work, prev_entry, stats)
     end
 
     -- ---------------------------------------------------------------
@@ -4986,37 +5032,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
         and (self:workUnchangedSince(prev_entry, details, false, mode, add_cover, add_images)
             or dates_unknown)
     if skip_rebuild then
-        -- честный отчёт: «новых глав нет» может означать и «новая глава
-        -- закрыта платным доступом» — показываем, сколько глав прикрыто
-        local locked_count = 0
-        if prev_entry.locked_chapters then
-            for _ in pairs(prev_entry.locked_chapters) do locked_count = locked_count + 1 end
-        end
-        if locked_count > 0 then
-            Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем (закрытых платных глав: %2)"),
-                details.title or lib_work.title or work_id, locked_count))
-        else
-            Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем"),
-                details.title or lib_work.title or work_id))
-        end
-        local current_state = lib_work.inLibraryState
-            or (prev_entry and prev_entry.in_library_state)
-        local pushed = self:syncReadingStatus(work_id, details, prev_entry.path,
-            current_state, prev_entry, lib_work)
-        prev_entry.last_sync = os.time()
-        prev_entry.in_library_state = current_state
-        if details.lastModificationTime then
-            prev_entry.last_modification_time = details.lastModificationTime
-        end
-        if pushed then
-            prev_entry.pushed_percent = pushed.percent
-            prev_entry.pushed_at = pushed.at
-            -- база длины: позиция теперь относительно текущего файла
-            updateProgressBase(prev_entry, pushed.percent, pushed.at)
-        end
-        Storage:saveWork(prev_entry, true)
-        if stats then stats.unchanged = stats.unchanged + 1 end
-        return true, nil
+        return self:finishWorkUnchanged(work_id, details, lib_work, prev_entry, stats)
     end
 
     local failed_chapters = {}
@@ -5033,6 +5049,9 @@ function AuthorToday:syncOneWork(lib_work, stats)
         locked_at[id] = at
     end
     local locked_found = 0
+    -- сколько глав реально скачалось (для решения «пересобирать ли файл,
+    -- когда ничего не изменилось» — см. rebuildAfterProbe)
+    local fetched_ok = 0
     -- одноразовая за синхронизацию диагностика сессии при отказе на главу
     local session_checked, session_error = false, nil
     -- батч-предзагрузка текстов мобильным API (many-texts, до
@@ -5065,6 +5084,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
         if chapter_result.ok then
             Storage:writeFile(ATUtils.chapterCachePath(cache_root, work_id, chapter.id), chapter_result.html)
             cached_ids[chapter.id] = true
+            fetched_ok = fetched_ok + 1
             cached_meta[chapter.id] = {
                 crc32 = ATUtils.crc32(chapter_result.html),
                 update_time = chapter.lastModificationTime,
@@ -5104,9 +5124,12 @@ function AuthorToday:syncOneWork(lib_work, stats)
     if stats and locked_found > 0 then
         stats.locked = (stats.locked or 0) + locked_found
     end
-    -- диагностика сессии важнее отдельной ошибки главы — показываем первой
+    -- диагностика сессии важнее отдельной ошибки главы: прерываем
+    -- синхронизацию книги с понятной ошибкой. Раньше текст терялся —
+    -- попадал в failed_chapters, которые не показываются, и книга могла
+    -- считаться «обновлённой» при мёртвой сессии.
     if session_error then
-        table.insert(failed_chapters, 1, session_error)
+        return false, session_error
     end
 
     -- убрать кеш глав, которых больше нет в книге (удалены автором/модерацией):
@@ -5118,6 +5141,39 @@ function AuthorToday:syncOneWork(lib_work, stats)
         if chapter_id and not remote_ids[chapter_id] then
             pcall(os.remove, cache_dir .. "/" .. entry)
         end
+    end
+
+    -- ---------------------------------------------------------------
+    -- Ничего не скачалось, а файл и настройки не менялись: пересборка
+    -- FB2 дала бы ТОТ ЖЕ файл. Так бывает у платных некупленных книг:
+    -- раз в сутки «остывшая» закрытая глава уходит в to_fetch, сервер
+    -- снова отказывает — и без этой проверки книга ежедневно
+    -- пересобиралась и считалась «обновлённой», хотя текст не менялся
+    -- (2026-12-25, «Хтонь мохнатый»: 15 закрытых глав, дата книги не
+    -- менялась с 14 декабря). Суточная перепроверка закрытых глав при
+    -- этом СОХРАНЯЕТСЯ — она дешёвая (один батч-запрос) и ловит
+    -- покупку/открытие глав; её результат (свежие штампы locked_at)
+    -- записывается в манифест.
+    -- ---------------------------------------------------------------
+    if not self:rebuildAfterProbe(prev_entry, {
+            fetched_ok = fetched_ok,
+            mode = mode,
+            file_ok = prev_entry ~= nil and prev_entry.path ~= nil
+                and self:fileExists(prev_entry.path),
+            remote_date = details.lastModificationTime,
+            local_date = prev_entry and prev_entry.last_modification_time or nil,
+            add_cover = add_cover,
+            add_images = add_images,
+        }) then
+        -- запоминаем результат перепроверки закрытых глав: свежие штампы —
+        -- следующая проверка не раньше чем через сутки (LOCKED_RETRY_INTERVAL)
+        prev_entry.locked_chapters = next(locked_chapters) and locked_chapters or nil
+        prev_entry.locked_at = next(locked_at) and locked_at or nil
+        if #failed_chapters > 0 then
+            Trapper:info(T(_("Author.Today: %1 — перепроверка %2 глав не удалась (повторим при следующей синхронизации)"),
+                details.title or work_id, #failed_chapters))
+        end
+        return self:finishWorkUnchanged(work_id, details, lib_work, prev_entry, stats)
     end
 
     -- сборка FB2 из всего кеша (в порядке сервера)
