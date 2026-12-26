@@ -1,0 +1,95 @@
+<!-- Фикстура вкладки «Авторы» универсального поиска (патч 0060),
+     синтетическая, разметка — по живой /search?category=authors от
+     2026-12-26: карточки div.profile-card (первая — href=/u/{login} без
+     кавычек, как у сайта; вторая — с кавычками; у второй нет подсказки
+     рейтинга — проверка необязательных полей), панель «Параметры поиска»
+     (sex/sorting), пагинация с rel="next". -->
+<div class="row">
+                        <div class="col-xs-6">
+
+<div class="profile-card" data-pjax>
+    <div class="clearfix">
+        <a href=/u/sakharov class="profile-avatar">
+            <img class="" src="https://cm.author.today/content/2020/09/17/u/sakharov_637359122207716731.jpg?width=70&amp;height=70&amp;rmode=crop" />
+        </a>
+        <div class="card-content">
+            <div class="user-info">
+
+                <a href=/u/sakharov class="profile-name">
+                    <span class="text-truncate">Сахаров Василий</span>
+                                    </a>
+                <div class="mt-sm text-dark text-sm">
+
+                            <span data-hint="Динамический рейтинг автора: 8 063 078, абсолютный: 64 366 997" class="hint-top-right">
+                                <i class="icon-author-rating text-bold"></i> 8 063 078
+                            </span>
+                            <span class="stats-sep"></span>
+                        <span data-hint="Подписчиков и друзей: 47 378" class="hint-top">
+                            <i class="icon-favorite"></i> 47K
+                        </span>
+                        <span class="stats-sep"></span>
+                        <span data-hint="Произведений: 287" class="hint-top">
+                            <i class="icon-book2"></i> 287
+                        </span>
+                </div>
+            </div>
+        </div>
+    </div>
+
+</div>
+                        </div>
+                        <div class="col-xs-6">
+
+<div class="profile-card" data-pjax>
+    <div class="clearfix">
+        <a href="/u/ordan" class="profile-avatar">
+            <img class="" src="https://cm.author.today/content/2020/09/17/u/Ordann_637359122207716731.jpg?width=70&amp;height=70&amp;rmode=crop" />
+        </a>
+        <div class="card-content">
+            <div class="user-info">
+
+                <a href="/u/ordan" class="profile-name">
+                    <span class="text-truncate">Дорничев Дмитрий</span>
+                                    </a>
+                <div class="mt-sm text-dark text-sm">
+
+                        <span data-hint="Подписчиков и друзей: 1 234" class="hint-top">
+                            <i class="icon-favorite"></i> 1.2K
+                        </span>
+                        <span class="stats-sep"></span>
+                        <span data-hint="Произведений: 12" class="hint-top">
+                            <i class="icon-book2"></i> 12
+                        </span>
+                </div>
+            </div>
+        </div>
+    </div>
+
+</div>
+                        </div>
+</div>
+<div class="panel">
+    <div class="panel-heading">Параметры поиска</div>
+    <div class="panel-body">
+        <form class="search-form" data-pjax method="get" action="/search">
+            <input id="category" name="category" type="hidden" value="authors" />
+            <input data-bind="value: searchQuery" type="hidden" name="q" />
+            <label class="text-bold">Пол</label>
+            <div class="mb-lg sumo-select-full-width">
+                <select class="form-control main-filter" name="sex">
+                        <option selected value="any">Любой</option>
+                        <option  value="female">Женский</option>
+                        <option  value="male">Мужской</option>
+                </select>
+            </div>
+            <label class="text-bold ">Сортировка</label>
+            <div class="mb-lg">
+                <select name="sorting" class="form-control">
+                        <option selected value="popular">По популярности</option>
+                        <option  value="recent">По дате регистрации</option>
+                </select>
+            </div>
+        </form>
+    </div>
+</div>
+<div class="pagination-container" data-pjax=""><ul class="pagination"><li class="next skipToNext"><a href="/search?category=authors&amp;page=2" rel="next">вперед &rarr;</a></li></ul></div>

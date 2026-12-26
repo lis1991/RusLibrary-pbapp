@@ -1,0 +1,90 @@
+<!-- Фикстура вкладки «Иллюстрации» универсального поиска (патч 0060),
+     синтетическая, разметка — по живой /search?category=arts от
+     2026-12-26: плитки div.art-wrapper (ссылка /art/{id}, заголовок,
+     автор author-fio, статы eye/heart/comments), панель (tags/own/
+     sorting), пагинация с rel="next". -->
+<div class="row">
+        <div class="art-wrapper">
+    <div class="art" style="background-color: #35ABD5">
+        <a href="/art/41519" class="art-link"></a>
+            <img data-src="https://cm-s.author.today/content/2021/07/10/949ae5ef017d49f09594c4539c9a4004.jpg" class="art-image lazyload" alt="#41519" src="" />
+    </div>
+    <div class="art-overlay"></div>
+    <div class="info">
+        <div class="art-title text-truncate">
+            <span>Стикеры и карикатуры, посвящённые символу сайта Автор Тудей — синему фениксу</span>
+        </div>
+            <div class="author-fio text-truncate">
+                <a href="/u/mstanovoi/arts" class="text-default-color">Marika Stanovoi</a>
+            </div>
+        <div class="stats text-muted">
+            <div class="stats-item">
+                <i class="icon-eye"></i> 13K
+            </div>
+            <div class="stats-item">
+                <i class="icon-heart"></i> 668
+            </div>
+                <a class="stats-item" href="/art/41519#comments">
+                    <i class="icon-comments"></i> 543
+                </a>
+        </div>
+    </div>
+</div>
+
+        <div class="art-wrapper">
+    <div class="art" style="background-color: #FFFFFF">
+        <a href="/art/8206" class="art-link"></a>
+            <img data-src="https://cm-s.author.today/content/2023/03/14/7d431f7266344ddbab34c0da80727cab.jpg" class="art-image lazyload" alt="#8206" src="" />
+    </div>
+    <div class="art-overlay"></div>
+    <div class="info">
+        <div class="art-title text-truncate">
+            <span>Обложка для романа «Черная беседа»</span>
+        </div>
+            <div class="author-fio text-truncate">
+                <a href="/u/nastya-art/arts" class="text-default-color">Настя Арт</a>
+            </div>
+        <div class="stats text-muted">
+            <div class="stats-item">
+                <i class="icon-eye"></i> 8.2K
+            </div>
+            <div class="stats-item">
+                <i class="icon-heart"></i> 121
+            </div>
+                <a class="stats-item" href="/art/8206#comments">
+                    <i class="icon-comments"></i> 7
+                </a>
+        </div>
+    </div>
+</div>
+</div>
+<div class="panel">
+    <div class="panel-heading">Параметры поиска</div>
+    <div class="panel-body">
+        <form class="search-form" data-pjax method="get" action="/search">
+            <input id="category" name="category" type="hidden" value="arts" />
+            <input data-bind="value: searchQuery" type="hidden" name="q" />
+            <div class="form-group">
+                <label class="text-bold">Тэги</label>
+                <select data-bind="selectedOptions: tags, select2: artTagsSelect2Settings"
+                        style="width: 100%" name="tags" multiple="multiple">
+                </select>
+            </div>
+            <div class="checkbox c-checkbox mb-lg">
+                <label>
+                        <input  name="own" type="checkbox" value="true">
+                    <span class="icon-check-bold"></span>
+                    Только авторские иллюстрации
+                </label>
+            </div>
+            <label class="text-bold ">Сортировка</label>
+            <div class="mb-lg">
+                <select name="sorting" class="form-control">
+                        <option selected value="popular">По популярности</option>
+                        <option  value="recent">По дате публикации</option>
+                </select>
+            </div>
+        </form>
+    </div>
+</div>
+<div class="pagination-container" data-pjax=""><ul class="pagination"><li class="next skipToNext"><a href="/search?category=arts&amp;page=2" rel="next">вперед &rarr;</a></li></ul></div>

@@ -1680,13 +1680,16 @@ function AuthorTodayClient:_fetchSitePage(url)
 end
 
 --[[
-Текст поста для «окна чтения» уведомления-поста: GET /post/{id} (страница
-общедоступна; в cookie-режиме идёт с куками) → ATWebParse.parsePostPage.
-{ ok, title, paragraphs = {…} } | { ok = false, error }.
+Текст поста для «окна чтения» уведомления-поста и поиска обсуждений:
+GET /post/{id} (kind = «post», по умолчанию) или /review/{id} (kind =
+«review» — рецензии из поиска; разметка страницы та же, разбор один —
+ATWebParse.parsePostPage). Страницы общедоступны; в cookie-режиме идут
+с куками. { ok, title, paragraphs = {…} } | { ok = false, error }.
 ]]
-function AuthorTodayClient:fetchPostText(post_id)
+function AuthorTodayClient:fetchPostText(post_id, kind)
+    local path = (kind == "review") and "/review/" or "/post/"
     local page = self:_fetchSitePage(
-        string.format("%s/post/%s", self.WEB, tostring(post_id)))
+        string.format("%s%s%s", self.WEB, path, tostring(post_id)))
     if not page.ok then
         return { ok = false, error = page.error or "страница поста недоступна" }
     end
@@ -1850,6 +1853,9 @@ function AuthorTodayClient:getSiteSearchPage(query, page, filters)
         for _index, genre in ipairs(filters.genres or {}) do
             url = url .. "&genre=" .. urlEncode(genre)
         end
+        for _index, tag in ipairs(filters.tags or {}) do
+            url = url .. "&tags=" .. urlEncode(tag)
+        end
         if filters.finished then url = url .. "&finished=true" end
         if filters.sorting and filters.sorting ~= "popular" then
             url = url .. "&sorting=" .. urlEncode(filters.sorting)
@@ -1861,6 +1867,81 @@ function AuthorTodayClient:getSiteSearchPage(query, page, filters)
     return { ok = true,
         search = ATWebParse.parseSearchWorksPage(result.html),
         filters = ATWebParse.parseSearchFilters(result.html) }
+end
+
+--[[
+Универсальный поиск — вкладки сущностей (патч 0060): сайт перекроил поиск,
+теперь это одна страница /search?category={all|authors|posts|arts|
+collections} (works — getSiteSearchPage с карточками книг) со своими
+панелями «Параметры поиска». GET-параметры вкладок (живая проверка
+2026-12-26, выбор отражается в select-панели и меняет выдачу):
+  authors      — sex (any|female|male), sorting (popular — дефолт/recent);
+  posts        — kind (all — дефолт/reviews/blogs), categories (числовые
+                 id тем, несколько — select multi, отражается выбранными
+                 option), tags (текстовые, как у произведений), sorting
+                 (recent — дефолт!/popular);
+  arts         — tags, own=true (только авторские), sorting (popular/
+                 recent);
+  collections  — tags, sorting (popular/recent).
+Тэги — повторяющиеся параметры &tags=<текст>, значения текстовые (кириллица
+принимается: tags=фэнтези отражается в панели). Дефолты в URL не попадают —
+сервер сам нормализует (у arts sorting=popular снимается 302-редиректом).
+Вкладка «Все» — сводка секций без панели и пагинации. Возврат
+{ ok, tab } — разбор вкладки своим парсером (ATWebParse.parseSearch…Page).
+]]
+function AuthorTodayClient:getSiteSearchTab(category, query, page, filters)
+    local url = string.format("%s/search?category=%s", self.WEB, category)
+    query = ATUtils.trim(query or "")
+    if query ~= "" then url = url .. "&q=" .. urlEncode(query) end
+    filters = (type(filters) == "table") and filters or {}
+    if category == "authors" then
+        if filters.sex and filters.sex ~= "any" then
+            url = url .. "&sex=" .. urlEncode(filters.sex)
+        end
+        if filters.sorting and filters.sorting ~= "popular" then
+            url = url .. "&sorting=" .. urlEncode(filters.sorting)
+        end
+    elseif category == "posts" then
+        if filters.kind and filters.kind ~= "all" then
+            url = url .. "&kind=" .. urlEncode(filters.kind)
+        end
+        for _index, cat in ipairs(filters.categories or {}) do
+            url = url .. "&categories=" .. urlEncode(cat)
+        end
+        for _index, tag in ipairs(filters.tags or {}) do
+            url = url .. "&tags=" .. urlEncode(tag)
+        end
+        if filters.sorting and filters.sorting ~= "recent" then
+            url = url .. "&sorting=" .. urlEncode(filters.sorting)
+        end
+    elseif category == "arts" then
+        for _index, tag in ipairs(filters.tags or {}) do
+            url = url .. "&tags=" .. urlEncode(tag)
+        end
+        if filters.own then url = url .. "&own=true" end
+        if filters.sorting and filters.sorting ~= "popular" then
+            url = url .. "&sorting=" .. urlEncode(filters.sorting)
+        end
+    elseif category == "collections" then
+        for _index, tag in ipairs(filters.tags or {}) do
+            url = url .. "&tags=" .. urlEncode(tag)
+        end
+        if filters.sorting and filters.sorting ~= "popular" then
+            url = url .. "&sorting=" .. urlEncode(filters.sorting)
+        end
+    end
+    if page and page > 1 then url = url .. "&page=" .. tostring(page) end
+    local result = self:_fetchSitePage(url)
+    if not result.ok then return result end
+    local parsers = {
+        authors = ATWebParse.parseSearchAuthorsPage,
+        posts = ATWebParse.parseSearchPostsPage,
+        arts = ATWebParse.parseSearchArtsPage,
+        collections = ATWebParse.parseSearchCollectionsPage,
+        all = ATWebParse.parseSearchAllPage,
+    }
+    local parse = parsers[category]
+    return { ok = true, tab = parse and parse(result.html) or {} }
 end
 
 --[[

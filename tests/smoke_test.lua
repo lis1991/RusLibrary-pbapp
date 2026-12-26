@@ -188,6 +188,52 @@ local mock_routes = {
           end
           return 200, { ["content-type"] = "text/html" }, html
       end },
+    -- вкладки универсального поиска (патч 0060): у каждой вкладки своя
+    -- фикстура (список + панель «Параметры поиска» + пагинация); «Все» —
+    -- сводка секций без панели и пагинации; страница 2 вкладки — без
+    -- rel="next" (пагинация закончилась)
+    { pattern = "author%.today/search%?category=authors",
+      response = function(url)
+          requests_seen[#requests_seen + 1] = { url = url, method = "GET" }
+          local html = plug("search_authors_page.html")
+          if url:find("&page=", 1, true) then
+              html = html:gsub(' rel="next"', "")
+          end
+          return 200, { ["content-type"] = "text/html" }, html
+      end },
+    { pattern = "author%.today/search%?category=posts",
+      response = function(url)
+          requests_seen[#requests_seen + 1] = { url = url, method = "GET" }
+          local html = plug("search_posts_page.html")
+          if url:find("&page=", 1, true) then
+              html = html:gsub(' rel="next"', "")
+          end
+          return 200, { ["content-type"] = "text/html" }, html
+      end },
+    { pattern = "author%.today/search%?category=arts",
+      response = function(url)
+          requests_seen[#requests_seen + 1] = { url = url, method = "GET" }
+          local html = plug("search_arts_page.html")
+          if url:find("&page=", 1, true) then
+              html = html:gsub(' rel="next"', "")
+          end
+          return 200, { ["content-type"] = "text/html" }, html
+      end },
+    { pattern = "author%.today/search%?category=collections",
+      response = function(url)
+          requests_seen[#requests_seen + 1] = { url = url, method = "GET" }
+          local html = plug("search_collections_page.html")
+          if url:find("&page=", 1, true) then
+              html = html:gsub(' rel="next"', "")
+          end
+          return 200, { ["content-type"] = "text/html" }, html
+      end },
+    { pattern = "author%.today/search%?category=all",
+      response = function(url)
+          requests_seen[#requests_seen + 1] = { url = url, method = "GET" }
+          return 200, { ["content-type"] = "text/html" },
+              plug("search_all_page.html")
+      end },
     -- витрина главной (патч 0013): "/" — «Мои предпочтения», "/?view=all" —
     -- «Все книги»; маркер URL пишется в журнал, чтобы тест смены вкладки
     -- проверил адрес запроса
@@ -2172,44 +2218,47 @@ check("search: страница 2 без rel=next — next_page nil",
 -- пункт главного меню
 local has_search28 = false
 for _, it in ipairs(plugin25:buildMainMenuItems()) do
-    if it.text == "Поиск и каталог" then has_search28 = true end
+    if it.text == "Поиск" then has_search28 = true end
 end
-check("search: пункт «Поиск и каталог» в главном меню", has_search28)
+check("search: пункт «Поиск» в главном меню", has_search28)
 
--- окно результатов: та же универсальная раскладка, что у всех списков
--- (тулбар: вид + «Фильтры» в центре — сайтская сортировка теперь параметр
--- sorting, локальной «Сортировки» нет), карточки с бейджами,
+-- окно результатов: тот же каркас, что у всех вкладок единого поиска
+-- (строка запроса — первая строка; тулбар: «Вид» справа, «Фильтры» в
+-- центре — сайтская сортировка параметр sorting), карточки с бейджами,
 -- «Загрузить ещё»; фильтров нет — строки «Фильтры: …» не появляется
 Storage:write("row_list_view", "cards")
 Storage:write("site_catalog_filters", {})
-local ok28, err28 = pcall(function() plugin25:openSiteSearch("ведьмак тест") end)
+Storage:write("site_search_query", "ведьмак тест")
+local ok28, err28 = pcall(function() plugin25:openSearchTab("works") end)
 local top28 = plugin25._menu_stack and plugin25._menu_stack[#plugin25._menu_stack]
 local items28 = top28 and top28.build() or {}
-check("search: openSiteSearch — окно «Поиск — …», тулбар вид+фильтры, 10+1 пунктов",
+check("search: вкладка «Произведения» — титул сайта, тулбар вид+фильтры, 10+1+запрос",
     ok28 and #plugin25._menu_stack > 0
-        and tostring(top28.title):find("Поиск — «ведьмак тест»", 1, true) ~= nil
+        and tostring(top28.title) == "Поиск произведений"
         and top28.toggle ~= nil and top28.sort ~= nil
         and top28.sort.text == "Фильтры"
-        and #items28 == 11
-        and tostring(items28[11].text):find("Загрузить ещё", 1, true) ~= nil,
+        and tostring(items28[1].text) == "Запрос: ведьмак тест"
+        and #items28 == 12
+        and tostring(items28[12].text):find("Загрузить ещё", 1, true) ~= nil,
     tostring(err28) .. "/" .. tostring(top28 and top28.title)
         .. "/items=" .. tostring(#items28)
         .. "/" .. tostring(top28 and top28.sort and top28.sort.text))
 check("search: карточка результата — автор, обложка, «завершена» из статуса сайта",
-    items28[1].card ~= nil
-        and items28[1].card.author == "Сахаров Василий"
-        and items28[1].card.cover_url ~= nil
-        and tostring(items28[1].card.badges or ""):find("завершена", 1, true) ~= nil,
-    tostring(items28[1].card and items28[1].card.author) .. "/"
-        .. tostring(items28[1].card and items28[1].card.badges))
+    items28[2].card ~= nil
+        and items28[2].card.author == "Сахаров Василий"
+        and items28[2].card.cover_url ~= nil
+        and tostring(items28[2].card.badges or ""):find("завершена", 1, true) ~= nil,
+    tostring(items28[2].card and items28[2].card.author) .. "/"
+        .. tostring(items28[2].card and items28[2].card.badges))
 -- «Загрузить ещё»: страница 2 дописана (20 работ), пункт исчезает — конец
-items28[11].callback()
+items28[12].callback()
 local items28b = top28.build()
-check("search: «Загрузить ещё» — 20 работ, пункта больше нет (пагинация кончилась)",
-    #items28b == 20, tostring(#items28b))
+check("search: «Загрузить ещё» — 20 работ + запрос, пункта больше нет",
+    #items28b == 21, tostring(#items28b))
 plugin25:closeMenu()
 Storage:write("row_list_view", {})
 Storage:write("site_catalog_filters", {})
+Storage:write("site_search_query", {})
 end -- do (g4: поиск)
 
 -- g5) витрина главной author.today (патч 0013): группы в порядке сайта,
@@ -2360,11 +2409,12 @@ do
     table.remove(mock_routes, 1) -- вернуть корневой маршрут веб-сессии
 end -- do (g5: витрина)
 
--- g6) поиск, скрещённый с каталогом (патч 0014): панель «Параметры поиска»
--- /search — справочники фильтров с той же страницы; пустой запрос —
--- каталог; тулбарный «Фильтры» (где была «Сортировка») — жанры (до 3) /
--- форма / формат / поле / завершённость / сайтская сортировка; параметры
--- уходят в URL, дефолты опускаются; сброс возвращает чистый каталог
+-- g6) вкладка «Произведения» единого поиска (каркас 0060, страница
+-- /search?category=works патча 0014): панель «Параметры поиска» —
+-- справочники фильтров с той же страницы; окно «Фильтры произведений» —
+-- тэги (до 5) / сайтская сортировка / жанры (до 3) / форма / формат /
+-- поле / завершённость / сброс; параметры уходят в URL, дефолты
+-- опускаются; сброс возвращает чистый URL
 do
     -- mock-журнал пишет ВСЕ запросы (включая обложки при отрисовке после
     -- refreshMenu) — адрес последнего запроса каталога ищем с конца
@@ -2436,42 +2486,46 @@ do
             and cat_url2:find("&sorting=", 1, true) == nil,
         tostring(cat_url2))
 
-    -- каталог (пустой запрос) с сохранёнными фильтрами: заголовок,
-    -- строка «Фильтры: …» (названия жанров из панели), кнопка «Фильтры (2)»
+    -- вкладка «Произведения» единого поиска с сохранёнными фильтрами:
+    -- титул сайта, строка запроса (пустой → «не задан»), строка
+    -- «Фильтры: …» (названия жанров из панели), кнопка «Фильтры (2)»
     Storage:write("row_list_view", "cards")
     Storage:write("site_catalog_filters",
         { genres = { "fantasy" }, sorting = "recent" })
-    local ok_cat = pcall(function() plugin25:openSiteSearch("") end)
+    Storage:write("site_search_query", "")
+    local ok_cat = pcall(function() plugin25:openSearchTab("works") end)
     local top_cat = plugin25._menu_stack
         and plugin25._menu_stack[#plugin25._menu_stack]
     local cat_items = top_cat and top_cat.build() or {}
-    check("cat: пустой запрос — «Каталог сайта», строка фильтров, кнопка (2)",
-        ok_cat and tostring(top_cat.title) == "Каталог сайта"
-            and tostring(cat_items[1].text)
+    check("cat: вкладка «Произведения» — титул сайта, запрос строкой, фильтры, кнопка (2)",
+        ok_cat and tostring(top_cat.title) == "Поиск произведений"
+            and tostring(cat_items[1].text) == "Запрос: не задан"
+            and tostring(cat_items[2].text)
                 :find("Фильтры: жанр: Фэнтези · сортировка: По дате "
                     .. "обновления", 1, true) ~= nil
             and top_cat.sort.text == "Фильтры (2)"
-            and cat_items[2].card ~= nil,
+            and cat_items[3].card ~= nil,
         tostring(top_cat and top_cat.title) .. "/"
             .. tostring(cat_items[1].text) .. "/"
             .. tostring(top_cat and top_cat.sort and top_cat.sort.text))
 
-    -- окно фильтров: 7 пунктов, значения текущие; жанры — из панели,
-    -- выбранный помечен ●
+    -- окно фильтров: 8 пунктов (тэги — первое поле панели сайта), значения
+    -- текущие; жанры — из панели, выбранный помечен ●
     top_cat.sort.callback()
     local top_f = plugin25._menu_stack[#plugin25._menu_stack]
     local f_items = top_f.build()
-    check("cat: окно фильтров — 7 пунктов, текущие значения",
-        #f_items == 7
-            and tostring(f_items[1].text) == "Сортировка: По дате обновления"
-            and tostring(f_items[2].text) == "Жанр: Фэнтези"
-            and tostring(f_items[3].text) == "Форма: любая"
-            and tostring(f_items[4].text) == "Формат: Электронная и аудио"
-            and tostring(f_items[5].text) == "Поле поиска: По всем полям"
-            and tostring(f_items[6].text) == "Только завершённые: нет"
-            and tostring(f_items[7].text) == "Сбросить фильтры",
+    check("cat: окно фильтров — 8 пунктов, текущие значения",
+        #f_items == 8
+            and tostring(f_items[1].text) == "Тэги: нет"
+            and tostring(f_items[2].text) == "Сортировка: По дате обновления"
+            and tostring(f_items[3].text) == "Жанр: Фэнтези"
+            and tostring(f_items[4].text) == "Форма: любая"
+            and tostring(f_items[5].text) == "Формат: Электронная и аудио"
+            and tostring(f_items[6].text) == "Поле поиска: По всем полям"
+            and tostring(f_items[7].text) == "Только завершённые: нет"
+            and tostring(f_items[8].text) == "Сбросить фильтры",
         tostring(f_items[1].text) .. "/" .. tostring(f_items[2].text))
-    f_items[2].callback() -- окно жанров
+    f_items[3].callback() -- окно жанров
     local top_g = plugin25._menu_stack[#plugin25._menu_stack]
     local g_items = top_g.build()
     check("cat: жанры — «Любой», панель страницы, выбранный ●",
@@ -2486,7 +2540,7 @@ do
     local cat_url3 = lastSearchUrl()
     local top_cat2 = plugin25._menu_stack[#plugin25._menu_stack]
     check("cat: второй жанр → URL с двумя genre, кнопка (2)",
-        tostring(top_cat2.title) == "Каталог сайта"
+        tostring(top_cat2.title) == "Поиск произведений"
             and cat_url3:find("&genre=fantasy&genre=action", 1, false) ~= nil
             and top_cat2.sort.text == "Фильтры (2)",
         tostring(top_cat2.title) .. "/" .. tostring(cat_url3))
@@ -2495,11 +2549,11 @@ do
     plugin25:closeMenu()
     Storage:write("site_catalog_filters",
         { genres = { "fantasy", "action", "humor" } })
-    local ok_cat3 = pcall(function() plugin25:openSiteSearch("") end)
+    local ok_cat3 = pcall(function() plugin25:openSearchTab("works") end)
     local top_cat3 = plugin25._menu_stack[#plugin25._menu_stack]
     top_cat3.sort.callback()
     local top_f3 = plugin25._menu_stack[#plugin25._menu_stack]
-    top_f3.build()[2].callback()
+    top_f3.build()[3].callback()
     local g_items3 = plugin25._menu_stack[#plugin25._menu_stack].build()
     local before = #requests_seen
     g_items3[6].callback() -- «Темное фэнтези» — четвёртый жанр
@@ -2509,25 +2563,416 @@ do
         tostring(#requests_seen - before))
     plugin25:closeMenu()
 
-    -- сброс фильтров: чистый URL каталога, строка «Фильтры: …» исчезла
+    -- сброс фильтров: URL без параметров (запрос пуст), строка
+    -- «Фильтры: …» исчезла, карточки на месте
     Storage:write("site_catalog_filters", { genres = { "fantasy" } })
-    local ok_cat4 = pcall(function() plugin25:openSiteSearch("") end)
+    local ok_cat4 = pcall(function() plugin25:openSearchTab("works") end)
     local top_cat4 = plugin25._menu_stack[#plugin25._menu_stack]
     top_cat4.sort.callback()
     local f_items4 = plugin25._menu_stack[#plugin25._menu_stack].build()
-    f_items4[7].callback() -- «Сбросить фильтры»
+    f_items4[8].callback() -- «Сбросить фильтры»
     local top_cat5 = plugin25._menu_stack[#plugin25._menu_stack]
     local cat_items5 = top_cat5.build()
     check("cat: сброс — URL без параметров, строка фильтров исчезла",
-        tostring(top_cat5.title) == "Каталог сайта"
+        tostring(top_cat5.title) == "Поиск произведений"
             and lastSearchUrl() == "https://author.today/search?category=works"
             and top_cat5.sort.text == "Фильтры"
-            and cat_items5[1].card ~= nil,
+            and cat_items5[2].card ~= nil,
         tostring(top_cat5.sort.text) .. "/" .. tostring(lastSearchUrl()))
     plugin25:closeMenu()
     Storage:write("row_list_view", {})
     Storage:write("site_catalog_filters", {})
+    Storage:write("site_search_query", {})
 end -- do (g6: поиск+каталог)
+
+-- g7) универсальный поиск «как витрина» (патч 0060): сайт перекроил поиск
+-- — вкладки сущностей (все/авторы/произведения/обсуждения/иллюстрации/
+-- подборки), у каждой свои панель, список и фильтры; общий запрос —
+-- тулбарная кнопка; параметры вкладок уходят в URL, дефолты опускаются
+do
+    -- mock-журнал пишет ВСЕ запросы — адрес последнего запроса поиска
+    -- ищем с конца (тот же приём, что в g6)
+    local function lastSearchUrl()
+        for i = #requests_seen, 1, -1 do
+            local u = tostring(requests_seen[i].url)
+            if u:find("author.today/search?", 1, true) ~= nil then
+                return u
+            end
+        end
+        return ""
+    end
+    local ATWebParse_u = require("ATWebParse")
+
+    -- парсеры вкладок на синтетических фикстурах (живая разметка)
+    local u_authors = ATWebParse_u.parseSearchAuthorsPage(
+        plug("search_authors_page.html"))
+    check("usearch: авторы — оба варианта href, имя, статы из подсказок",
+        #u_authors.authors == 2
+            and u_authors.authors[1].login == "sakharov"
+            and u_authors.authors[1].name == "Сахаров Василий"
+            and u_authors.authors[1].subscribers == "47 378"
+            and u_authors.authors[1].works == "287"
+            and u_authors.authors[1].rating == "8 063 078"
+            and u_authors.authors[2].login == "ordan"
+            and u_authors.authors[2].rating == nil
+            and u_authors.next_page ~= nil,
+        tostring(u_authors.authors[1].login) .. "/"
+            .. tostring(u_authors.authors[2].login))
+
+    local u_posts = ATWebParse_u.parseSearchPostsPage(
+        plug("search_posts_page.html"))
+    check("usearch: обсуждения — запись/рецензия, тема, рейтинг, анонс",
+        #u_posts.posts == 2
+            and u_posts.posts[1].kind == "post"
+            and u_posts.posts[1].id == 1028400
+            and u_posts.posts[1].title == "А действительно ли несправедлив мир?"
+            and u_posts.posts[1].author_login == "cobahwuf"
+            and u_posts.posts[1].category == "Заметки на полях"
+            and u_posts.posts[1].rating == "+3"
+            and u_posts.posts[1].comments == "0"
+            and #u_posts.posts[1].excerpt > 0
+            and u_posts.posts[2].kind == "review"
+            and u_posts.posts[2].id == 1025471
+            and u_posts.posts[2].author_name == "Евгений Капба",
+        tostring(u_posts.posts[1].kind) .. "/" .. tostring(u_posts.posts[2].kind))
+    check("usearch: обсуждения — справочник тем из панели (числовые id)",
+        #u_posts.categories == 6
+            and u_posts.categories[1].value == "1"
+            and u_posts.categories[1].title == "Личное"
+            and u_posts.categories[5].value == "3",
+        tostring(#u_posts.categories))
+
+    local u_arts = ATWebParse_u.parseSearchArtsPage(
+        plug("search_arts_page.html"))
+    check("usearch: иллюстрации — id, заголовок, автор, статы",
+        #u_arts.arts == 2
+            and u_arts.arts[1].id == 41519
+            and u_arts.arts[1].author_login == "mstanovoi"
+            and u_arts.arts[1].views == "13K"
+            and u_arts.arts[1].likes == "668"
+            and u_arts.arts[1].comments == "543"
+            and u_arts.arts[2].likes == "121",
+        tostring(u_arts.arts[1].views) .. "/" .. tostring(u_arts.arts[1].likes))
+
+    local u_cols = ATWebParse_u.parseSearchCollectionsPage(
+        plug("search_collections_page.html"))
+    check("usearch: подборки — id, заголовок, автор, счётчик работ",
+        #u_cols.collections == 2
+            and u_cols.collections[1].id == 177
+            and u_cols.collections[1].title == "Бояръ-аниме"
+            and u_cols.collections[1].author_login == "kuliavets"
+            and u_cols.collections[1].works == "108",
+        tostring(u_cols.collections[1].works))
+
+    local u_all = ATWebParse_u.parseSearchAllPage(
+        plug("search_all_page.html"))
+    check("usearch: «все» — секции в порядке сайта, пустая пропущена",
+        #u_all.sections == 4
+            and u_all.sections[1].category == "authors"
+            and u_all.sections[1].title == "Авторы"
+            and u_all.sections[1].count == 9996
+            and u_all.sections[3].category == "posts"
+            and u_all.sections[3].title == "Записи в блогах"
+            and u_all.sections[4].category == "collections",
+        tostring(#u_all.sections))
+
+    -- клиент: фильтры вкладок → URL; дефолты опускаются
+    Client:getSiteSearchTab("authors", "ведьмак", 1,
+        { sex = "male", sorting = "recent" })
+    local u_url1 = requests_seen[#requests_seen].url
+    check("usearch: клиент авторы — q, sex, sorting в URL",
+        u_url1:find("category=authors&q=", 1, true) ~= nil
+            and u_url1:find("&sex=male&sorting=recent", 1, true) ~= nil,
+        tostring(u_url1))
+    Client:getSiteSearchTab("authors", "", 1, { sex = "any", sorting = "popular" })
+    check("usearch: клиент авторы — дефолты опущены (чистый URL)",
+        requests_seen[#requests_seen].url
+            == "https://author.today/search?category=authors",
+        tostring(requests_seen[#requests_seen].url))
+    Client:getSiteSearchTab("posts", "", 1, { kind = "reviews",
+        categories = { "1", "3" }, tags = { "фэнтези" }, sorting = "popular" })
+    local u_url2 = requests_seen[#requests_seen].url
+    check("usearch: клиент обсуждения — kind, категории, тэги, sorting",
+        u_url2:find("&kind=reviews", 1, true) ~= nil
+            and u_url2:find("&categories=1&categories=3", 1, true) ~= nil
+            and u_url2:find("&tags=", 1, true) ~= nil
+            and u_url2:find("&sorting=popular", 1, true) ~= nil,
+        tostring(u_url2))
+    Client:getSiteSearchTab("posts", "", 1, {})
+    check("usearch: клиент обсуждения — дефолт recent в URL не попадает",
+        requests_seen[#requests_seen].url
+            == "https://author.today/search?category=posts",
+        tostring(requests_seen[#requests_seen].url))
+    Client:getSiteSearchTab("arts", "", 1,
+        { tags = { "fantasy", "humor" }, own = true })
+    local u_url3 = requests_seen[#requests_seen].url
+    check("usearch: клиент иллюстрации — тэги повторно, own=true",
+        u_url3:find("&tags=fantasy&tags=humor&own=true", 1, true) ~= nil
+            and u_url3:find("&sorting=", 1, true) == nil,
+        tostring(u_url3))
+    Client:getSiteSearchTab("collections", "", 1, { sorting = "recent" })
+    local u_url4 = requests_seen[#requests_seen].url
+    check("usearch: клиент подборки — sorting=recent, тэгов нет",
+        u_url4:find("category=collections&sorting=recent", 1, true) ~= nil,
+        tostring(u_url4))
+    Client:getSiteSearchTab("all", "witcher", 1)
+    local u_url5 = requests_seen[#requests_seen].url
+    check("usearch: клиент «все» — сводка с запросом",
+        u_url5:find("category=all&q=witcher", 1, true) ~= nil,
+        tostring(u_url5))
+
+    -- тэги произведений: в URL повторными параметрами (панель сайта —
+    -- select2 «До 5 тэгов через запятую…»)
+    Client:getSiteSearchPage("", 1, { tags = { "fantasy", "adventures" } })
+    local u_url6 = requests_seen[#requests_seen].url
+    check("usearch: клиент произведения — тэги в URL",
+        u_url6:find("category=works&tags=fantasy&tags=adventures", 1, true)
+            ~= nil,
+        tostring(u_url6))
+
+    -- экран вкладок «как витрина»: строки в порядке сайта, запрос тулбаром
+    Storage:write("row_list_view", "cards")
+    Storage:write("site_search_query", "ведьмак")
+    local ok_u1 = pcall(function() plugin25:openSiteSearchTabs() end)
+    local top_u1 = plugin25._menu_stack and plugin25._menu_stack[#plugin25._menu_stack]
+    local u_items = top_u1 and top_u1.build() or {}
+    check("usearch: экран вкладок — 6 строк в порядке сайта, кнопка запроса",
+        ok_u1 and tostring(top_u1.title) == "Поиск"
+            and top_u1.sort ~= nil
+            and #u_items == 6
+            and tostring(u_items[1].text) == "Все"
+            and tostring(u_items[2].text) == "Авторы"
+            and tostring(u_items[3].text) == "Произведения"
+            and tostring(u_items[6].text) == "Подборки",
+        tostring(top_u1 and top_u1.title) .. "/items=" .. tostring(#u_items))
+
+    -- ОДИН поиск: вкладка «Произведения» рисуется тем же каркасом, что и
+    -- остальные (строка запроса первой, «Вид» справа, «Фильтры» в центре)
+    u_items[3].callback()
+    local top_w = plugin25._menu_stack[#plugin25._menu_stack]
+    local w_items = top_w.build()
+    check("usearch: вкладка «Произведения» — тот же каркас (запрос строкой, «Вид», «Фильтры»)",
+        tostring(top_w.title) == "Поиск произведений"
+            and tostring(w_items[1].text) == "Запрос: ведьмак"
+            and top_w.toggle ~= nil and top_w.sort ~= nil
+            and top_w.sort.text == "Фильтры",
+        tostring(top_w.title) .. "/" .. tostring(w_items[1].text))
+    plugin25:closeMenu()
+    pcall(function() plugin25:openSiteSearchTabs() end)
+    top_u1 = plugin25._menu_stack and plugin25._menu_stack[#plugin25._menu_stack]
+    u_items = top_u1 and top_u1.build() or {}
+
+    -- вкладка «Все»: секции-счётчики сайта, тап открывает вкладку
+    u_items[1].callback()
+    local top_all = plugin25._menu_stack[#plugin25._menu_stack]
+    local all_items = top_all.build()
+    check("usearch: вкладка «Все» — секции с счётчиками",
+        tostring(top_all.title) == "Поиск по сайту"
+            and #all_items == 4
+            and tostring(all_items[1].text) == "Авторы · 9996"
+            and tostring(all_items[3].text) == "Записи в блогах · 10000",
+        tostring(top_all.title) .. "/" .. tostring(all_items[1].text))
+
+    -- вкладка «Авторы»: строка запроса, строки сущностей, «Загрузить ещё»
+    all_items[1].callback() -- секция «Авторы · 9996»
+    local top_au = plugin25._menu_stack[#plugin25._menu_stack]
+    local au_items = top_au.build()
+    check("usearch: вкладка авторов — запрос строкой, авторы с числами, тулбар",
+        tostring(top_au.title) == "Поиск авторов"
+            and tostring(au_items[1].text) == "Запрос: ведьмак"
+            and tostring(au_items[2].text)
+                == "Сахаров Василий · подписчики: 47 378 · работ: 287"
+            and tostring(au_items[3].text) == "Дорничев Дмитрий · подписчики: 1 234 · работ: 12"
+            and tostring(au_items[4].text) == "Загрузить ещё"
+            and top_au.sort ~= nil and top_au.sort.text == "Фильтры"
+            and top_au.toggle == nil,
+        tostring(top_au.title) .. "/" .. tostring(au_items[2].text))
+
+    -- «Загрузить ещё»: страница 2 фикстуры без rel=next — авторы
+    -- конкатенируются (2+2), пункта «Загрузить ещё» больше нет
+    au_items[4].callback()
+    local au_items2 = top_au.build()
+    local au_more_ok = #au_items2 == 5
+    for _i, it in ipairs(au_items2) do
+        if tostring(it.text) == "Загрузить ещё" then au_more_ok = false end
+    end
+    check("usearch: авторы «Загрузить ещё» — конкатенация, пагинация кончилась",
+        au_more_ok, tostring(#au_items2))
+
+    -- окно фильтров авторов: пол/сортировка/сброс; выбор пола → URL
+    top_au.sort.callback()
+    local top_uf = plugin25._menu_stack[#plugin25._menu_stack]
+    local uf_items = top_uf.build()
+    check("usearch: окно фильтров авторов — 3 пункта, значения текущие",
+        #uf_items == 3
+            and tostring(uf_items[1].text) == "Пол: Любой"
+            and tostring(uf_items[2].text) == "Сортировка: По популярности"
+            and tostring(uf_items[3].text) == "Сбросить фильтры",
+        tostring(uf_items[1].text) .. "/" .. tostring(uf_items[2].text))
+    uf_items[1].callback() -- под-окно пола
+    local usex_items = plugin25._menu_stack[#plugin25._menu_stack].build()
+    check("usearch: пол автора — радио с маркером ●",
+        #usex_items == 3
+            and tostring(usex_items[1].text) == "●  Любой"
+            and tostring(usex_items[3].text) == "     Мужской",
+        tostring(usex_items[1].text))
+    usex_items[3].callback() -- выбрать «Мужской» → перезагрузка
+    local top_au2 = plugin25._menu_stack[#plugin25._menu_stack]
+    check("usearch: пол выбран — URL sex=male, кнопка «Фильтры (1)»",
+        tostring(top_au2.title) == "Поиск авторов"
+            and lastSearchUrl():find("&sex=male", 1, true) ~= nil
+            and top_au2.sort.text == "Фильтры (1)"
+            and tostring(top_au2.build()[1].text) == "Запрос: ведьмак"
+            and tostring(top_au2.build()[2].text) == "Фильтры: пол: Мужской",
+        tostring(top_au2.sort.text) .. "/" .. tostring(lastSearchUrl()))
+
+    -- сортировка авторов: recent → URL, строка фильтров обновилась
+    top_au2.sort.callback()
+    local uf2_items = plugin25._menu_stack[#plugin25._menu_stack].build()
+    uf2_items[2].callback()
+    local usort_items = plugin25._menu_stack[#plugin25._menu_stack].build()
+    check("usearch: сортировка авторов — «По дате регистрации» в списке",
+        #usort_items == 2
+            and tostring(usort_items[1].text) == "●  По популярности"
+            and tostring(usort_items[2].text) == "     По дате регистрации",
+        tostring(usort_items[2].text))
+    usort_items[2].callback()
+    local top_au3 = plugin25._menu_stack[#plugin25._menu_stack]
+    check("usearch: сортировка выбрана — URL sorting=recent",
+        top_au3.sort.text == "Фильтры (2)"
+            and lastSearchUrl():find("&sorting=recent", 1, true) ~= nil
+            and tostring(top_au3.build()[2].text)
+                == "Фильтры: пол: Мужской · сортировка: По дате регистрации",
+        tostring(top_au3.sort.text))
+    plugin25:closeMenu()
+
+    -- вкладка обсуждений: тип/тэги/темы/сортировка в окне фильтров,
+    -- темы — справочник панели страницы
+    Storage:write("site_search_filters", {})
+    local ok_u2 = pcall(function() plugin25:openSearchTab("posts") end)
+    local top_po = plugin25._menu_stack[#plugin25._menu_stack]
+    local po_items = top_po.build()
+    check("usearch: вкладка обсуждений — запрос строкой, 2 строки, заголовок сайта",
+        ok_u2 and tostring(top_po.title) == "Поиск записей в блогах"
+            and #po_items == 4
+            and tostring(po_items[1].text) == "Запрос: ведьмак"
+            and tostring(po_items[2].text):find(
+                    " — coba · Заметки на полях · +3 · 0 комм.", 1, true)
+                ~= nil
+            and tostring(po_items[3].text):find(
+                    " — Евгений Капба · Рецензии · +7 · 4 комм.", 1, true)
+                ~= nil
+            and tostring(po_items[4].text) == "Загрузить ещё",
+        tostring(top_po.title) .. "/" .. tostring(po_items[1].text))
+    top_po.sort.callback()
+    local po_f = plugin25._menu_stack[#plugin25._menu_stack].build()
+    check("usearch: окно фильтров обсуждений — 5 пунктов в порядке сайта",
+        #po_f == 5
+            and tostring(po_f[1].text) == "Тип: Все"
+            and tostring(po_f[2].text) == "Тэги: нет"
+            and tostring(po_f[3].text) == "Тема: все"
+            and tostring(po_f[4].text) == "Сортировка: По дате публикации"
+            and tostring(po_f[5].text) == "Сбросить фильтры",
+        tostring(po_f[1].text) .. "/" .. tostring(po_f[3].text))
+    po_f[3].callback() -- окно тем
+    local po_cat = plugin25._menu_stack[#plugin25._menu_stack].build()
+    check("usearch: темы — «Все темы» и справочник панели",
+        #po_cat == 7
+            and tostring(po_cat[1].text) == "●  Все темы"
+            and tostring(po_cat[5].text) == "     Заметки на полях",
+        tostring(po_cat[1].text))
+    po_cat[5].callback() -- выбрать «Заметки на полях» (id 9)
+    local top_po2 = plugin25._menu_stack[#plugin25._menu_stack]
+    check("usearch: тема выбрана — URL categories=9, строка фильтров",
+        tostring(top_po2.title) == "Поиск записей в блогах"
+            and lastSearchUrl():find("&categories=9", 1, true) ~= nil
+            and top_po2.sort.text == "Фильтры (1)"
+            and tostring(top_po2.build()[1].text) == "Запрос: ведьмак"
+            and tostring(top_po2.build()[2].text)
+                == "Фильтры: тема: Заметки на полях",
+        tostring(top_po2.sort.text) .. "/" .. tostring(lastSearchUrl()))
+    plugin25:closeMenu()
+
+    -- вкладка иллюстраций: тэги через диалог, «Только авторские»
+    Storage:write("site_search_filters", {})
+    local ok_u3 = pcall(function() plugin25:openSearchTab("arts") end)
+    local top_ar = plugin25._menu_stack[#plugin25._menu_stack]
+    local ar_items = top_ar.build()
+    check("usearch: вкладка иллюстраций — запрос строкой, строки со статами",
+        ok_u3 and tostring(top_ar.title) == "Поиск иллюстраций"
+            and tostring(ar_items[1].text) == "Запрос: ведьмак"
+            and tostring(ar_items[2].text):find(
+                    " — Marika Stanovoi · просмотры: 13K · нравится: 668"
+                    .. " · 543 комм.", 1, true) ~= nil,
+        tostring(top_ar.title) .. "/" .. tostring(ar_items[2].text))
+    top_ar.sort.callback()
+    local ar_f = plugin25._menu_stack[#plugin25._menu_stack].build()
+    check("usearch: окно фильтров иллюстраций — 4 пункта",
+        #ar_f == 4
+            and tostring(ar_f[1].text) == "Тэги: нет"
+            and tostring(ar_f[2].text) == "Только авторские: нет"
+            and tostring(ar_f[3].text) == "Сортировка: По популярности"
+            and tostring(ar_f[4].text) == "Сбросить фильтры",
+        tostring(ar_f[1].text))
+    ar_f[2].callback() -- «Только авторские» → перезагрузка
+    local top_ar2 = plugin25._menu_stack[#plugin25._menu_stack]
+    check("usearch: only авторские — URL own=true, кнопка (1)",
+        top_ar2.sort.text == "Фильтры (1)"
+            and lastSearchUrl():find("&own=true", 1, true) ~= nil
+            and tostring(top_ar2.build()[1].text) == "Запрос: ведьмак"
+            and tostring(top_ar2.build()[2].text)
+                == "Фильтры: только авторские",
+        tostring(top_ar2.sort.text))
+    plugin25:closeMenu()
+
+    -- вкладка подборок: тэги (диалог — мокается в Storage напрямую),
+    -- сортировка по дате обновления
+    Storage:write("site_search_filters", {})
+    local ok_u4 = pcall(function() plugin25:openSearchTab("collections") end)
+    local top_co = plugin25._menu_stack[#plugin25._menu_stack]
+    check("usearch: вкладка подборок — заголовок, запрос строкой, строка с работами",
+        ok_u4 and tostring(top_co.title) == "Поиск подборок"
+            and tostring(top_co.build()[1].text) == "Запрос: ведьмак"
+            and tostring(top_co.build()[2].text)
+                == "Бояръ-аниме — Дима Кулявец · работ: 108",
+        tostring(top_co.title))
+    top_co.sort.callback()
+    local co_f = plugin25._menu_stack[#plugin25._menu_stack].build()
+    co_f[2].callback() -- сортировка
+    local co_sort = plugin25._menu_stack[#plugin25._menu_stack].build()
+    check("usearch: сортировка подборок — «По дате обновления»",
+        #co_sort == 2
+            and tostring(co_sort[2].text) == "     По дате обновления",
+        tostring(co_sort[2].text))
+    co_sort[2].callback()
+    check("usearch: подборки — общий запрос и sorting=recent в URL",
+        lastSearchUrl():find("category=collections&q=", 1, true) ~= nil
+            and lastSearchUrl():find("&sorting=recent", 1, true) ~= nil,
+        tostring(lastSearchUrl()))
+    plugin25:closeMenu()
+
+    -- сброс фильтров вкладки: фильтровые параметры исчезают, общий запрос
+    -- остаётся (он не фильтр)
+    Storage:write("site_search_filters",
+        { authors = { sex = "male", sorting = "recent" } })
+    pcall(function() plugin25:openSearchTab("authors") end)
+    local top_rst = plugin25._menu_stack[#plugin25._menu_stack]
+    top_rst.sort.callback()
+    local rst_f = plugin25._menu_stack[#plugin25._menu_stack].build()
+    rst_f[3].callback() -- «Сбросить фильтры»
+    local rst_url = lastSearchUrl()
+    check("usearch: сброс фильтров авторов — без фильтров, запрос на месте",
+        plugin25._menu_stack[#plugin25._menu_stack].sort.text == "Фильтры"
+            and rst_url:find("category=authors&q=", 1, true) ~= nil
+            and rst_url:find("&sex=", 1, true) == nil
+            and rst_url:find("&sorting=", 1, true) == nil,
+        tostring(rst_url))
+    plugin25:closeMenu()
+
+    Storage:write("row_list_view", {})
+    Storage:write("site_search_query", {})
+    Storage:write("site_search_filters", {})
+end -- do (g7: универсальный поиск)
 
 -- h) платные книги: качаются только доступные главы (по требованию
 -- пользователя) — бесплатные первые N; закрытые из манифеста не дёргаются

@@ -1,0 +1,69 @@
+<!-- Фикстура вкладки «Подборки» универсального поиска (патч 0060),
+     синтетическая, разметка — по живой /search?category=collections от
+     2026-12-26: карточки div.collection (обложка и заголовок — ссылки
+     /collection/{id}, автор в футере author-fio, счётчик работ
+     icon-book2), панель (tags/sorting), пагинация с rel="next". -->
+<div class="row">
+                <div class="collection">
+    <a class="collection-cover" href="/collection/177">
+        <img src="https://cm.author.today/content/2023/03/10/d8d4aad2a1a44519a0f3be1b93b03ac6.jpg" />
+    </a>
+    <div class="collection-title text-truncate">
+        <a href="/collection/177">Бояръ-аниме</a>
+    </div>
+    <footer>
+        <a class="profile-avatar" href="/u/kuliavets/collections">
+            <img class="" src="https://cm.author.today/content/2018/05/10/u/kuliavets_636615793262737582.jpg?width=32&amp;height=32&amp;rmode=crop" />
+        </a>
+        <a class="author-fio text-truncate" href="/u/kuliavets/collections">Дима Кулявец</a>
+        <div class="collection-counters">
+            <div class="meta-counters">
+                <div class="meta-counters-group"><i class="icon-book2"></i> 108</div>
+            </div>
+        </div>
+    </footer>
+</div>
+
+                <div class="collection">
+    <a class="collection-cover" href="/collection/1072">
+        <img src="https://cm.author.today/content/2023/07/28/71b81e15949a4bb4af1f09c42b1fcda6.jpg" />
+    </a>
+    <div class="collection-title text-truncate">
+        <a href="/collection/1072">ЗАВЕРШЁННЫЕ качественные циклы</a>
+    </div>
+    <footer>
+        <a class="profile-avatar" href="/u/id1081158/collections">
+            <img class="" src="https://cm.author.today/content/2017/12/29/u/id1081158_636501821651425408.jpg?width=32&amp;height=32&amp;rmode=crop" />
+        </a>
+        <a class="author-fio text-truncate" href="/u/id1081158/collections">Алексей Белый</a>
+        <div class="collection-counters">
+            <div class="meta-counters">
+                <div class="meta-counters-group"><i class="icon-book2"></i> 56</div>
+            </div>
+        </div>
+    </footer>
+</div>
+</div>
+<div class="panel">
+    <div class="panel-heading">Параметры поиска</div>
+    <div class="panel-body">
+        <form class="search-form" data-pjax method="get" action="/search">
+            <input id="category" name="category" type="hidden" value="collections" />
+            <input data-bind="value: searchQuery" type="hidden" name="q" />
+            <div class="form-group">
+                <label class="text-bold">Тэги</label>
+                <select data-bind="selectedOptions: tags, select2: collectionTagsSelect2Settings"
+                        style="width: 100%" name="tags" multiple="multiple">
+                </select>
+            </div>
+            <label class="text-bold ">Сортировка</label>
+            <div class="mb-lg">
+                <select name="sorting" class="form-control">
+                        <option selected value="popular">По популярности</option>
+                        <option  value="recent">По дате обновления</option>
+                </select>
+            </div>
+        </form>
+    </div>
+</div>
+<div class="pagination-container" data-pjax=""><ul class="pagination"><li class="next skipToNext"><a href="/search?category=collections&amp;page=2" rel="next">вперед &rarr;</a></li></ul></div>

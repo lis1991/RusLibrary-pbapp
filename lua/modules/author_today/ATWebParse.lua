@@ -908,6 +908,205 @@ function ATWebParse.parseSearchFilters(html)
 end
 
 --[[
+Универсальный поиск сайта, вкладка «Авторы» (/search?category=authors,
+живая разметка 2026-12-26): карточки div.profile-card — ссылка на профиль
+у аватара и имени (href=/u/{login} — у сайта БЕЗ кавычек, берём оба
+варианта), имя в span.text-truncate, точные числа — в data-hint
+подсказках («Подписчиков и друзей: 47 378», «Произведений: 287»,
+«Динамический рейтинг автора: …» — до запятой). Строки идут в порядке
+сайта, разбор фильтров не мешает — панель не содержит profile-card.
+{ authors = { { login, name, rating, subscribers, works } }, next_page }
+]]
+function ATWebParse.parseSearchAuthorsPage(html)
+    local result = { authors = {} }
+    if type(html) ~= "string" or html == "" or ATWebParse.isChallengePage(html) then
+        return result
+    end
+    for _, chunk in ipairs(chunkBy(html, '<div class="profile%-card"')) do
+        local login = chunk:match('href=/u/([%w_]+)%s+class="profile%-name"')
+            or chunk:match('href="/u/([%w_]+)"%s+class="profile%-name"')
+        local name = ATUtils.trim(toText(
+            chunk:match('<span class="text%-truncate">([%s%S]-)</span>')))
+        if login and name ~= "" then
+            local card = { login = login, name = name }
+            for hint in chunk:gmatch('data%-hint="([^"]*)"') do
+                hint = toText(hint)
+                local subscribers = hint:match("^Подписчиков и друзей:%s*(.-)$")
+                local works = hint:match("^Произведений:%s*(.-)$")
+                local rating =
+                    hint:match("^Динамический рейтинг автора:%s*(.-),")
+                if subscribers then card.subscribers = ATUtils.trim(subscribers) end
+                if works then card.works = ATUtils.trim(works) end
+                if rating then card.rating = ATUtils.trim(rating) end
+            end
+            result.authors[#result.authors + 1] = card
+        end
+    end
+    result.next_page = nextPageOf(html)
+    return result
+end
+
+--[[
+Универсальный поиск, вкладка «Обсуждения» (/search?category=posts, живая
+разметка 2026-12-26): статьи <article id=post_{id} class="feed-row post"> —
+заголовок h3.post-title со ссылкой /post/{id} (записи в блогах) или
+/review/{id} (рецензии), «Автор: <a href="/u/{login}/posts|reviews">Имя</a>»,
+тема div.post-category (ссылка /discussions/…), анонс в div.rich-content
+(fr-view — как у страниц постов), статы: рейтинг span.rating-count (+N),
+комментарии — счётчик рядом со ссылкой #comments. Справочник тем идёт
+в той же панели — select name="categories" (числовые id, мультивыбор).
+{ posts = { { id, kind, title, author_login, author_name, category,
+rating, comments, excerpt } }, next_page, categories = { {value, title} } }
+kind — «post» или «review» (путь страницы для окна чтения).
+]]
+function ATWebParse.parseSearchPostsPage(html)
+    local result = { posts = {}, categories = {} }
+    if type(html) ~= "string" or html == "" or ATWebParse.isChallengePage(html) then
+        return result
+    end
+    for _, chunk in ipairs(chunkBy(html, '<article id=post_')) do
+        -- вид ссылки в заголовке: /post/{id} — запись, /review/{id} —
+        -- рецензия (Lua-паттерны не умеют альтернацию — берём [%l]+)
+        local kind, id = chunk:match('class="post%-title".-href="/([%l]+)/(%d+)"')
+        if kind and id then
+            local excerpt = ""
+            -- в анонсах поиска классы в обратном порядке, чем на страницах
+            -- постов (rich-content fr-view) — берём оба варианта
+            local open = chunk:find('<div[^>]*class="fr%-view rich%-content"')
+                or chunk:find('<div[^>]*class="rich%-content fr%-view"')
+            if open then
+                local inner = divInner(chunk, open)
+                if inner then excerpt = ATUtils.trim(toText(inner)) end
+            end
+            result.posts[#result.posts + 1] = {
+                id = tonumber(id),
+                kind = kind,
+                title = ATUtils.trim(toText(chunk:match(
+                    'class="post%-title".-href="/[pr][%w]+/%d+"[^>]*>([%s%S]-)</a>'))),
+                author_login = chunk:match('Автор: <a href="/u/([^/"]+)/'),
+                author_name = ATUtils.trim(toText(chunk:match(
+                    'Автор: <a href="/u/[^/"]+/[^"]*">([%s%S]-)</a>'))),
+                category = ATUtils.trim(toText(chunk:match(
+                    'post%-category.-href="/discussions/[^"]*"[^>]*>([%s%S]-)</a>'))),
+                rating = chunk:match('rating%-count[^>]*>([%+%-]?%d+)</span>'),
+                comments = chunk:match('#comments"[^>]*>%s*<i class="icon%-comments"></i>%s*(%d+)'),
+                excerpt = excerpt,
+            }
+        end
+    end
+    result.next_page = nextPageOf(html)
+    result.categories = selectOptions(html, "categories")
+    return result
+end
+
+--[[
+Универсальный поиск, вкладка «Иллюстрации» (/search?category=arts, живая
+разметка 2026-12-26): плитки div.art-wrapper — ссылка /art/{id}, картинка
+lazyload (data-src), заголовок art-title, автор author-fio (ссылка
+/u/{login}/arts), статы: просмотры (icon-eye), «нравится» (icon-heart),
+комментарии (счётчик в ссылке /art/{id}#comments). Числа — как показывает
+сайт («13K», «668») — строки, не числа.
+{ arts = { { id, title, author_login, author_name, views, likes,
+comments } }, next_page }
+]]
+function ATWebParse.parseSearchArtsPage(html)
+    local result = { arts = {} }
+    if type(html) ~= "string" or html == "" or ATWebParse.isChallengePage(html) then
+        return result
+    end
+    for _, chunk in ipairs(chunkBy(html, '<div class="art%-wrapper">')) do
+        local id = chunk:match('href="/art/(%d+)"')
+        if id then
+            result.arts[#result.arts + 1] = {
+                id = tonumber(id),
+                title = ATUtils.trim(toText(chunk:match(
+                    'art%-title[^>]*>.-<span>([%s%S]-)</span>'))),
+                author_login = chunk:match('author%-fio.-href="/u/([^/"]+)/arts"'),
+                author_name = ATUtils.trim(toText(chunk:match(
+                    'author%-fio.-href="/u/[^/"]+/arts"[^>]*>([%s%S]-)</a>'))),
+                views = ATUtils.trim(toText(chunk:match('icon%-eye"></i>%s*(.-)</div>'))),
+                likes = ATUtils.trim(toText(chunk:match('icon%-heart"></i>%s*(.-)</div>'))),
+                comments = chunk:match('#comments">.-icon%-comments"></i>%s*(%d+)'),
+            }
+        end
+    end
+    result.next_page = nextPageOf(html)
+    return result
+end
+
+--[[
+Универсальный поиск, вкладка «Подборки» (/search?category=collections,
+живая разметка 2026-12-26): карточки div.collection — обложка-ссылка и
+заголовок /collection/{id}, автор в футере (author-fio, /u/{login}/
+collections), счётчик работ (icon-book2 рядом с числом).
+{ collections = { { id, title, author_login, author_name, works } },
+next_page }
+]]
+function ATWebParse.parseSearchCollectionsPage(html)
+    local result = { collections = {} }
+    if type(html) ~= "string" or html == "" or ATWebParse.isChallengePage(html) then
+        return result
+    end
+    for _, chunk in ipairs(chunkBy(html, '<div class="collection">')) do
+        local id = chunk:match('href="/collection/(%d+)"')
+        if id then
+            result.collections[#result.collections + 1] = {
+                id = tonumber(id),
+                title = ATUtils.trim(toText(chunk:match(
+                    'collection%-title.-href="/collection/%d+"[^>]*>([%s%S]-)</a>'))),
+                author_login = chunk:match(
+                    'author%-fio[^>]*href="/u/([^/"]+)/collections"'),
+                author_name = ATUtils.trim(toText(chunk:match(
+                    'author%-fio[^>]*href="/u/[^/"]+/collections"[^>]*>([%s%S]-)</a>'))),
+                works = chunk:match('icon%-book2"></i>%s*(%d+)'),
+            }
+        end
+    end
+    result.next_page = nextPageOf(html)
+    return result
+end
+
+--[[
+Универсальный поиск, вкладка «Все» (/search?category=all, живая разметка
+2026-12-26): без панели фильтров и пагинации — секции-сводки по типам
+(div.panel-sub-heading: «Авторы <span class="text-muted">·</span>
+<span class="text-muted">9996</span>» + ссылка «показать всех»
+/show-all-link" href="/search?category=authors"). Секция без ссылки
+«показать всех» пропускается (пустой тип). Порядок секций — сайта.
+{ sections = { { category, title, count } } }
+]]
+function ATWebParse.parseSearchAllPage(html)
+    local result = { sections = {} }
+    if type(html) ~= "string" or html == "" or ATWebParse.isChallengePage(html) then
+        return result
+    end
+    local cursor = 1
+    while true do
+        local start_pos = html:find("panel-sub-heading", cursor, true)
+        if not start_pos then break end
+        local next_pos = html:find("panel-sub-heading", start_pos + 1, true)
+        local segment = html:sub(start_pos,
+            next_pos and (next_pos - 1) or #html)
+        cursor = next_pos or (#html + 1)
+        local category = segment:match(
+            'show%-all%-link"%s*href="/search%?category=([%w]+)"')
+        if category then
+            local title = ATUtils.trim(toText(segment:match(
+                'pull%-left">%s*([^<]-)%s*<span class="text%-muted">')))
+            local count = segment:match('<span class="text%-muted">(%d+)</span>')
+            if title ~= "" and count then
+                result.sections[#result.sections + 1] = {
+                    category = category,
+                    title = title,
+                    count = tonumber(count),
+                }
+            end
+        end
+    end
+    return result
+end
+
+--[[
 Страница циклов автора /u/{login}/series:
   { series = { { id, title, status, description } } }
 ]]

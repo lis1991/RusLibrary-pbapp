@@ -1,0 +1,86 @@
+<!-- Фикстура вкладки «Все» универсального поиска (патч 0060),
+     синтетическая, разметка — по живой /search?category=all от
+     2026-12-26: секции-сводки div.panel-sub-heading (название, счётчик,
+     ссылка «показать всех» show-all-link на вкладку), одна секция без
+     ссылки «показать всех» (пустой тип — парсер её пропускает), карточки
+     bookcard — парсер секций их игнорирует. Панели и пагинации нет. -->
+<div class="feed">
+                <div class="feed-row pb0">
+                    <div class="panel-sub-heading mb-lg clearfix">
+                        <div class="pull-left">
+                            Авторы <span class="text-muted">·</span> <span class="text-muted">9996</span>
+                        </div>
+
+                        <div class="pull-right">
+                            <a class="show-all-link" href="/search?category=authors">
+                                показать всех
+                            </a>
+                        </div>
+                    </div>
+                    <div class="flex-list">
+                            <div class="col-xss-6 col-xs-4 col-md-2 mb-lg">
+                                <div class="bookcard" data-pjax="">
+                                    <div class="book-cover"><div class="cover-image ebook-cover-image"></div></div>
+                                    <div class="bookcard-content">
+                                        <div class="bookcard-title">Тёмный пакт</div>
+                                    </div>
+                                </div>
+                            </div>
+                    </div>
+                </div>
+                <div class="feed-row pb0">
+                    <div class="panel-sub-heading mb-lg clearfix">
+                        <div class="pull-left">
+                            Произведения <span class="text-muted">·</span> <span class="text-muted">9996</span>
+                        </div>
+
+                        <div class="pull-right">
+                            <a class="show-all-link" href="/search?category=works">
+                                показать всех
+                            </a>
+                        </div>
+                    </div>
+                    <div class="flex-list">
+                            <div class="col-xss-6 col-xs-4 col-md-2 mb-lg">
+                                <div class="bookcard" data-pjax="">
+                                    <div class="bookcard-content">
+                                        <div class="bookcard-title">Ведьмак</div>
+                                    </div>
+                                </div>
+                            </div>
+                    </div>
+                </div>
+                <div class="feed-row pb0">
+                    <div class="panel-sub-heading mb-lg clearfix">
+                        <div class="pull-left">
+                            Записи в блогах <span class="text-muted">·</span> <span class="text-muted">10000</span>
+                        </div>
+
+                        <div class="pull-right">
+                            <a class="show-all-link" href="/search?category=posts">
+                                показать всех
+                            </a>
+                        </div>
+                    </div>
+                </div>
+                <div class="feed-row pb0">
+                    <div class="panel-sub-heading mb-lg clearfix">
+                        <div class="pull-left">
+                            Обсуждения без результатов <span class="text-muted">·</span> <span class="text-muted">0</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="feed-row pb0">
+                    <div class="panel-sub-heading mb-lg clearfix">
+                        <div class="pull-left">
+                            Подборки <span class="text-muted">·</span> <span class="text-muted">3320</span>
+                        </div>
+
+                        <div class="pull-right">
+                            <a class="show-all-link" href="/search?category=collections">
+                                показать всех
+                            </a>
+                        </div>
+                    </div>
+                </div>
+</div>

@@ -711,9 +711,9 @@ function AuthorToday:buildMainMenuItems()
         end,
     }
     items[#items + 1] = {
-        text = _("Поиск и каталог"),
+        text = _("Поиск"),
         callback = function()
-            self:editSiteSearch()
+            self:openSiteSearchTabs()
         end,
     }
     items[#items + 1] = {
@@ -2716,61 +2716,40 @@ local function catalogGenreTitles(state)
     return table.concat(titles, ", ")
 end
 
--- Число активных фильтров каталога (жанры и формы — по одному «пункту»).
-local function catalogFiltersCount(filters)
-    local n = 0
-    if #(filters.genres or {}) > 0 then n = n + 1 end
-    if #(filters.forms or {}) > 0 then n = n + 1 end
-    if filters.format and filters.format ~= "any" then n = n + 1 end
-    if filters.field and filters.field ~= "any" then n = n + 1 end
-    if filters.finished then n = n + 1 end
-    if filters.sorting and filters.sorting ~= "popular" then n = n + 1 end
-    return n
-end
-
--- Строка активных фильтров для первой строки списка («Фильтры: …»).
-local function catalogFiltersLabel(state)
-    local filters = state.filters or {}
-    local parts = {}
-    local genres = catalogGenreTitles(state)
-    if genres ~= "" then
-        parts[#parts + 1] = T(_("жанр: %1"), genres)
-    end
-    local forms = {}
-    for _index, value in ipairs(filters.forms or {}) do
-        local label = catalogEntryLabel(CATALOG_WORK_FORMS, value)
-        if label then forms[#forms + 1] = label end
-    end
-    if #forms > 0 then
-        parts[#parts + 1] = T(_("форма: %1"), table.concat(forms, ", "))
-    end
-    if filters.format and filters.format ~= "any" then
-        parts[#parts + 1] = T(_("формат: %1"),
-            catalogEntryLabel(CATALOG_FORMATS, filters.format) or filters.format)
-    end
-    if filters.field and filters.field ~= "any" then
-        parts[#parts + 1] = T(_("поле: %1"),
-            catalogEntryLabel(CATALOG_FIELDS, filters.field) or filters.field)
-    end
-    if filters.finished then
-        parts[#parts + 1] = _("только завершённые")
-    end
-    if filters.sorting and filters.sorting ~= "popular" then
-        parts[#parts + 1] = T(_("сортировка: %1"),
-            catalogEntryLabel(CATALOG_SORTINGS, filters.sorting)
-                or filters.sorting)
-    end
-    return table.concat(parts, " · ")
-end
-
--- Последний запрос поиска сайта: подставляется в диалог по умолчанию
--- (удобно повторить/поправить запрос).
-function AuthorToday:editSiteSearch()
-    showInputDialog(_("Поиск и каталог"),
-        Storage:read("last_site_search") or "",
-        "пусто — весь каталог; либо название книги / автор", nil,
+-- Диалог запроса универсального поиска: общий для всех вкладок (сайт
+-- держит одну строку запроса над вкладками), хранится в Storage
+-- («site_search_query»). on_done(query) — после закрытия диалога.
+function AuthorToday:editSearchQuery(on_done)
+    showInputDialog(_("Запрос поиска"),
+        Storage:read("site_search_query") or "",
+        "пусто — вся выдача вкладки; либо название / автор / тема", nil,
         function(value)
-        self:openSiteSearch(value)
+        local query = ATUtils.trim(value or "")
+        Storage:write("site_search_query", query)
+        if on_done then on_done(query) end
+    end)
+end
+
+-- Диалог тэгов поиска (вкладки сайта с select2-тэгами: произведений,
+-- обсуждений, иллюстраций, подборок): строка через запятую, до 5 —
+-- подсказка сайта «До 5 тэгов через запятую…». Значения в
+-- state.filters.tags — список строк; on_done() — после сохранения.
+function AuthorToday:editSearchTags(state, on_done)
+    showInputDialog(_("Тэги (до 5, через запятую)"),
+        table.concat(state.filters.tags or {}, ", "),
+        "тэги с сайта, например: фэнтези, попаданцы", nil,
+        function(value)
+        local tags = {}
+        for raw in (value or ""):gmatch("[^,]+") do
+            local tag = ATUtils.trim(raw)
+            if tag ~= "" then tags[#tags + 1] = tag end
+        end
+        if #tags > 5 then
+            showInfo(_("Сайт принимает не более пяти тэгов"), 6)
+            return
+        end
+        state.filters.tags = (#tags > 0) and tags or nil
+        if on_done then on_done() end
     end)
 end
 
@@ -2790,133 +2769,39 @@ sorting (popular/recent/trending — сайтская сортировка вм�
 при активных), «Вид» справа; «Загрузить ещё» — пагинация сайта (~30
 работ на страницу, rel="next").
 ]]
-function AuthorToday:openSiteSearch(query, filters)
-    query = ATUtils.trim(query or "")
-    filters = filters or Storage:read("site_catalog_filters") or {}
-    if query ~= "" then Storage:write("last_site_search", query) end
-    local function busy_text()
-        return query ~= ""
-            and T(_("Author.Today: поиск «%1»…"), query)
-            or _("Author.Today: загрузка каталога…")
-    end
-    networkJob(function()
-        Trapper:info(busy_text())
-        local result = Client:getSiteSearchPage(query, 1, filters)
-        Trapper:reset()
-        if not result.ok then
-            showError(result.error, 6)
-            return
-        end
-        local state = {
-            query = query,
-            filters = filters,
-            panel = result.filters,
-            rows = result.search.works or {},
-            next_page = result.search.next_page,
-            page = 1,
-            -- порядок сайта не трогается: локальная сортировка заменена
-            -- сайтским параметром sorting (тулбар «Фильтры»)
-            no_sort = true,
-            _filters_btn = nil,
-        }
-        state._filters_btn = {
-            text = self:catalogFiltersButtonText(state),
-            callback = function()
-                self:openSubmenu(_("Фильтры каталога"), function()
-                    return self:buildCatalogFilterItems(state)
-                end)
-            end,
-        }
-        state.load_more = function()
-            networkJob(function()
-                Trapper:info(busy_text())
-                local next_result = Client:getSiteSearchPage(query,
-                    (state.page or 1) + 1, state.filters)
-                Trapper:reset()
-                if not next_result.ok then
-                    showError(next_result.error, 6)
-                    return
-                end
-                for _index, row in ipairs(next_result.search.works or {}) do
-                    state.rows[#state.rows + 1] = row
-                end
-                state.next_page = next_result.search.next_page
-                state.page = (state.page or 1) + 1
-                self:refreshMenu()
-            end)
-        end
-        self:openSubmenu(
-            query ~= "" and T(_("Поиск — «%1»"), query) or _("Каталог сайта"),
-            function()
-                return self:buildCatalogListItems(state)
-            end, {
-            toggle = self:rowListToggle(),
-            sort = state._filters_btn,
-            card_page_pool = {},
-            card_page_fetch = function(card)
-                return ATCovers.fetch_card(card)
-            end,
-        })
-    end)
-end
-
--- Подпись тулбарной кнопки фильтров: «Фильтры» или «Фильтры (N)».
-function AuthorToday:catalogFiltersButtonText(state)
-    local count = catalogFiltersCount(state.filters or {})
-    if count > 0 then return T(_("Фильтры (%1)"), count) end
-    return _("Фильтры")
-end
-
--- Список результатов каталога: строка активных фильтров + универсальные
--- карточки (порядок сайта — state.no_sort).
-function AuthorToday:buildCatalogListItems(state)
-    local items = {}
-    local label = catalogFiltersLabel(state)
-    if label ~= "" then
-        items[#items + 1] = infoItem(T(_("Фильтры: %1"), label))
-    end
-    for _index, item in ipairs(buildRowListItems(state.rows, state, self)) do
-        items[#items + 1] = item
-    end
-    return items
-end
-
--- Применить фильтры state: сохранить, перезагрузить выдачу с 1-й страницы,
--- закрыть окна фильтров (pops — сколько уровней поверх списка: 1 из окна
--- фильтров, 2 из под-окна параметра) и перерисовать список (подписи кнопки
--- и строки «Фильтры: …» пересчитываются на новых данных).
-function AuthorToday:applyCatalogFilters(state, pops)
-    Storage:write("site_catalog_filters", state.filters)
-    networkJob(function()
-        Trapper:info(state.query ~= ""
-            and T(_("Author.Today: поиск «%1»…"), state.query)
-            or _("Author.Today: загрузка каталога…"))
-        local result = Client:getSiteSearchPage(state.query, 1, state.filters)
-        Trapper:reset()
-        if not result.ok then
-            showError(result.error, 6)
-            return
-        end
-        state.rows = result.search.works or {}
-        state.next_page = result.search.next_page
-        state.page = 1
-        state.panel = result.filters
-        state._filters_btn.text = self:catalogFiltersButtonText(state)
-        for _level = 1, (pops or 1) do
-            self:popMenu() -- закрыть окно(а) фильтра поверх списка
-        end
-        self:refreshMenu() -- список и тулбар — по новым фильтрам
-    end)
-end
+--[[
+Поиск, скрещённый с каталогом (патч 0014, страница https://author.today/
+search?category=works): с патча 0060 вкладка «Произведения» рисуется тем
+же каркасом, что и остальные вкладки единого поиска — openSearchEntity
+(см. «Универсальный поиск «как витрина»»): пустой q — весь каталог,
+непустой — поиск; GET-параметры панели и дефолты — в getSiteSearchPage;
+карточки с обложками («Вид» справа), окно «Фильтры произведений»
+(buildCatalogFilterItems), фильтры в Storage («site_catalog_filters»),
+строка запроса — первая строка списка.
+]]
 
 -- Окно «Фильтры каталога» (из центра тулбара, где у списков «Сортировка»):
--- сайтская сортировка, жанры (до 3, каталог из панели страницы), форма,
--- формат, поле поиска, завершённость, сброс. Выбор — тот же приём, что у
--- радио-окон: значение в filters, затем applyCatalogFilters (popMenu +
--- refreshMenu).
+-- тэги (ввод через запятую, до 5 — как на сайте), сайтская сортировка,
+-- жанры (до 3, каталог из панели страницы), форма, формат, поле поиска,
+-- завершённость, сброс. Выбор — тот же приём, что у радио-окон: значение
+-- в filters, затем applySearchFilters (popMenu + refreshMenu).
 function AuthorToday:buildCatalogFilterItems(state)
     local filters = state.filters
     local items = {}
+
+    -- Тэги — первое поле панели сайта («До 5 тэгов через запятую…»);
+    -- значения текстовые, сервер принимает кириллицу (проверено
+    -- 2026-12-26: tags=фэнтези отражается в select-панели).
+    items[#items + 1] = {
+        text = #(filters.tags or {}) > 0
+            and T(_("Тэги: %1"), table.concat(filters.tags, ", "))
+            or _("Тэги: нет"),
+        callback = function()
+            self:editSearchTags(state, function()
+                self:applySearchFilters(state, 1)
+            end)
+        end,
+    }
 
     items[#items + 1] = {
         text = T(_("Сортировка: %1"), catalogEntryLabel(CATALOG_SORTINGS,
@@ -2929,7 +2814,7 @@ function AuthorToday:buildCatalogFilterItems(state)
                         filters.sorting = (value ~= "popular") and value or nil
                     end,
                     function()
-                        self:applyCatalogFilters(state, 2)
+                        self:applySearchFilters(state, 2)
                     end)
             end)
         end,
@@ -2962,7 +2847,7 @@ function AuthorToday:buildCatalogFilterItems(state)
                         filters.forms = { value }
                     end,
                     function()
-                        self:applyCatalogFilters(state, 2)
+                        self:applySearchFilters(state, 2)
                     end)
             end)
         end,
@@ -2979,7 +2864,7 @@ function AuthorToday:buildCatalogFilterItems(state)
                         filters.format = (value ~= "any") and value or nil
                     end,
                     function()
-                        self:applyCatalogFilters(state, 2)
+                        self:applySearchFilters(state, 2)
                     end)
             end)
         end,
@@ -2996,7 +2881,7 @@ function AuthorToday:buildCatalogFilterItems(state)
                         filters.field = (value ~= "any") and value or nil
                     end,
                     function()
-                        self:applyCatalogFilters(state, 2)
+                        self:applySearchFilters(state, 2)
                     end)
             end)
         end,
@@ -3008,7 +2893,7 @@ function AuthorToday:buildCatalogFilterItems(state)
             or _("Только завершённые: нет"),
         callback = function()
             filters.finished = not filters.finished or nil
-            self:applyCatalogFilters(state)
+            self:applySearchFilters(state)
         end,
     }
 
@@ -3016,7 +2901,7 @@ function AuthorToday:buildCatalogFilterItems(state)
         text = _("Сбросить фильтры"),
         callback = function()
             state.filters = {}
-            self:applyCatalogFilters(state)
+            self:applySearchFilters(state)
         end,
     }
 
@@ -3040,7 +2925,7 @@ function AuthorToday:buildCatalogGenreItems(state)
             and "●  " .. _("Любой жанр") or "     " .. _("Любой жанр"),
         callback = function()
             filters.genres = nil
-            self:applyCatalogFilters(state, 2)
+            self:applySearchFilters(state, 2)
         end,
     }
     local options = state.panel and state.panel.genres or {}
@@ -3067,7 +2952,806 @@ function AuthorToday:buildCatalogGenreItems(state)
                     filters.genres = filters.genres or {}
                     filters.genres[#filters.genres + 1] = genre.slug
                 end
-                self:applyCatalogFilters(state, 2) -- из окна жанров на список
+                self:applySearchFilters(state, 2) -- из окна жанров на список
+            end,
+        }
+    end
+    return items
+end
+
+-- ------------------------------------------------------------------
+-- Универсальный поиск «как витрина» (вкладки сущностей, патч 0060)
+-- ------------------------------------------------------------------
+
+--[[
+Сайт перекроил поиск (живая страница https://author.today/search от
+2026-12-26): он стал универсальным — справа вкладки сущностей «Все /
+Авторы / Произведения / Обсуждения / Иллюстрации / Подборки»
+(category=all|authors|works|posts|arts|collections), у каждой вкладки
+своя панель «Параметры поиска» и свой список. В приложении — ОДИН поиск
+«на манер витрины» (0013): уровень вкладок — строка на вкладку сайта в
+порядке сайта, общий запрос — тулбарной кнопкой в центре (где у витрины
+«чьи книги»), хранится в Storage («site_search_query»); все пять вкладок
+рисует один каркас openSearchEntity (строка запроса — первая строка
+каждого списка, «Фильтры (N)» в центре, «Загрузить ещё» — пагинация
+сайта). «Произведения» — та же вкладка с карточками книг и окном
+«Фильтры произведений» (0014: жанры/форма/формат/поле/завершённость,
+фильтры в «site_catalog_filters»); «Все» — секции-счётчики сайта
+(«Авторы · 9996 … показать всех»), тап открывает соответствующую вкладку;
+у остальных вкладок строки-сущности и своё окно фильтров, фильтры
+хранятся в Storage («site_search_filters» под-таблицей по категории).
+]]
+
+-- Вкладки поиска в порядке сайта (nav панели «Параметры поиска»).
+local SEARCH_TABS = {
+    { category = "all",         label = _("Все") },
+    { category = "authors",     label = _("Авторы") },
+    { category = "works",       label = _("Произведения") },
+    { category = "posts",       label = _("Обсуждения") },
+    { category = "arts",        label = _("Иллюстрации") },
+    { category = "collections", label = _("Подборки") },
+}
+
+-- Заголовки списков вкладок — h1 страниц сайта (один поиск: «Произведения»
+-- — та же вкладка, что и остальные, титул сайта «Поиск произведений»).
+local SEARCH_CATEGORY_TITLES = {
+    all = _("Поиск по сайту"),
+    authors = _("Поиск авторов"),
+    works = _("Поиск произведений"),
+    posts = _("Поиск записей в блогах"),
+    arts = _("Поиск иллюстраций"),
+    collections = _("Поиск подборок"),
+}
+
+-- Окна фильтров вкладок (внутри — параметры панели сайта этой вкладки).
+local SEARCH_FILTER_TITLES = {
+    authors = _("Фильтры авторов"),
+    works = _("Фильтры произведений"),
+    posts = _("Фильтры обсуждений"),
+    arts = _("Фильтры иллюстраций"),
+    collections = _("Фильтры подборок"),
+}
+
+-- Сортировки вкладок — порядок и подписи сайта; дефолт — первый в списке
+-- (у сайта это выбранный option пустой панели). У обсуждений дефолт
+-- «По дате публикации», у остальных — «По популярности» (проверено
+-- живыми страницами 2026-12-26).
+local SEARCH_SORTINGS = {
+    authors     = { { value = "popular", label = _("По популярности") },
+                    { value = "recent",  label = _("По дате регистрации") } },
+    posts       = { { value = "recent",  label = _("По дате публикации") },
+                    { value = "popular", label = _("По популярности") } },
+    arts        = { { value = "popular", label = _("По популярности") },
+                    { value = "recent",  label = _("По дате публикации") } },
+    collections = { { value = "popular", label = _("По популярности") },
+                    { value = "recent",  label = _("По дате обновления") } },
+}
+
+-- Пол автора (панель вкладки «Авторы»).
+local SEARCH_SEX = {
+    { value = "any",    label = _("Любой") },
+    { value = "female", label = _("Женский") },
+    { value = "male",   label = _("Мужской") },
+}
+
+-- Тип обсуждений (панель вкладки «Обсуждения»; темы — из панели страницы).
+local SEARCH_KINDS = {
+    { value = "all",     label = _("Все") },
+    { value = "reviews", label = _("Рецензии") },
+    { value = "blogs",   label = _("Записи в блогах") },
+}
+
+-- Фильтры вкладки — под-таблица «site_search_filters» по категории;
+-- у «Произведений» — прежний ключ «site_catalog_filters» (патч 0014,
+-- чтобы сохранённые фильтры пережили объединение экранов).
+function AuthorToday:searchFiltersFor(category)
+    if category == "works" then
+        return Storage:read("site_catalog_filters") or {}
+    end
+    local all = Storage:read("site_search_filters") or {}
+    return all[category] or {}
+end
+
+local function saveSearchFilters(category, filters)
+    if category == "works" then
+        Storage:write("site_catalog_filters", filters)
+        return
+    end
+    local all = Storage:read("site_search_filters") or {}
+    all[category] = filters
+    Storage:write("site_search_filters", all)
+end
+
+-- Строки вкладки из разбора страницы (по категории).
+local function searchRows(category, tab)
+    if category == "authors" then return tab.authors or {}
+    elseif category == "posts" then return tab.posts or {}
+    elseif category == "arts" then return tab.arts or {}
+    elseif category == "collections" then return tab.collections or {} end
+    return {}
+end
+
+-- Текст «занят» для вкладок поиска: с запросом — поиск «…», без запроса —
+-- загрузка вкладки.
+local function searchBusyText(category, query)
+    return query ~= ""
+        and T(_("Author.Today: поиск «%1»…"), query)
+        or T(_("Author.Today: загрузка: %1"), SEARCH_CATEGORY_TITLES[category])
+end
+
+-- Загрузить страницу вкладки единого поиска: «Произведения» — клиент
+-- поиска-каталога (карточки + справочники панели), остальные вкладки —
+-- getSiteSearchTab; единый ответ { ok, rows, panel, next_page }.
+function AuthorToday:searchFetch(category, query, page, filters)
+    if category == "works" then
+        local result = Client:getSiteSearchPage(query, page, filters)
+        if not result.ok then return result end
+        return { ok = true, rows = result.search.works or {},
+            panel = result.filters, next_page = result.search.next_page }
+    end
+    local result = Client:getSiteSearchTab(category, query, page, filters)
+    if not result.ok then return result end
+    return { ok = true, rows = searchRows(category, result.tab),
+        panel = result.tab, next_page = result.tab.next_page }
+end
+
+-- Текст строки автора: имя + точные числа из подсказок карточки сайта.
+local function searchAuthorText(row)
+    local parts = { row.name }
+    if row.subscribers then
+        parts[#parts + 1] = T(_("подписчики: %1"), row.subscribers)
+    end
+    if row.works then
+        parts[#parts + 1] = T(_("работ: %1"), row.works)
+    end
+    return table.concat(parts, " · ")
+end
+
+-- Текст строки обсуждения: заголовок — автор · тема · рейтинг · комм.
+local function searchPostText(row)
+    local text = clipText(row.title ~= "" and row.title
+        or _("(без названия)"), 60)
+    if row.author_name ~= "" then
+        text = T(_("%1 — %2"), text, row.author_name)
+    end
+    if row.category ~= "" then
+        text = T(_("%1 · %2"), text, row.category)
+    end
+    if row.rating then
+        text = T(_("%1 · %2"), text, row.rating)
+    end
+    if row.comments then
+        text = T(_("%1 · %2"), text, T(_("%1 комм."), row.comments))
+    end
+    return text
+end
+
+-- Текст строки иллюстрации: заголовок — автор · просмотры/нравится/комм.
+local function searchArtText(row)
+    local text = clipText(row.title ~= "" and row.title
+        or _("(без названия)"), 60)
+    if row.author_name ~= "" then
+        text = T(_("%1 — %2"), text, row.author_name)
+    end
+    local stats = {}
+    if row.views ~= "" then
+        stats[#stats + 1] = T(_("просмотры: %1"), row.views)
+    end
+    if row.likes ~= "" then
+        stats[#stats + 1] = T(_("нравится: %1"), row.likes)
+    end
+    if row.comments then
+        stats[#stats + 1] = T(_("%1 комм."), row.comments)
+    end
+    if #stats > 0 then
+        text = T(_("%1 · %2"), text, table.concat(stats, " · "))
+    end
+    return text
+end
+
+-- Сводка иллюстрации для окна по тапу: картинку вкладка не показывает
+-- (в приложении нет просмотра изображений сайта) — все данные + адрес.
+local function searchArtInfo(row)
+    return T(_("Иллюстрация %1\n%2\n\nАвтор: %3\nПросмотры: %4 · нравится: %5 · комментарии: %6\n\nСтраница: https://author.today/art/%1"),
+        tostring(row.id), row.title ~= "" and row.title or _("без названия"),
+        row.author_name ~= "" and row.author_name or _("неизвестный автор"),
+        row.views ~= "" and row.views or "—",
+        row.likes ~= "" and row.likes or "—",
+        row.comments or "0")
+end
+
+-- Текст строки подборки: заголовок — автор · работ.
+local function searchCollectionText(row)
+    local text = T(_("%1 — %2"), row.title,
+        row.author_name ~= "" and row.author_name or _("без автора"))
+    if row.works then
+        text = T(_("%1 · работ: %2"), text, row.works)
+    end
+    return text
+end
+
+-- Уровень вкладок поиска: одна строка — одна вкладка сайта, порядок сайта.
+function AuthorToday:openSiteSearchTabs()
+    self:openSubmenu(_("Поиск"), function()
+        local items = {}
+        for _index, tab in ipairs(SEARCH_TABS) do
+            items[#items + 1] = {
+                text = tab.label,
+                callback = function()
+                    self:openSearchTab(tab.category)
+                end,
+            }
+        end
+        return items
+    end, {
+        sort = {
+            -- подпись читается при отрисовке: после диалога достаточно
+            -- refreshMenu (запрос общий, хранится в Storage)
+            text = function()
+                local query = Storage:read("site_search_query") or ""
+                return query ~= "" and T(_("Запрос: %1"), clipText(query, 40))
+                    or _("Запрос: …")
+            end,
+            callback = function()
+                self:editSearchQuery(function()
+                    self:refreshMenu()
+                end)
+            end,
+        },
+    })
+end
+
+-- Открыть вкладку поиска: «Все» — секции-счётчики, остальные — один
+-- каркас openSearchEntity («Произведения» отличается только карточками
+-- и окном фильтров каталога внутри).
+function AuthorToday:openSearchTab(category)
+    if category == "all" then
+        return self:openSearchAll()
+    end
+    return self:openSearchEntity(category)
+end
+
+-- Вкладка «Все»: секции-сводки сайта (название · счётчик, ссылка «показать
+-- всех» ведёт на вкладку) — тап открывает соответствующую вкладку. Панели
+-- фильтров у вкладки нет, пагинации тоже — сайт отдаёт сводку.
+function AuthorToday:openSearchAll()
+    networkJob(function()
+        Trapper:info(_("Author.Today: загрузка поиска…"))
+        local result = Client:getSiteSearchTab("all",
+            Storage:read("site_search_query") or "")
+        Trapper:reset()
+        if not result.ok then
+            showError(result.error, 6)
+            return
+        end
+        local sections = result.tab.sections or {}
+        if #sections == 0 then
+            showError(_("Ничего не найдено: сайт не отдал ни одной секции"), 6)
+            return
+        end
+        self:openSubmenu(SEARCH_CATEGORY_TITLES.all, function()
+            local items = {}
+            for _index, section in ipairs(sections) do
+                items[#items + 1] = {
+                    text = T(_("%1 · %2"), section.title, section.count),
+                    callback = function()
+                        self:openSearchTab(section.category)
+                    end,
+                }
+            end
+            return items
+        end)
+    end)
+end
+
+-- Вкладка единого поиска (works/authors/posts/arts/collections): один
+-- каркас для всех — строки в порядке сайта (state.no_sort), «Загрузить
+-- ещё» — пагинация сайта (rel=next), строка запроса — первая строка
+-- списка, тулбар: центр — «Фильтры»/«Фильтры (N)» (окно параметров
+-- вкладки). У «Произведений» справа — «Вид» (карточки с обложками —
+-- прежняя раскладка 0014), у остальных тулбарных кнопок нет.
+function AuthorToday:openSearchEntity(category)
+    local state = {
+        category = category,
+        query = Storage:read("site_search_query") or "",
+        filters = self:searchFiltersFor(category),
+        rows = {},
+        page = 1,
+        next_page = nil,
+        panel = nil,
+        _filters_btn = nil,
+        load_more = nil,
+        no_sort = true, -- порядок выдачи сайта не трогается
+    }
+    local function fetch_page(page, on_done)
+        networkJob(function()
+            Trapper:info(searchBusyText(category, state.query))
+            local result = self:searchFetch(category, state.query, page,
+                state.filters)
+            Trapper:reset()
+            if not result.ok then
+                showError(result.error, 6)
+                return
+            end
+            if page == 1 then
+                state.rows = result.rows
+                state.panel = result.panel
+            else
+                for _index, row in ipairs(result.rows) do
+                    state.rows[#state.rows + 1] = row
+                end
+            end
+            state.next_page = result.next_page
+            state.page = page
+            if on_done then on_done() end
+        end)
+    end
+    state.fetch_page = fetch_page
+    state.load_more = function()
+        fetch_page((state.page or 1) + 1, function()
+            self:refreshMenu()
+        end)
+    end
+    fetch_page(1, function()
+        state._filters_btn = {
+            text = self:searchFiltersButtonText(state),
+            callback = function()
+                self:openSubmenu(SEARCH_FILTER_TITLES[category], function()
+                    return self:buildSearchFilterItems(state)
+                end)
+            end,
+        }
+        local opts = {
+            sort = state._filters_btn,
+        }
+        if category == "works" then
+            -- карточки с обложками (когда выбран вид «карточки»): пул —
+            -- один на уровень стека, дозагрузка байтов обложек — ATCovers
+            opts.toggle = self:rowListToggle()
+            opts.card_page_pool = {}
+            opts.card_page_fetch = function(card)
+                return ATCovers.fetch_card(card)
+            end
+        end
+        self:openSubmenu(SEARCH_CATEGORY_TITLES[category], function()
+            return self:buildSearchEntityItems(state)
+        end, opts)
+    end)
+end
+
+-- Число активных фильтров вкладки (для подписи «Фильтры (N)»); у
+-- «Произведений» — прежний подсчёт каталога (жанры и формы — по одному
+-- «пункту»).
+local function searchFiltersCount(category, filters)
+    local n = 0
+    if category == "works" then
+        if #(filters.genres or {}) > 0 then n = n + 1 end
+        if #(filters.forms or {}) > 0 then n = n + 1 end
+        if #(filters.tags or {}) > 0 then n = n + 1 end
+        if filters.format and filters.format ~= "any" then n = n + 1 end
+        if filters.field and filters.field ~= "any" then n = n + 1 end
+        if filters.finished then n = n + 1 end
+        if filters.sorting and filters.sorting ~= "popular" then n = n + 1 end
+    elseif category == "authors" then
+        if filters.sex and filters.sex ~= "any" then n = n + 1 end
+        if filters.sorting then n = n + 1 end
+    elseif category == "posts" then
+        if filters.kind and filters.kind ~= "all" then n = n + 1 end
+        if #(filters.categories or {}) > 0 then n = n + 1 end
+        if #(filters.tags or {}) > 0 then n = n + 1 end
+        if filters.sorting then n = n + 1 end
+    elseif category == "arts" then
+        if #(filters.tags or {}) > 0 then n = n + 1 end
+        if filters.own then n = n + 1 end
+        if filters.sorting then n = n + 1 end
+    elseif category == "collections" then
+        if #(filters.tags or {}) > 0 then n = n + 1 end
+        if filters.sorting then n = n + 1 end
+    end
+    return n
+end
+
+-- Подпись тулбарной кнопки фильтров вкладки.
+function AuthorToday:searchFiltersButtonText(state)
+    local count = searchFiltersCount(state.category, state.filters)
+    if count > 0 then return T(_("Фильтры (%1)"), count) end
+    return _("Фильтры")
+end
+
+-- Строка активных фильтров вкладки для первой строки списка («Фильтры: …»).
+local function searchFiltersLabel(state)
+    local category = state.category
+    local filters = state.filters or {}
+    local parts = {}
+    local function sorting_part(entries)
+        if filters.sorting then
+            parts[#parts + 1] = T(_("сортировка: %1"),
+                catalogEntryLabel(entries, filters.sorting) or filters.sorting)
+        end
+    end
+    local function tags_part()
+        if #(filters.tags or {}) > 0 then
+            parts[#parts + 1] = T(_("тэги: %1"),
+                table.concat(filters.tags, ", "))
+        end
+    end
+    if category == "works" then
+        local genres = catalogGenreTitles(state)
+        if genres ~= "" then
+            parts[#parts + 1] = T(_("жанр: %1"), genres)
+        end
+        local forms = {}
+        for _index, value in ipairs(filters.forms or {}) do
+            local label = catalogEntryLabel(CATALOG_WORK_FORMS, value)
+            if label then forms[#forms + 1] = label end
+        end
+        if #forms > 0 then
+            parts[#parts + 1] = T(_("форма: %1"), table.concat(forms, ", "))
+        end
+        if filters.format and filters.format ~= "any" then
+            parts[#parts + 1] = T(_("формат: %1"),
+                catalogEntryLabel(CATALOG_FORMATS, filters.format)
+                    or filters.format)
+        end
+        tags_part()
+        if filters.field and filters.field ~= "any" then
+            parts[#parts + 1] = T(_("поле: %1"),
+                catalogEntryLabel(CATALOG_FIELDS, filters.field)
+                    or filters.field)
+        end
+        if filters.finished then
+            parts[#parts + 1] = _("только завершённые")
+        end
+        sorting_part(CATALOG_SORTINGS)
+    elseif category == "authors" then
+        if filters.sex and filters.sex ~= "any" then
+            parts[#parts + 1] = T(_("пол: %1"),
+                catalogEntryLabel(SEARCH_SEX, filters.sex) or filters.sex)
+        end
+        sorting_part(SEARCH_SORTINGS.authors)
+    elseif category == "posts" then
+        if filters.kind and filters.kind ~= "all" then
+            parts[#parts + 1] = T(_("тип: %1"),
+                catalogEntryLabel(SEARCH_KINDS, filters.kind) or filters.kind)
+        end
+        tags_part()
+        local themes = {}
+        if state.panel then
+            for _index, entry in ipairs(state.panel.categories or {}) do
+                for _i, value in ipairs(filters.categories or {}) do
+                    if value == entry.value then
+                        themes[#themes + 1] = entry.title
+                    end
+                end
+            end
+        end
+        if #themes == 0 then
+            for _index, value in ipairs(filters.categories or {}) do
+                themes[#themes + 1] = value
+            end
+        end
+        if #themes > 0 then
+            parts[#parts + 1] = T(_("тема: %1"), table.concat(themes, ", "))
+        end
+        sorting_part(SEARCH_SORTINGS.posts)
+    elseif category == "arts" then
+        tags_part()
+        if filters.own then
+            parts[#parts + 1] = _("только авторские")
+        end
+        sorting_part(SEARCH_SORTINGS.arts)
+    elseif category == "collections" then
+        tags_part()
+        sorting_part(SEARCH_SORTINGS.collections)
+    end
+    return table.concat(parts, " · ")
+end
+
+-- Применить фильтры вкладки: сохранить, перезагрузить выдачу с 1-й
+-- страницы, закрыть окна фильтров (pops — сколько уровней поверх списка:
+-- 1 из окна фильтров, 2 из под-окна параметра) и перерисовать список.
+-- Единый приём для всех вкладок, включая «Произведения» (фильтры
+-- сохраняются в «site_catalog_filters»).
+function AuthorToday:applySearchFilters(state, pops)
+    saveSearchFilters(state.category, state.filters)
+    networkJob(function()
+        Trapper:info(searchBusyText(state.category, state.query))
+        local result = self:searchFetch(state.category, state.query, 1,
+            state.filters)
+        Trapper:reset()
+        if not result.ok then
+            showError(result.error, 6)
+            return
+        end
+        state.rows = result.rows
+        state.panel = result.panel
+        state.next_page = result.next_page
+        state.page = 1
+        state._filters_btn.text = self:searchFiltersButtonText(state)
+        for _level = 1, (pops or 1) do
+            self:popMenu() -- закрыть окно(а) фильтра поверх списка
+        end
+        self:refreshMenu() -- список, кнопка и строка фильтров — новые
+    end)
+end
+
+-- Список вкладки: строка запроса (общий, как поле поиска сверху страницы
+-- сайта; тап — диалог, выдача перезагружается), строка активных фильтров
+-- (если есть), строки сущностей (тап — своё окно: карточки книг, автор,
+-- обсуждение, сводка, подборка) + «Загрузить ещё».
+function AuthorToday:buildSearchEntityItems(state)
+    local items = {}
+    local query = state.query or ""
+    items[#items + 1] = {
+        text = query ~= "" and T(_("Запрос: %1"), clipText(query, 40))
+            or _("Запрос: не задан"),
+        callback = function()
+            self:editSearchQuery(function(new_query)
+                state.query = new_query
+                state.fetch_page(1, function()
+                    self:refreshMenu()
+                end)
+            end)
+        end,
+    }
+    local label = searchFiltersLabel(state)
+    if label ~= "" then
+        items[#items + 1] = infoItem(T(_("Фильтры: %1"), label))
+    end
+    if state.category == "works" then
+        -- универсальные карточки прежнего поиска-каталога (0014): список
+        -- или карточки с обложками по «Виду», «Загрузить ещё» — внутри
+        for _index, item in ipairs(buildRowListItems(state.rows, state, self)) do
+            items[#items + 1] = item
+        end
+        return items
+    elseif state.category == "authors" then
+        for _index, row in ipairs(state.rows) do
+            items[#items + 1] = {
+                text = searchAuthorText(row),
+                callback = function()
+                    self:openAuthorWindow(row.login)
+                end,
+            }
+        end
+    elseif state.category == "posts" then
+        for _index, row in ipairs(state.rows) do
+            items[#items + 1] = {
+                text = searchPostText(row),
+                callback = function()
+                    self:openSearchPost(row)
+                end,
+            }
+        end
+    elseif state.category == "arts" then
+        for _index, row in ipairs(state.rows) do
+            items[#items + 1] = {
+                text = searchArtText(row),
+                callback = function()
+                    showLongInfo(searchArtInfo(row))
+                end,
+            }
+        end
+    elseif state.category == "collections" then
+        for _index, row in ipairs(state.rows) do
+            items[#items + 1] = {
+                text = searchCollectionText(row),
+                callback = function()
+                    self:openCollectionWindow(row.id)
+                end,
+            }
+        end
+    end
+    if state.next_page and state.load_more then
+        items[#items + 1] = {
+            text = _("Загрузить ещё"),
+            callback = state.load_more,
+        }
+    end
+    return items
+end
+
+-- Окно чтения записи/рецензии из поиска: /post/{id} у записей, /review/{id}
+-- у рецензий — разметка страниц одинакова (fr-view rich-content), разбор
+-- один (parsePostPage). Если страница не скачалась — анонс из строки
+-- списка, иначе сообщение об ошибке (как у уведомлений-постов).
+function AuthorToday:openSearchPost(post)
+    networkJob(function()
+        local result = Client:fetchPostText(post.id, post.kind)
+        Trapper:reset()
+        if result.ok then
+            local lines = { (result.title and result.title ~= "")
+                and result.title or post.title }
+            if #result.paragraphs > 0 then
+                lines[#lines + 1] = ""
+                for _index, para in ipairs(result.paragraphs) do
+                    lines[#lines + 1] = para
+                    lines[#lines + 1] = ""
+                end
+            end
+            showLongInfo(table.concat(lines, "\n"))
+        elseif post.excerpt and post.excerpt ~= "" then
+            showLongInfo((post.title or "") .. "\n\n" .. post.excerpt)
+        else
+            showError(result.error, 6)
+        end
+    end)
+end
+
+-- Окно «Фильтры» вкладки — параметры панели сайта этой вкладки; каждый
+-- параметр — своё под-окно (radioItems, выбор → applySearchFilters),
+-- тэги — ввод через запятую (до 5), в конце — сброс. Порядок пунктов —
+-- как в панели сайта. У «Произведений» — прежнее окно каталога (0014):
+-- тэги, сортировка, жанры (до 3, каталог из панели), форма, формат,
+-- поле поиска, завершённость, сброс.
+function AuthorToday:buildSearchFilterItems(state)
+    if state.category == "works" then
+        return self:buildCatalogFilterItems(state)
+    end
+    local category = state.category
+    local filters = state.filters
+    local items = {}
+
+    if category == "authors" then
+        items[#items + 1] = {
+            text = T(_("Пол: %1"), catalogEntryLabel(SEARCH_SEX,
+                filters.sex or "any")),
+            callback = function()
+                self:openSubmenu(_("Пол автора"), function()
+                    return self:radioItems(SEARCH_SEX, filters.sex or "any",
+                        function(value)
+                            filters.sex = (value ~= "any") and value or nil
+                        end,
+                        function()
+                            self:applySearchFilters(state, 2)
+                        end)
+                end)
+            end,
+        }
+    end
+
+    if category == "posts" then
+        items[#items + 1] = {
+            text = T(_("Тип: %1"), catalogEntryLabel(SEARCH_KINDS,
+                filters.kind or "all")),
+            callback = function()
+                self:openSubmenu(_("Тип обсуждений"), function()
+                    return self:radioItems(SEARCH_KINDS, filters.kind or "all",
+                        function(value)
+                            filters.kind = (value ~= "all") and value or nil
+                        end,
+                        function()
+                            self:applySearchFilters(state, 2)
+                        end)
+                end)
+            end,
+        }
+    end
+
+    if category == "posts" or category == "arts"
+        or category == "collections" then
+        items[#items + 1] = {
+            text = #(filters.tags or {}) > 0
+                and T(_("Тэги: %1"), table.concat(filters.tags, ", "))
+                or _("Тэги: нет"),
+            callback = function()
+                self:editSearchTags(state, function()
+                    self:applySearchFilters(state, 1)
+                end)
+            end,
+        }
+    end
+
+    if category == "posts" then
+        local themes = {}
+        for _index, value in ipairs(filters.categories or {}) do
+            local label = nil
+            if state.panel then
+                for _i, entry in ipairs(state.panel.categories or {}) do
+                    if entry.value == value then label = entry.title end
+                end
+            end
+            themes[#themes + 1] = label or value
+        end
+        items[#items + 1] = {
+            text = #themes > 0 and T(_("Тема: %1"), table.concat(themes, ", "))
+                or _("Тема: все"),
+            callback = function()
+                self:openSubmenu(_("Тема обсуждений"), function()
+                    return self:buildSearchCategoryItems(state)
+                end)
+            end,
+        }
+    end
+
+    if category == "arts" then
+        items[#items + 1] = {
+            text = filters.own
+                and _("Только авторские: да")
+                or _("Только авторские: нет"),
+            callback = function()
+                filters.own = not filters.own or nil
+                self:applySearchFilters(state)
+            end,
+        }
+    end
+
+    if SEARCH_SORTINGS[category] then
+        items[#items + 1] = {
+            text = T(_("Сортировка: %1"), catalogEntryLabel(
+                SEARCH_SORTINGS[category],
+                filters.sorting or SEARCH_SORTINGS[category][1].value)),
+            callback = function()
+                self:openSubmenu(_("Сортировка"), function()
+                    return self:radioItems(SEARCH_SORTINGS[category],
+                        filters.sorting
+                            or SEARCH_SORTINGS[category][1].value,
+                        function(value)
+                            -- дефолт (первый в списке сайта) в filters
+                            -- не хранится — он и так не идёт в URL
+                            filters.sorting =
+                                (value ~= SEARCH_SORTINGS[category][1].value)
+                                and value or nil
+                        end,
+                        function()
+                            self:applySearchFilters(state, 2)
+                        end)
+                end)
+            end,
+        }
+    end
+
+    items[#items + 1] = {
+        text = _("Сбросить фильтры"),
+        callback = function()
+            state.filters = {}
+            self:applySearchFilters(state)
+        end,
+    }
+
+    return items
+end
+
+-- Темы обсуждений из панели страницы (числовые id, мультивыбор без
+-- ограничения сайта): «Все темы» сбрасывает, тап по теме переключает её
+-- (выбранные помечаются ●) — тот же приём, что у жанров каталога.
+function AuthorToday:buildSearchCategoryItems(state)
+    local filters = state.filters
+    local items = {}
+    local function categoryIndex(value)
+        for _index, cat in ipairs(filters.categories or {}) do
+            if cat == value then return _index end
+        end
+        return nil
+    end
+    items[#items + 1] = {
+        text = #(filters.categories or {}) == 0
+            and "●  " .. _("Все темы") or "     " .. _("Все темы"),
+        callback = function()
+            filters.categories = nil
+            self:applySearchFilters(state, 2)
+        end,
+    }
+    local options = state.panel and state.panel.categories or {}
+    if #options == 0 then
+        items[#items + 1] = infoItem(
+            _("Справочник тем не получен — откройте вкладку ещё раз."))
+        return items
+    end
+    for _index, entry in ipairs(options) do
+        local selected = categoryIndex(entry.value) ~= nil
+        items[#items + 1] = {
+            text = (selected and "●  " or "     ") .. entry.title,
+            callback = function()
+                local at = categoryIndex(entry.value)
+                if at then
+                    table.remove(filters.categories, at)
+                    if #filters.categories == 0 then filters.categories = nil end
+                else
+                    filters.categories = filters.categories or {}
+                    filters.categories[#filters.categories + 1] = entry.value
+                end
+                self:applySearchFilters(state, 2) -- из окна тем на список
             end,
         }
     end

@@ -1,0 +1,118 @@
+<!-- Фикстура вкладки «Обсуждения» универсального поиска (патч 0060),
+     синтетическая, разметка — по живой /search?category=posts от
+     2026-12-26: статьи <article id=post_N class="feed-row post"> — запись
+     (/post/{id}) и рецензия (/review/{id}, анонс в div.rich-content
+     fr-view — обратный порядок классов, как на живой странице), панель
+     (kind/tags/categories/sorting — темы числовыми id), пагинация. -->
+<article id=post_1028400 class="feed-row post ">
+    <header>
+        <div class="user-avatar">
+            <a href="/u/cobahwuf/posts">
+                <img class="" src="https://cm.author.today/content/2026/03/16/d56986e2700b4dadabf6b9157cf46644.jpg?width=70&amp;height=70&amp;rmode=crop" />
+            </a>
+        </div>
+
+        <h3 class="post-title">
+            <a href="/post/1028400">А действительно ли несправедлив мир?</a>
+        </h3>
+        <time>
+            <span class="mr">Автор: <a href="/u/cobahwuf/posts">coba</a></span>
+
+                <span class="hint-top-right mr" pubdate data-hint="Опубликовано " data-time="2026-12-26T03:06:39.9320071Z" data-format="calendar"><i class="icon-clock-o"></i> </span>
+        </time>
+    </header>
+        <div class="post-category">
+            <i class="icon-post"></i>
+            <a href="/discussions/blogs/notes">
+                Заметки на полях
+            </a>
+        </div>
+        <div class="rich-content fr-view">Вопрос страшный, кажется — риторический... Многие с пеной у рта будут кричать: "Нет! Ни за что и никогда!"</div>
+        <a href="/post/1028400" class="btn btn-default mt-sm" data-pjax="">Читать дальше →</a>
+    <div class="post-stats clearfix">
+        <span class="rating post-rating">
+                <span class="rating-count hint-top-right" data-vote-id="" data-hint="Рейтинг поста: 👍3 и 👎0">+3</span>
+                        </span>
+        <span data-hint="Количество просмотров" class="hint-top-right"><i class="icon-eye"></i> 6</span>
+            <span data-hint="Количество комментариев" class="hint-top-right">
+                <a href="/post/1028400#comments" data-pjax><i class="icon-comments"></i> 0</a>
+            </span>
+    </div>
+</article>
+
+
+<article id=post_1025471 class="feed-row post ">
+    <header>
+        <div class="user-avatar">
+            <a href="/u/eugene_kapba/reviews">
+                <img class="" src="https://cm.author.today/content/2026/09/03/4ea59ec11f2d433abe79f85d671ed3e4.jpg?width=70&amp;height=70&amp;rmode=crop" />
+            </a>
+        </div>
+
+        <h3 class="post-title">
+            <a href="/review/1025471">Рецензия на роман «Сын пекаря»</a>
+        </h3>
+        <time>
+            <span class="mr">Автор: <a href="/u/eugene_kapba/reviews">Евгений Капба</a></span>
+        </time>
+    </header>
+            <div class="post-category">
+                <i class="icon-feather"></i>
+                <a href="/discussions/reviews" data-pjax>Рецензии</a>
+            </div>
+
+        <div class="rich-content fr-view">Замечательный роман о мальчике, который хочет стать пекарем, а становится мстителем.</div>
+    <div class="post-stats clearfix">
+        <span class="rating post-rating">
+                <span class="rating-count hint-top-right" data-vote-id="" data-hint="Рейтинг поста: 👍7 и 👎0">+7</span>
+                        </span>
+        <span data-hint="Количество просмотров" class="hint-top-right"><i class="icon-eye"></i> 42</span>
+            <span data-hint="Количество комментариев" class="hint-top-right">
+                <a href="/review/1025471#comments" data-pjax><i class="icon-comments"></i> 4</a>
+            </span>
+    </div>
+</article>
+
+<div class="panel">
+    <div class="panel-heading">Параметры поиска</div>
+    <div class="panel-body">
+        <form class="search-form" data-pjax method="get" action="/search">
+            <input id="category" name="category" type="hidden" value="posts" />
+            <input data-bind="value: searchQuery" type="hidden" name="q" />
+            <label class="text-bold">Тип</label>
+            <div class="mb-lg">
+                <select style="width: 100%;" name="kind" class="form-control">
+                        <option selected value="all">Все</option>
+                        <option  value="reviews">Рецензии</option>
+                        <option  value="blogs">Записи в блогах</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label class="text-bold">Тэги</label>
+                <select data-bind="selectedOptions: tags, select2: postTagsSelect2Settings"
+                        style="width: 100%" name="tags" multiple="multiple">
+                </select>
+            </div>
+            <label class="text-bold">Темы</label>
+            <div class="mb-lg sumo-select-full-width sumo-form-control">
+                <select data-bind="sumo-select: {placeholder: 'Все', selectAll: true, forceCustomRendering: true}"
+                        name="categories" multiple="multiple" class="hidden" style="width: 100%">
+                        <option  value="1">Личное</option>
+                        <option  value="6">Самопиар</option>
+                        <option  value="5">Оффтопик</option>
+                        <option  value="9">Заметки на полях</option>
+                        <option  value="3">Отзывы и критика</option>
+                        <option  value="4">Статьи</option>
+                </select>
+            </div>
+            <label class="text-bold ">Сортировка</label>
+            <div class="mb-lg">
+                <select data-bind="valueWithInit: postSortOrder" name="sorting" class="form-control">
+                        <option selected value="recent">По дате публикации</option>
+                        <option  value="popular">По популярности</option>
+                </select>
+            </div>
+        </form>
+    </div>
+</div>
+<div class="pagination-container" data-pjax=""><ul class="pagination"><li class="next skipToNext"><a href="/search?category=posts&amp;page=2" rel="next">вперед &rarr;</a></li></ul></div>
