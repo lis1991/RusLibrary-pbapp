@@ -2974,6 +2974,123 @@ do
     Storage:write("site_search_filters", {})
 end -- do (g7: универсальный поиск)
 
+-- g8) окно «О книге» — редизайн по скетчу 2026-12-26 (образец — страница
+-- книги на сайте): шапка-карточка — обложка ~⅓ ширины (card.big), справа
+-- название / автор / факты одной строкой «статус • обновлено • объём
+-- (зн. и а.л.)»; цикл — ссылка; остальная информация — сплошные абзацы
+-- text_block («как в ворде»), кликабельное — только действия
+do
+local ATWebParse_b = require("ATWebParse")
+local web_page_b = ATWebParse_b.parseWorkPage(plug("work_page.html"))
+check("book: parseWorkPage — название, автор+логин, жанры, статус",
+    web_page_b.title == "Наследники Предтеч"
+        and web_page_b.author == "Дмитрий Рус"
+        and web_page_b.author_login == "dmitry-rus"
+        and tostring(web_page_b.genres)
+            :find("Роман / РеалРПГ, Постапокалипсис", 1, true) ~= nil
+        and web_page_b.status == "в процессе",
+    tostring(web_page_b.title) .. "/" .. tostring(web_page_b.author))
+check("book: parseWorkPage — размер/а.л., цикл с томом, тэги, статистика",
+    web_page_b.size == 165086 and web_page_b.sheets == 4.13
+        and web_page_b.series_id == 12345
+        and web_page_b.series_title == "Наследники Предтеч"
+        and web_page_b.series_number == 1
+        and #web_page_b.tags == 3
+        and web_page_b.views == 95123 and web_page_b.likes == 1010
+        and web_page_b.reviews_count == 2 and web_page_b.collections_count == 15
+        and web_page_b.downloaded == 31091 and web_page_b.published_time ~= nil
+        and #web_page_b.chapters == 3,
+    tostring(web_page_b.size) .. "/" .. tostring(web_page_b.sheets)
+        .. "/" .. tostring(#web_page_b.tags))
+
+-- клиент мокается (details/stats), страница книги — фикстура
+local Client_b = require("AuthorTodayClient")
+local orig_details_b = Client_b.getWorkDetails
+local orig_web_b = Client_b.getWorkWebPage
+local orig_stats_b = Client_b.getWorkStats
+Client_b.getWorkDetails = function(_, work_id)
+    return { ok = true, details = { id = tonumber(work_id),
+        title = "Наследники Предтеч", authorFIO = "Дмитрий Рус",
+        isFinished = false, price = 169, isPurchased = false,
+        lastUpdateTime = "2026-12-19T10:00:00+03:00",
+        commentCount = 8, textLength = 165086 } }
+end
+Client_b.getWorkWebPage = function()
+    return { ok = true, web = web_page_b }
+end
+Client_b.getWorkStats = function()
+    return { ok = true, stats = { library_count = 4021,
+        reading_count = 967, saved_count = 1303, finished_count = 218 } }
+end
+local lib_work_b = { id = "110003", title = "Наследники Предтеч",
+    authorFIO = "Дмитрий Рус",
+    coverUrl = "https://cm.author.today/texts/110003.jpeg",
+    inLibraryState = "reading", lastChapterProgress = 42 }
+local ok_b = pcall(function() plugin25:openBookInfoPage(lib_work_b) end)
+local top_b = plugin25._menu_stack
+    and plugin25._menu_stack[#plugin25._menu_stack]
+local b_items = top_b and top_b.build() or {}
+check("book: окно открыто — шапка-карточка «большая», без слотов, с обложкой",
+    ok_b and tostring(top_b.title) == "О книге — Наследники Предтеч"
+        and b_items[1].card ~= nil and b_items[1].card.big == true
+        and b_items[1].card.no_slots == true
+        and tostring(b_items[1].card.cover_url)
+            :find("cm.author.today", 1, true) ~= nil
+        and b_items[1].callback == nil,
+    tostring(top_b and top_b.title) .. "/items=" .. tostring(#b_items))
+check("book: шапка — название, автор, факты одной строкой (статус|обновлено|объём)",
+    tostring(b_items[1].text) == "Наследники Предтеч"
+        and tostring(b_items[1].card.author) == "Дмитрий Рус"
+        and tostring(b_items[1].card.badges):find("онгоинг", 1, true) ~= nil
+        and tostring(b_items[1].card.badges):find("обновлено:", 1, true) ~= nil
+        and tostring(b_items[1].card.badges)
+            :find("165,09к зн. (4,13 а.л.)", 1, true) ~= nil,
+    tostring(b_items[1].card.badges))
+check("book: цикл — ссылка под шапкой (том со страницы сайта)",
+    tostring(b_items[2].text) == "Цикл: Наследники Предтеч (том 1)"
+        and type(b_items[2].callback) == "function",
+    tostring(b_items[2].text))
+
+local function b_text_block(substr)
+    for _, it in ipairs(b_items) do
+        if type(it.text_block) == "string"
+                and it.text_block:find(substr, 1, true) ~= nil then
+            return true
+        end
+    end
+    return false
+end
+check("book: «как в ворде» — жанры, тэги, факты и читатели абзацами text_block",
+    b_text_block("Жанры: Роман / РеалРПГ, Постапокалипсис, Городское фэнтези")
+        and b_text_block("Тэги: боевая фантастика")
+        and b_text_block("Прогресс на сервере: 42%")
+        and b_text_block("Нравится: 1010")
+        and b_text_block("Просмотры: 95123")
+        and b_text_block("Опубликовано:")
+        and b_text_block("Читатели: в библиотеках: 4021 · читают: 967"),
+    "text_blocks")
+check("book: аннотация и примечания — сплошным текстом, без «(показать)»",
+    b_text_block("Врачи сказали")
+        and b_text_block("Первый цикл о Никите Соболеве")
+        and not b_text_block("Аннотация (показать)"),
+    "annotation")
+local b_actions = {}
+for _, it in ipairs(b_items) do
+    if type(it.text) == "string" and type(it.callback) == "function" then
+        b_actions[#b_actions + 1] = tostring(it.text)
+    end
+end
+check("book: кликабельное — цикл, покупка и оглавление первыми действиями",
+    b_actions[1] ~= nil and b_actions[1]:find("Цикл: Наследники Предтеч", 1, true) ~= nil
+        and b_actions[2] ~= nil and b_actions[2]:find("Купить книгу", 1, true) ~= nil
+        and b_actions[3] ~= nil and b_actions[3]:find("Оглавление (3)", 1, true) ~= nil,
+    table.concat(b_actions, " | "))
+plugin25:closeMenu()
+Client_b.getWorkDetails = orig_details_b
+Client_b.getWorkWebPage = orig_web_b
+Client_b.getWorkStats = orig_stats_b
+end -- do (g8: окно «О книге»)
+
 -- h) платные книги: качаются только доступные главы (по требованию
 -- пользователя) — бесплатные первые N; закрытые из манифеста не дёргаются
 local paid_chapters = { { id = 1 }, { id = 2 }, { id = 3 }, { id = 4 } }

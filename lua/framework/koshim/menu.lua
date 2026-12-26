@@ -266,8 +266,12 @@ local function paint_card(item, b, line_h, gen)
     local card = item.card or {}
     host.fill_area(0, b.y0, w, card_h, ui.PAPER)
     local cover_h = card_h - 8
-    local cover_w = math.min(math.floor(cover_h * 0.6),
-                             math.floor(w / 4) - 2 * ui.MARGIN)
+    -- card.big — обложка в треть ширины (шапка «О книге»); обычные карточки
+    -- — компактный слот как раньше (0.6 высоты, не шире четверти экрана)
+    local cover_w = card.big
+        and math.max(60, math.floor(w / 3) - ui.MARGIN)
+        or math.min(math.floor(cover_h * 0.6),
+                    math.floor(w / 4) - 2 * ui.MARGIN)
     -- источник обложки есть — рисуем слот (обложку или инициал, пока байты
     -- не доехали); источника нет — простой вид, текст от левого поля
     local has_cover = card.cover_id ~= nil or card.cover_url ~= nil
@@ -309,11 +313,14 @@ local function paint_card(item, b, line_h, gen)
         ly = ly + line_h + 1
     end
     -- нижняя строка (п.11): слоты фиксированной ширины — колонки ровные
-    -- на всех карточках страницы; пустой слот — светлая плашка-плейсхолдер
+    -- на всех карточках страницы; пустой слот — светлая плашка-плейсхолдер.
+    -- card.no_slots (шапка «О книге») — строка библиотечных слотов/даты не
+    -- рисуется вовсе: это не элемент списка, нижние индикаторы не к чему.
     local slot = line_h
     local function placeholder(x)
         host.fill_area(x, bottom_y + line_h - 10, 9, 9, ui.LIGHT)
     end
+    if not card.no_slots then
     local mx = tx
     if card.downloaded then
         host.draw_text(mx, bottom_y, slot, line_h, "↓",
@@ -347,6 +354,7 @@ local function paint_card(item, b, line_h, gen)
             tostring(card.size_label),
             ui.ALIGN_LEFT + ui.VALIGN_BOTTOM, ui.DARK)
     end
+    end -- card.no_slots
     -- полоса прогресса чтения — 5 px, поднята на 4-5 px над кромкой (п.10)
     if card.progress then
         local pct = tonumber(card.progress) or 0
@@ -398,7 +406,16 @@ function Menu:layout()
             end
             h = th + 8 -- отбивка до следующего пункта
         elseif is_card(item) then
-            h = card_h
+            -- «большая» карточка (card.big — шапка окна «О книге»): высота
+            -- по пропорции книжной обложки (0.6), чтобы обложка шириной в
+            -- треть экрана не сплющилась в четверть body; обычные карточки
+            -- списков — как раньше, четверть body (скетч: 4 книги на экран)
+            if item.card.big then
+                local big_w = math.max(60, math.floor(ui.W() / 3) - ui.MARGIN)
+                h = math.ceil(big_w / 0.6) + 8
+            else
+                h = card_h
+            end
         elseif is_book(item) then
             h = (#lines + 1) * line_h + 6 -- книга: строки + отбивка
         else

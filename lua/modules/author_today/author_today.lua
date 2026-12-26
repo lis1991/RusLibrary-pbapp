@@ -2318,33 +2318,6 @@ local function sizeLabel(size, sheets)
     return chars
 end
 
--- Разбивает сводку на несколько строк меню (один факт — одна строка).
--- KOReader обрезает длинную строку пункта меню (высота пункта ограничена),
--- поэтому объединённая через «•» строка «не влезает»: разбиваем на отдельные
--- короткие пункты того же меню — без подменю и без потери информации.
-local function pushInfoRows(items, ...)
-    for index = 1, select("#", ...) do
-        local part = select(index, ...)
-        if part and part ~= "" then items[#items + 1] = infoItem(tostring(part)) end
-    end
-end
-
--- Теги в несколько строк: по три тега на строку, первая строка с префиксом.
-local function pushTagRows(items, tags)
-    if type(tags) ~= "table" or #tags == 0 then return end
-    local chunk, first = {}, true
-    for index, tag in ipairs(tags) do
-        chunk[#chunk + 1] = tostring(tag)
-        if #chunk == 3 or index == #tags then
-            items[#items + 1] = infoItem(first
-                and _("Теги: ") .. table.concat(chunk, ", ")
-                or table.concat(chunk, ", "))
-            first = false
-            chunk = {}
-        end
-    end
-end
-
 -- Доступ из данных API: isPurchased/price (₽ на устройствах может не
 -- отобразиться шрифтом — пишем «руб.»).
 local function accessLabelOfDetails(d)
@@ -3948,7 +3921,14 @@ function AuthorToday:openBookInfoPage(lib_work)
             or lib_work.title or work_id
         self:openSubmenu(T(_("О книге — %1"), title), function()
             return self:buildBookInfoItems(info)
-        end)
+        end, {
+            -- шапка окна — карточка с обложкой: байты докачиваются в пул
+            -- страницы тем же механизмом, что у списков в виде «карточки»
+            card_page_pool = {},
+            card_page_fetch = function(card)
+                return ATCovers.fetch_card(card)
+            end,
+        })
     end)
 end
 
@@ -3964,113 +3944,60 @@ local function joinedInfo(...)
     return #values > 0 and table.concat(values, " • ") or nil
 end
 
+--[[ Окно «О книге» — редизайн по скетчу пользователя (2026-12-26, образец
+— страница книги на сайте): в левом верхнем углу обложка примерно в треть
+экрана (card.big — рисует koshim/menu.lua), справа от неё сверху вниз —
+название, автор, одна строка фактов «завершение | дата обновления | объём
+(зн. и а.л.)»; цикл — отдельной ссылкой под шапкой. Ниже — вся та же
+полная информация, но «как в ворде»: сплошные абзацы { text_block }
+(переносятся и тапы глотают — окно не закрывается по случайному тапу на
+факт, см. контракт koshim/menu.lua), вместо прежних строк-фактов по
+одной на пункт. Кликабельное — только действия: цикл, покупка,
+оглавление, действия книги. ]]
 function AuthorToday:buildBookInfoItems(info)
     local d, web, st = info.details, info.web, info.stats
     local items = {}
+    local view = info.view
+    local manifest = Storage:getWork(info.work_id)
 
-    -- форма / статус / доступ: один факт — одна строка (длинные объединённые
-    -- строки обрезаются KOReader'ом — по требованию пользователя разбиваем,
-    -- не урезая информацию и не создавая подменю)
-    local form = d and d.workForm and workFormLabel(d.workForm) or nil
+    -- --- Шапка: обложка ~⅓ ширины + название / автор / факты одной строкой
+    local title = (d and d.title) or (web and web.title)
+        or (info.lib_work and info.lib_work.title) or info.work_id
+    local size = d and tonumber(d.textLength) or (web and web.size)
+    local updated = d and (d.lastUpdateTime or d.lastModificationTime) or nil
     local status_line
     if d and d.isFinished ~= nil then
         status_line = d.isFinished and _("завершена") or _("онгоинг")
     elseif web and web.status then
         status_line = web.status
     end
-    pushInfoRows(items,
-        form and T(_("Форма: %1"), form) or (web and web.genres and T(_("Форма/жанры: %1"), web.genres)),
-        status_line and T(_("Статус: %1"), status_line),
-        accessLabelOfDetails(d) or (web and web.access and T(_("Доступ: %1"), web.access))
-    )
-    -- платная некупленная книга: покупка прямо со страницы «О книге»
-    -- (даже если книга ещё не скачана и манифеста с is_paid нет)
-    if d and tonumber(d.price) and tonumber(d.price) > 0 and d.isPurchased ~= true then
-        items[#items + 1] = {
-            text = T(_("Купить книгу (%1 руб.)"), tostring(tonumber(d.price))),
-            callback = function()
-                self:openBuyWorkMenu(info.lib_work or { id = info.work_id, title = d.title })
-            end,
-        }
-    end
-    if #items == 0 then
-        items[#items + 1] = infoItem(_("Данные книги появятся после обновления."))
-    end
+    local author = (web and web.author and web.author ~= "" and web.author)
+        or (view and view.authorFIO and view.authorFIO ~= "" and view.authorFIO)
+        or _("автор не указан")
+    items[#items + 1] = {
+        text = title,
+        card = {
+            big = true, -- обложка в треть ширины, высота по пропорции 0.6
+            no_slots = true, -- без библиотечных слотов/даты внизу карточки
+            cover_id = info.work_id,
+            cover_url = (view and view.coverUrl and view.coverUrl ~= "")
+                and view.coverUrl
+                or (manifest and manifest.cover_url) or nil,
+            cover_path = manifest
+                and Storage:getWorkCacheDir(info.work_id) .. "/cover.img"
+                or nil,
+            author = author,
+            badges = joinedInfo(
+                status_line,
+                updated and T(_("обновлено: %1"),
+                    shortDate(updated) or tostring(updated)),
+                size and sizeLabel(size, web and web.sheets)
+            ),
+        },
+        -- без callback: тап по шапке глотается, окно не закрывается
+    }
 
-    -- даты: публикация, завершение, обновление (тоже по строке на факт)
-    local published = web and web.published_time
-    local finish = d and d.finishTime or (web and web.finish_time)
-    local updated = (d and (d.lastUpdateTime or d.lastModificationTime)) or nil
-    pushInfoRows(items,
-        published and T(_("Опубликовано: %1"), formatIsoDate(published) or published),
-        (d and d.isFinished == false) and _("дата завершения: — (книга не завершена)")
-            or (finish and T(_("Весь текст опубликован: %1"), formatIsoDate(finish) or finish)),
-        updated and T(_("Обновлено: %1"), formatIsoDate(updated) or updated)
-    )
-
-    -- чтение в библиотеке: когда добавлена, когда читали, прогресс с сервера
-    -- (то, что раньше было в сводке меню книги; источник — кеш библиотеки);
-    -- раньше это была одна строка — не влезала, теперь по строке на факт
-    local view = info.view
-    pushInfoRows(items,
-        view.addedToLibraryTime and T(_("В библиотеке с %1"),
-            formatIsoDate(view.addedToLibraryTime) or view.addedToLibraryTime),
-        view.lastReadTime and T(_("Последнее чтение: %1"),
-            formatIsoDate(view.lastReadTime) or view.lastReadTime),
-        tonumber(view.lastChapterProgress) and view.lastChapterProgress > 0
-            and T(_("Прогресс на сервере: %1%"), math.floor(view.lastChapterProgress))
-    )
-
-    -- размер: два формата — количество знаков (человеко-читаемое) и а.л.
-    local size = d and tonumber(d.textLength) or (web and web.size)
-    if size then
-        local size_label = T(_("Размер: %1"), formatCharCount(size) or tostring(size))
-        local sheets = authorSheets(size)
-        if sheets then size_label = size_label .. T(_(" (%1 а.л.)"), sheets) end
-        items[#items + 1] = infoItem(size_label)
-    end
-
-    -- теги: в несколько строк (по три тега), без урезания
-    local tags = (d and d.tags and #d.tags > 0 and d.tags)
-        or (web and web.tags and #web.tags > 0 and web.tags)
-    if tags then pushTagRows(items, tags) end
-
-    -- лайки/комментарии/награды/рецензии/подборки/просмотры — по строке на факт
-    local likes = d and tonumber(d.likeCount) or (web and web.likes)
-    local comments = d and tonumber(d.commentCount)
-    local rewards = d and tonumber(d.rewardCount)
-    local reviews = d and tonumber(d.reviewCount) or (web and web.reviews_count)
-    local in_collections = d and tonumber(d.collectionCount) or (web and web.collections_count)
-    local views = web and web.views
-    pushInfoRows(items,
-        likes and T(_("Нравится: %1"), likes),
-        comments and T(_("Комментарии: %1"), comments),
-        rewards and rewards > 0 and T(_("Награды: %1"), rewards),
-        reviews and T(_("Рецензии: %1"), reviews),
-        in_collections and T(_("В подборках: %1"), in_collections),
-        views and T(_("Просмотры: %1"), views)
-    )
-
-    -- статистика чтения (вкладка «Статистика» страницы книги): «Добавили
-    -- в библиотеку», «Читаю / слушаю», «Отложено на потом», «Прочитано»,
-    -- «Скачали» (только страница книги). Тоже по строке на факт.
-    local stat_rows = {}
-    if st then
-        if st.library_count then stat_rows[#stat_rows + 1] = T(_("в библиотеках: %1"), st.library_count) end
-        if st.reading_count then stat_rows[#stat_rows + 1] = T(_("читают: %1"), st.reading_count) end
-        if st.saved_count then stat_rows[#stat_rows + 1] = T(_("отложено: %1"), st.saved_count) end
-        if st.finished_count then stat_rows[#stat_rows + 1] = T(_("прочитано: %1"), st.finished_count) end
-    end
-    if web and web.downloaded then stat_rows[#stat_rows + 1] = T(_("скачали: %1"), web.downloaded) end
-    if #stat_rows > 0 then
-        for index, row in ipairs(stat_rows) do
-            items[#items + 1] = infoItem(index == 1 and T(_("Статистика чтения — %1"), row) or row)
-        end
-    else
-        items[#items + 1] = infoItem(_("Статистика чтения недоступна (сайт не отдал данные)."))
-    end
-
-    -- цикл
+    -- --- Цикл — ссылка (под шапкой, как на сайте)
     local series_id = d and d.seriesId or (web and web.series_id)
     local series_title = (d and d.seriesTitle) or (web and web.series_title)
     if series_id then
@@ -4088,41 +4015,124 @@ function AuthorToday:buildBookInfoItems(info)
         }
     end
 
-    -- аннотация и примечания автора (полный текст отдельным окном)
-    local annotation = (d and ATWebParse.htmlToText(d.annotation))
+    -- --- Жанры (строка сайта «Форма / жанры») — абзац
+    local form = d and d.workForm and workFormLabel(d.workForm) or nil
+    if web and web.genres and web.genres ~= "" then
+        items[#items + 1] = { text_block = T(_("Жанры: %1"), web.genres) }
+    elseif form then
+        items[#items + 1] = { text_block = T(_("Форма: %1"), form) }
+    end
+
+    -- --- Тэги — одним абзацем (text_block переносится, урезания нет)
+    local tags = (d and d.tags and #d.tags > 0 and d.tags)
+        or (web and web.tags and #web.tags > 0 and web.tags)
+    if tags then
+        local names = {}
+        for _index, tag in ipairs(tags) do
+            names[#names + 1] = tostring(tag)
+        end
+        items[#items + 1] = { text_block = T(_("Тэги: %1"),
+            table.concat(names, ", ")) }
+    end
+
+    -- --- Остальные данные одним абзацем (« • » между фактами): доступ,
+    -- даты публикации/завершения, библиотека (когда добавлена, читали,
+    -- прогресс), реакции (нравится/комментарии/награды/рецензии/подборки/
+    -- просмотры). Завершение/обновление/объём уже в шапке — не дублируем.
+    local published = web and web.published_time
+    local finish = d and d.finishTime or (web and web.finish_time)
+    local likes = d and tonumber(d.likeCount) or (web and web.likes)
+    local comments = d and tonumber(d.commentCount)
+    local rewards = d and tonumber(d.rewardCount)
+    local reviews = d and tonumber(d.reviewCount) or (web and web.reviews_count)
+    local in_collections = d and tonumber(d.collectionCount)
+        or (web and web.collections_count)
+    local views = web and web.views
+    local facts_paragraph = joinedInfo(
+        accessLabelOfDetails(d) or (web and web.access
+            and T(_("Доступ: %1"), web.access)),
+        published and T(_("Опубликовано: %1"),
+            formatIsoDate(published) or published),
+        (d and d.isFinished == false)
+            and _("дата завершения: — (книга не завершена)")
+            or (finish and T(_("Весь текст опубликован: %1"),
+                formatIsoDate(finish) or finish)),
+        view.addedToLibraryTime and T(_("В библиотеке с %1"),
+            formatIsoDate(view.addedToLibraryTime) or view.addedToLibraryTime),
+        view.lastReadTime and T(_("Последнее чтение: %1"),
+            formatIsoDate(view.lastReadTime) or view.lastReadTime),
+        tonumber(view.lastChapterProgress) and view.lastChapterProgress > 0
+            and T(_("Прогресс на сервере: %1%"),
+                math.floor(view.lastChapterProgress)),
+        likes and T(_("Нравится: %1"), likes),
+        comments and T(_("Комментарии: %1"), comments),
+        rewards and rewards > 0 and T(_("Награды: %1"), rewards),
+        reviews and T(_("Рецензии: %1"), reviews),
+        in_collections and T(_("В подборках: %1"), in_collections),
+        views and T(_("Просмотры: %1"), views)
+    )
+    if facts_paragraph then
+        items[#items + 1] = { text_block = facts_paragraph }
+    end
+
+    -- --- Статистика чтения (вкладка «Статистика» сайта + «Скачали») — абзац
+    local stat_rows = {}
+    if st then
+        if st.library_count then stat_rows[#stat_rows + 1] = T(_("в библиотеках: %1"), st.library_count) end
+        if st.reading_count then stat_rows[#stat_rows + 1] = T(_("читают: %1"), st.reading_count) end
+        if st.saved_count then stat_rows[#stat_rows + 1] = T(_("отложено: %1"), st.saved_count) end
+        if st.finished_count then stat_rows[#stat_rows + 1] = T(_("прочитано: %1"), st.finished_count) end
+    end
+    if web and web.downloaded then stat_rows[#stat_rows + 1] = T(_("скачали: %1"), web.downloaded) end
+    if #stat_rows > 0 then
+        items[#items + 1] = { text_block = T(_("Читатели: %1"),
+            table.concat(stat_rows, " · ")) }
+    end
+
+    -- --- Аннотация и примечания автора — сплошным текстом («как в ворде»),
+    -- без прежних окон «(показать)»: text_block переносится и листается
+    -- страницами меню
+    local annotation = (d and d.annotation
+            and ATWebParse.htmlToText(d.annotation))
         or (web and web.annotation)
     if annotation and annotation ~= "" then
-        items[#items + 1] = {
-            text = _("Аннотация (показать)"),
-            callback = function()
-                showTextInfo(annotation)
-            end,
-        }
+        items[#items + 1] = { text_block = _("Аннотация") }
+        items[#items + 1] = { text_block = annotation }
     end
-    local notes = (d and ATWebParse.htmlToText(d.authorNotes))
+    local notes = (d and d.authorNotes
+            and ATWebParse.htmlToText(d.authorNotes))
         or (web and web.author_notes)
     if notes and notes ~= "" then
+        items[#items + 1] = { text_block = _("Примечания автора") }
+        items[#items + 1] = { text_block = notes }
+    end
+
+    -- --- Платная некупленная книга: покупка прямо со страницы «О книге»
+    -- (даже если книга ещё не скачана и манифеста с is_paid нет)
+    if d and tonumber(d.price) and tonumber(d.price) > 0
+            and d.isPurchased ~= true then
         items[#items + 1] = {
-            text = _("Примечания автора (показать)"),
+            text = T(_("Купить книгу (%1 руб.)"), tostring(tonumber(d.price))),
             callback = function()
-                showTextInfo(notes)
+                self:openBuyWorkMenu(info.lib_work
+                    or { id = info.work_id, title = d.title })
             end,
         }
     end
 
-    -- оглавление: независимо от того, скачана книга или нет (details API →
-    -- страница книги → манифест скачанной книги)
+    -- --- Оглавление: независимо от того, скачана книга или нет (details
+    -- API → страница книги → манифест скачанной книги)
     local chapters = (d and d.chapters)
         or (web and web.chapters)
         or nil
-    local manifest = Storage:getWork(info.work_id)
     local chapter_count = chapters and #chapters
         or (manifest and manifest.chapters and #manifest.chapters)
     if chapter_count and chapter_count > 0 then
         items[#items + 1] = {
             text = T(_("Оглавление (%1)"), chapter_count),
             callback = function()
-                self:openSubmenu(T(_("Оглавление — %1"), info.lib_work.title or info.work_id),
+                self:openSubmenu(T(_("Оглавление — %1"),
+                        info.lib_work.title or info.work_id),
                     function()
                         return self:buildBookTOCItems(info)
                     end)
@@ -4130,7 +4140,7 @@ function AuthorToday:buildBookInfoItems(info)
         }
     end
 
-    -- возврат онгоинга в «Читаю» + общие действия книги
+    -- --- Возврат онгоинга в «Читаю» + общие действия книги
     local repair = self:ongoingRepairItem(info.view)
     if repair then items[#items + 1] = repair end
     for _, action in ipairs(self:buildWorkActionItems(info.lib_work)) do
