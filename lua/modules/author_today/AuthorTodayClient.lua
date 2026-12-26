@@ -1819,13 +1819,48 @@ end
 общедоступна — работает и без входа (проверено на живом сайте 2026-12-22),
 куки прикладываются штатно, если есть. Разбор — parseSearchWorksPage.
 ]]
-function AuthorTodayClient:getSiteSearchPage(query, page)
-    local url = string.format("%s/search?category=works&q=%s", self.WEB,
-        urlEncode(query))
+--[[
+Поиск, скрещённый с каталогом (патч 0014): страница /search?category=works
+— пустой q отдаёт весь каталог (сотни страниц, сортировка popular),
+панель «Параметры поиска» фильтрует запросом GET-параметрами. filters =
+{ field=, format=, forms={"novel",…}, genres={"fantasy",…}, finished=true,
+sorting="popular|recent|trending" } (слаги — из parseSearchFilters той же
+страницы; жанров не более 3 — ограничение сайта). Дефолты (field=any,
+format=any, sorting=popular, пустые жанры/формы, finished=false) в URL не
+попадают — как «Очистить» на сайте. Живой проверкой 2026-12-26: выбор
+жанра/сортировки отражается в select-панели и меняет выдачу, два жанра
+принимаются, пагинация page=N с rel="next". Возврат { ok, search, filters
+} — filters (ATWebParse.parseSearchFilters) — справочники панели той же
+страницы (жанры и прочие select-ы), идут вместе с каждой выдачей.
+]]
+function AuthorTodayClient:getSiteSearchPage(query, page, filters)
+    local url = string.format("%s/search?category=works", self.WEB)
+    query = ATUtils.trim(query or "")
+    if query ~= "" then url = url .. "&q=" .. urlEncode(query) end
+    if type(filters) == "table" then
+        if filters.field and filters.field ~= "any" then
+            url = url .. "&field=" .. urlEncode(filters.field)
+        end
+        if filters.format and filters.format ~= "any" then
+            url = url .. "&format=" .. urlEncode(filters.format)
+        end
+        for _index, form in ipairs(filters.forms or {}) do
+            url = url .. "&forms=" .. urlEncode(form)
+        end
+        for _index, genre in ipairs(filters.genres or {}) do
+            url = url .. "&genre=" .. urlEncode(genre)
+        end
+        if filters.finished then url = url .. "&finished=true" end
+        if filters.sorting and filters.sorting ~= "popular" then
+            url = url .. "&sorting=" .. urlEncode(filters.sorting)
+        end
+    end
     if page and page > 1 then url = url .. "&page=" .. tostring(page) end
     local result = self:_fetchSitePage(url)
     if not result.ok then return result end
-    return { ok = true, search = ATWebParse.parseSearchWorksPage(result.html) }
+    return { ok = true,
+        search = ATWebParse.parseSearchWorksPage(result.html),
+        filters = ATWebParse.parseSearchFilters(result.html) }
 end
 
 --[[

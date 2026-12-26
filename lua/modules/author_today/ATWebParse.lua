@@ -851,6 +851,63 @@ function ATWebParse.parseShowcase(html)
 end
 
 --[[
+Панель «Параметры поиска» страницы /search (патч 0014 — поиск, скрещённый
+с каталогом). Один GET-запрос получает и выдачу, и справочники фильтров:
+  genres   — каталог жанров сайта (name="genre"): слаги, иерархия
+             (text-bold — родительская группа, select-child-item — поджанр),
+             до 3 жанров на запрос; каталог меняется редко, но не
+             фиксируется — берётся с каждой страницы поиска;
+  forms    — форма произведения (novel/tale/story/story-book/poetry/
+             translation);
+  fields   — поле поиска (any/author/original-author/translator/reciter);
+  formats  — формат (any/ebook/audiobook);
+  sorting  — сортировка сайта (popular/recent/trending).
+Разбор: { genres = { {slug, title, is_parent} }, forms/fields/formats/
+sorting = { {value, title} } }. Внутри option бывают noindex-комменты
+(<!--noindex-->Фэнтези<!--/noindex-->) — toText их снимает.
+]]
+
+-- Опции select с данным name= в порядке страницы:
+-- { value, title, raw } — raw нужен разборам с доп. атрибутами (класс
+-- родительского жанра у name="genre").
+local function selectOptions(html, name)
+    local options = {}
+    local start_pos = html:find('name="' .. name .. '"', 1, true)
+    if not start_pos then return options end
+    local chunk = html:sub(start_pos,
+        html:find("</select>", start_pos, true) or #html)
+    for opt in chunk:gmatch("<option[^>]*>[%s%S]-</option>") do
+        local value = opt:match('value="([^"]*)"')
+        local title = ATUtils.trim(toText(opt))
+        if value and value ~= "" and title ~= "" then
+            options[#options + 1] =
+                { value = value, title = title, raw = opt }
+        end
+    end
+    return options
+end
+
+function ATWebParse.parseSearchFilters(html)
+    local result = { genres = {}, forms = {}, fields = {},
+        formats = {}, sorting = {} }
+    if type(html) ~= "string" or html == "" or ATWebParse.isChallengePage(html) then
+        return result
+    end
+    for _index, opt in ipairs(selectOptions(html, "genre")) do
+        result.genres[#result.genres + 1] = {
+            slug = opt.value,
+            title = opt.title,
+            is_parent = opt.raw:find('class="text%-bold"', 1, false) ~= nil,
+        }
+    end
+    result.forms = selectOptions(html, "forms")
+    result.fields = selectOptions(html, "field")
+    result.formats = selectOptions(html, "format")
+    result.sorting = selectOptions(html, "sorting")
+    return result
+end
+
+--[[
 Страница циклов автора /u/{login}/series:
   { series = { { id, title, status, description } } }
 ]]

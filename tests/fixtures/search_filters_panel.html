@@ -1,0 +1,90 @@
+<!-- Фикстура панели «Параметры поиска» /search (патч 0014): синтетическая,
+     разметка — по живой странице от 2026-12-26. Жанры — подмножество
+     каталога (родители text-bold, поджанры select-child-item, noindex
+     внутри option), плюс справочники forms/field/format/sorting и чекбокс
+     finished. Конкатенируется с search_works_page.html в моке: парсер
+     списка игнорирует панель, парсер фильтров игнорирует список. -->
+<div class="panel">
+    <div class="panel-heading">Параметры поиска</div>
+    <div class="panel-body">
+        <form class="search-form" data-pjax method="get" action="/search">
+            <input id="category" name="category" type="hidden" value="works" />
+            <input data-bind="value: searchQuery" type="hidden" name="q" />
+            <div class="form-group">
+                <label class="text-bold">Тэги</label>
+                <select data-bind="selectedOptions: tags, select2: workTagsSelect2Settings"
+                        style="width: 100%" name="tags" multiple="multiple">
+                </select>
+            </div>
+            <label class="text-bold">Поле поиска</label>
+            <div class="mb-lg sumo-select-full-width">
+                <select class="form-control main-filter" name="field">
+                        <option selected value="any">По всем полям</option>
+                        <option  value="author">Автор</option>
+                        <option  value="original-author">Автор оригинала</option>
+                        <option  value="translator">Переводчик</option>
+                        <option  value="reciter">Чтец</option>
+                </select>
+            </div>
+            <label class="text-bold">Формат произведения</label>
+            <div class="mb-lg sumo-select-full-width">
+                <select class="form-control main-filter" name="format">
+                        <option selected value="any">Электронная и аудио</option>
+                        <option  value="ebook">Электронная книга</option>
+                        <option  value="audiobook">Аудиокнига</option>
+                </select>
+            </div>
+            <label class="text-bold">Форма произведения</label>
+            <div class="mb-lg sumo-select-full-width sumo-form-control">
+                <select data-bind="sumo-select: {placeholder: 'Все', selectAll: true, forceCustomRendering: true}"
+                        name="forms" multiple="multiple" class="hidden" style="width: 100%">
+                        <option  value="novel">Роман</option>
+                        <option  value="tale">Повесть</option>
+                        <option  value="story">Рассказ</option>
+                        <option  value="story-book">Сборник рассказов</option>
+                        <option  value="poetry">Сборник поэзии</option>
+                        <option  value="translation">Перевод</option>
+                </select>
+            </div>
+            <label class="text-bold">Жанр</label>
+            <div class="mb-lg">
+                <div class="sumo-select-full-width sumo-form-control">
+                    <select data-bind="sumo-select: {max: 3, clearAlltext: 'Очистить всё', csvDispCount: 3, placeholder: 'Любой', selectAll: false,forceCustomRendering: true, clearAll:true}"
+                            multiple="multiple" class="form-control main-filter" name="genre">
+                                <option  value="action" class="text-bold">Боевик</option>
+                                <option  value="detective" class="text-bold">Детектив</option>
+                                <option  value="historical-mystery" class="select-child-item">Исторический детектив</option>
+                                <option  value="fantasy" class="text-bold"><!--noindex-->Фэнтези<!--/noindex--></option>
+                                <option  value="dark-fantasy" class="select-child-item"><!--noindex-->Темное фэнтези<!--/noindex--></option>
+                                <option  value="humor" class="text-bold">Юмор</option>
+                    </select>
+                </div>
+            </div>
+            <div class="checkbox c-checkbox mb-lg">
+                <label>
+                        <input  name="finished" type="checkbox" value="true">
+                    <span class="icon-check-bold"></span>
+                    Только завершенные произведения
+                </label>
+            </div>
+            <label class="text-bold ">Сортировка</label>
+            <div class="mb-lg">
+                <select name="sorting" class="form-control">
+                        <option selected value="popular">По популярности</option>
+                        <option  value="recent">По дате обновления</option>
+                        <option  value="trending">Набирающие популярность</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <div class="row">
+                    <div class="col-xs-6">
+                        <button data-bind="btn: isLoading" class="btn btn-primary btn-block">Найти</button>
+                    </div>
+                    <div class="col-xs-6 text-center pt-sm">
+                        <a href="/search?category=works" data-pjax>Очистить</a>
+                    </div>
+                </div>
+            </div>
+        </form>
+    </div>
+</div>

@@ -173,13 +173,16 @@ local mock_routes = {
               '[{"id":22,"workId":123,"title":"гл 22","sortOrder":1,' ..
               '"textLength":100,"isAvailable":true}]'
       end },
-    -- поиск по сайту: страница 1 — фикстура с rel=next, страница 2 — без
-    -- (пагинация сайта закончилась); запросы уходят в requests_seen —
-    -- по ним проверяется %-кодирование кириллицы и пробела в q=
+    -- поиск/каталог (патч 0014): страница 1 — фикстура списка + панель
+    -- «Параметры поиска» (парсер списка игнорирует панель, парсер
+    -- фильтров — список); страница 2 — без rel=next (пагинация сайта
+    -- закончилась); запросы уходят в requests_seen — по ним проверяется
+    -- %-кодирование кириллицы/пробела в q= и параметры фильтров
     { pattern = "author%.today/search%?category=works",
       response = function(url)
           requests_seen[#requests_seen + 1] = { url = url, method = "GET" }
           local html = plug("search_works_page.html")
+              .. plug("search_filters_panel.html")
           if url:find("&page=", 1, true) then
               html = html:gsub(' rel="next"', "")
           end
@@ -2169,24 +2172,29 @@ check("search: страница 2 без rel=next — next_page nil",
 -- пункт главного меню
 local has_search28 = false
 for _, it in ipairs(plugin25:buildMainMenuItems()) do
-    if it.text == "Поиск по сайту" then has_search28 = true end
+    if it.text == "Поиск и каталог" then has_search28 = true end
 end
-check("search: пункт «Поиск по сайту» в главном меню", has_search28)
+check("search: пункт «Поиск и каталог» в главном меню", has_search28)
 
 -- окно результатов: та же универсальная раскладка, что у всех списков
--- (тулбар: вид + сортировка), карточки с бейджами, «Загрузить ещё»
+-- (тулбар: вид + «Фильтры» в центре — сайтская сортировка теперь параметр
+-- sorting, локальной «Сортировки» нет), карточки с бейджами,
+-- «Загрузить ещё»; фильтров нет — строки «Фильтры: …» не появляется
 Storage:write("row_list_view", "cards")
+Storage:write("site_catalog_filters", {})
 local ok28, err28 = pcall(function() plugin25:openSiteSearch("ведьмак тест") end)
 local top28 = plugin25._menu_stack and plugin25._menu_stack[#plugin25._menu_stack]
 local items28 = top28 and top28.build() or {}
-check("search: openSiteSearch — окно «Поиск — …», тулбар вид+сортировка, 10+1 пунктов",
+check("search: openSiteSearch — окно «Поиск — …», тулбар вид+фильтры, 10+1 пунктов",
     ok28 and #plugin25._menu_stack > 0
         and tostring(top28.title):find("Поиск — «ведьмак тест»", 1, true) ~= nil
         and top28.toggle ~= nil and top28.sort ~= nil
+        and top28.sort.text == "Фильтры"
         and #items28 == 11
         and tostring(items28[11].text):find("Загрузить ещё", 1, true) ~= nil,
     tostring(err28) .. "/" .. tostring(top28 and top28.title)
-        .. "/items=" .. tostring(#items28))
+        .. "/items=" .. tostring(#items28)
+        .. "/" .. tostring(top28 and top28.sort and top28.sort.text))
 check("search: карточка результата — автор, обложка, «завершена» из статуса сайта",
     items28[1].card ~= nil
         and items28[1].card.author == "Сахаров Василий"
@@ -2201,6 +2209,7 @@ check("search: «Загрузить ещё» — 20 работ, пункта б�
     #items28b == 20, tostring(#items28b))
 plugin25:closeMenu()
 Storage:write("row_list_view", {})
+Storage:write("site_catalog_filters", {})
 end -- do (g4: поиск)
 
 -- g5) витрина главной author.today (патч 0013): группы в порядке сайта,
@@ -2350,6 +2359,175 @@ do
     Storage:write("row_list_view", {})
     table.remove(mock_routes, 1) -- вернуть корневой маршрут веб-сессии
 end -- do (g5: витрина)
+
+-- g6) поиск, скрещённый с каталогом (патч 0014): панель «Параметры поиска»
+-- /search — справочники фильтров с той же страницы; пустой запрос —
+-- каталог; тулбарный «Фильтры» (где была «Сортировка») — жанры (до 3) /
+-- форма / формат / поле / завершённость / сайтская сортировка; параметры
+-- уходят в URL, дефолты опускаются; сброс возвращает чистый каталог
+do
+    -- mock-журнал пишет ВСЕ запросы (включая обложки при отрисовке после
+    -- refreshMenu) — адрес последнего запроса каталога ищем с конца
+    local function lastSearchUrl()
+        for i = #requests_seen, 1, -1 do
+            local u = tostring(requests_seen[i].url)
+            if u:find("author.today/search?", 1, true) ~= nil then
+                return u
+            end
+        end
+        return ""
+    end
+    local ATWebParse_cat = require("ATWebParse")
+    local panel = ATWebParse_cat.parseSearchFilters(
+        plug("search_filters_panel.html"))
+    local cat_titles = {}
+    for _index, g in ipairs(panel.genres) do
+        cat_titles[#cat_titles + 1] = g.title
+    end
+    check("cat: панель — 6 жанров, родители/поджанры, noindex снят",
+        #panel.genres == 6
+            and table.concat(cat_titles, "|")
+                == "Боевик|Детектив|Исторический детектив|Фэнтези"
+                    .. "|Темное фэнтези|Юмор"
+            and panel.genres[1].is_parent == true
+            and panel.genres[3].is_parent == false
+            and panel.genres[4].is_parent == true
+            and panel.genres[5].is_parent == false,
+        table.concat(cat_titles, "|"))
+    check("cat: панель — справочники forms/field/format/sorting",
+        #panel.forms == 6 and panel.forms[1].value == "novel"
+            and #panel.fields == 5 and panel.fields[2].value == "author"
+            and #panel.formats == 3 and panel.formats[3].value == "audiobook"
+            and #panel.sorting == 3 and panel.sorting[3].value == "trending",
+        tostring(#panel.forms) .. "/" .. tostring(#panel.fields))
+
+    -- клиент: все фильтры → все параметры в URL (в порядке добавления);
+    -- панель идёт вместе с выдачей
+    local got_cat = Client:getSiteSearchPage("ведьмак", 1, {
+        field = "author", format = "ebook", forms = { "novel", "tale" },
+        genres = { "fantasy", "action" }, finished = true,
+        sorting = "recent",
+    })
+    local cat_url = requests_seen[#requests_seen].url
+    check("cat: клиент — фильтры → URL, панель в ответе",
+        got_cat.ok and #got_cat.search.works == 10
+            and #got_cat.filters.genres == 6
+            and cat_url:find("&field=author&format=ebook&forms=novel"
+                .. "&forms=tale&genre=fantasy&genre=action&finished=true"
+                .. "&sorting=recent", 1, true) ~= nil
+            and cat_url:find("category=works&q=", 1, true) ~= nil,
+        tostring(cat_url))
+
+    -- клиент: дефолты (any/popular/пустые списки/finished=false) в URL
+    -- не попадают — как «Очистить» на сайте («&q=» — единственный
+    -- амперсанд, фильтровых параметров нет)
+    Client:getSiteSearchPage("ведьмак", 1, {
+        field = "any", format = "any", forms = {}, genres = {},
+        finished = false, sorting = "popular",
+    })
+    local cat_url2 = requests_seen[#requests_seen].url
+    check("cat: дефолтные параметры опущены",
+        cat_url2:find("category=works&q=", 1, true) ~= nil
+            and cat_url2:find("&field=", 1, true) == nil
+            and cat_url2:find("&format=", 1, true) == nil
+            and cat_url2:find("&forms=", 1, true) == nil
+            and cat_url2:find("&genre=", 1, true) == nil
+            and cat_url2:find("&finished=", 1, true) == nil
+            and cat_url2:find("&sorting=", 1, true) == nil,
+        tostring(cat_url2))
+
+    -- каталог (пустой запрос) с сохранёнными фильтрами: заголовок,
+    -- строка «Фильтры: …» (названия жанров из панели), кнопка «Фильтры (2)»
+    Storage:write("row_list_view", "cards")
+    Storage:write("site_catalog_filters",
+        { genres = { "fantasy" }, sorting = "recent" })
+    local ok_cat = pcall(function() plugin25:openSiteSearch("") end)
+    local top_cat = plugin25._menu_stack
+        and plugin25._menu_stack[#plugin25._menu_stack]
+    local cat_items = top_cat and top_cat.build() or {}
+    check("cat: пустой запрос — «Каталог сайта», строка фильтров, кнопка (2)",
+        ok_cat and tostring(top_cat.title) == "Каталог сайта"
+            and tostring(cat_items[1].text)
+                :find("Фильтры: жанр: Фэнтези · сортировка: По дате "
+                    .. "обновления", 1, true) ~= nil
+            and top_cat.sort.text == "Фильтры (2)"
+            and cat_items[2].card ~= nil,
+        tostring(top_cat and top_cat.title) .. "/"
+            .. tostring(cat_items[1].text) .. "/"
+            .. tostring(top_cat and top_cat.sort and top_cat.sort.text))
+
+    -- окно фильтров: 7 пунктов, значения текущие; жанры — из панели,
+    -- выбранный помечен ●
+    top_cat.sort.callback()
+    local top_f = plugin25._menu_stack[#plugin25._menu_stack]
+    local f_items = top_f.build()
+    check("cat: окно фильтров — 7 пунктов, текущие значения",
+        #f_items == 7
+            and tostring(f_items[1].text) == "Сортировка: По дате обновления"
+            and tostring(f_items[2].text) == "Жанр: Фэнтези"
+            and tostring(f_items[3].text) == "Форма: любая"
+            and tostring(f_items[4].text) == "Формат: Электронная и аудио"
+            and tostring(f_items[5].text) == "Поле поиска: По всем полям"
+            and tostring(f_items[6].text) == "Только завершённые: нет"
+            and tostring(f_items[7].text) == "Сбросить фильтры",
+        tostring(f_items[1].text) .. "/" .. tostring(f_items[2].text))
+    f_items[2].callback() -- окно жанров
+    local top_g = plugin25._menu_stack[#plugin25._menu_stack]
+    local g_items = top_g.build()
+    check("cat: жанры — «Любой», панель страницы, выбранный ●",
+        #g_items == 7
+            and tostring(g_items[1].text) == "     Любой жанр"
+            and tostring(g_items[5].text) == "●  Фэнтези"
+            and tostring(g_items[4].text) == "  Исторический детектив",
+        tostring(g_items[1].text) .. "/" .. tostring(g_items[5].text))
+    -- тап по «Боевик»: второй жанр → URL genre=fantasy&genre=action,
+    -- окна фильтров закрыты (2 pop), список перерисован
+    g_items[2].callback()
+    local cat_url3 = lastSearchUrl()
+    local top_cat2 = plugin25._menu_stack[#plugin25._menu_stack]
+    check("cat: второй жанр → URL с двумя genre, кнопка (2)",
+        tostring(top_cat2.title) == "Каталог сайта"
+            and cat_url3:find("&genre=fantasy&genre=action", 1, false) ~= nil
+            and top_cat2.sort.text == "Фильтры (2)",
+        tostring(top_cat2.title) .. "/" .. tostring(cat_url3))
+
+    -- лимит сайта «не более трёх жанров»: три выбраны, четвёртый — отказ
+    plugin25:closeMenu()
+    Storage:write("site_catalog_filters",
+        { genres = { "fantasy", "action", "humor" } })
+    local ok_cat3 = pcall(function() plugin25:openSiteSearch("") end)
+    local top_cat3 = plugin25._menu_stack[#plugin25._menu_stack]
+    top_cat3.sort.callback()
+    local top_f3 = plugin25._menu_stack[#plugin25._menu_stack]
+    top_f3.build()[2].callback()
+    local g_items3 = plugin25._menu_stack[#plugin25._menu_stack].build()
+    local before = #requests_seen
+    g_items3[6].callback() -- «Темное фэнтези» — четвёртый жанр
+    check("cat: четвёртый жанр не добавляется (ограничение сайта)",
+        #requests_seen == before
+            and #plugin25._menu_stack[#plugin25._menu_stack].build() == 7,
+        tostring(#requests_seen - before))
+    plugin25:closeMenu()
+
+    -- сброс фильтров: чистый URL каталога, строка «Фильтры: …» исчезла
+    Storage:write("site_catalog_filters", { genres = { "fantasy" } })
+    local ok_cat4 = pcall(function() plugin25:openSiteSearch("") end)
+    local top_cat4 = plugin25._menu_stack[#plugin25._menu_stack]
+    top_cat4.sort.callback()
+    local f_items4 = plugin25._menu_stack[#plugin25._menu_stack].build()
+    f_items4[7].callback() -- «Сбросить фильтры»
+    local top_cat5 = plugin25._menu_stack[#plugin25._menu_stack]
+    local cat_items5 = top_cat5.build()
+    check("cat: сброс — URL без параметров, строка фильтров исчезла",
+        tostring(top_cat5.title) == "Каталог сайта"
+            and lastSearchUrl() == "https://author.today/search?category=works"
+            and top_cat5.sort.text == "Фильтры"
+            and cat_items5[1].card ~= nil,
+        tostring(top_cat5.sort.text) .. "/" .. tostring(lastSearchUrl()))
+    plugin25:closeMenu()
+    Storage:write("row_list_view", {})
+    Storage:write("site_catalog_filters", {})
+end -- do (g6: поиск+каталог)
 
 -- h) платные книги: качаются только доступные главы (по требованию
 -- пользователя) — бесплатные первые N; закрытые из манифеста не дёргаются
