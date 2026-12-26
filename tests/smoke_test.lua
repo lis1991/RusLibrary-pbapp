@@ -1498,6 +1498,23 @@ check("menu: «Сортировка» центральной третью, та�
         and mso25:handle_tap(mso25._toggle_zones[2].x0 + 5,
             mso25._toggle_zones[2].y0 + 5)
         and sorted25 == true)
+-- текст «Сортировки» может быть функцией (lazy-подпись «Запрос: …» у
+-- поиска, 0062): при отрисовке вызывается — в кнопку идёт строка,
+-- а не «function: 0x…» (фото устройства 2026-12-26)
+local msl25 = MenuCards:new{ title = "Т", item_table = {
+        { text = "К", card = { cover_id = "k7" }, callback = function() end } },
+    sort = { text = function() return "Запрос: ведьмак" end,
+        callback = function() end } }
+for i = 1, #mock_state.draw_text_log do mock_state.draw_text_log[i] = nil end
+msl25:paint()
+local sort_label25, func_label25 = false, false
+for _, v in ipairs(mock_state.draw_text_log) do
+    if v == "Запрос: ведьмак" then sort_label25 = true end
+    if tostring(v):find("function:", 1, true) == 1 then func_label25 = true end
+end
+check("menu: текст «Сортировки»-функция вычисляется при отрисовке",
+    sort_label25 and not func_label25,
+    table.concat(mock_state.draw_text_log, " | "))
 -- back по умолчанию: меню без своей кнопки всё равно имеет «← Выход»,
 -- тап работает как крестик шапки (close_callback)
 local closed25 = nil
@@ -2745,6 +2762,20 @@ do
             and tostring(u_items[3].text) == "Произведения"
             and tostring(u_items[6].text) == "Подборки",
         tostring(top_u1 and top_u1.title) .. "/items=" .. tostring(#u_items))
+
+    -- регрессия (фото устройства 2026-12-26): в центре тулбара экрана вкладок
+    -- был «function: 0xa0945» — текст-функция слота «Сортировки» фреймворком
+    -- не вызывался; подпись запроса теперь вычисляется при отрисовке
+    for i = 1, #mock_state.draw_text_log do mock_state.draw_text_log[i] = nil end
+    if plugin25._menu_widget then plugin25._menu_widget:paint() end
+    local query_btn_u, func_btn_u = false, false
+    for _, v in ipairs(mock_state.draw_text_log) do
+        if v == "Запрос: ведьмак" then query_btn_u = true end
+        if tostring(v):find("function:", 1, true) == 1 then func_btn_u = true end
+    end
+    check("usearch: кнопка запроса рисует «Запрос: …», а не «function: …»",
+        query_btn_u and not func_btn_u,
+        table.concat(mock_state.draw_text_log, " | "))
 
     -- ОДИН поиск: вкладка «Произведения» рисуется тем же каркасом, что и
     -- остальные (строка запроса первой, «Вид» справа, «Фильтры» в центре)

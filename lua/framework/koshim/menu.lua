@@ -161,9 +161,13 @@ local function paint_toolbar(self)
     local back_text = self.back and self.back.text or "← Выход"
     draw_btn(0, bw, back_text, ui.BLACK)
     zones[#zones + 1] = { x0 = 0, x1 = bw, y0 = 0, y1 = y0 + h, id = 4 }
-    -- «Сортировка» — одно слово, только где список сортируется
+    -- «Сортировка» — одно слово, только где список сортируется; текст
+    -- может быть функцией (lazy-подпись «Запрос: …» у поиска) — вычисляется
+    -- при отрисовке, как у «Вида»
     if self.sort then
-        draw_btn(bw, 2 * bw, self.sort.text or "Сортировка", ui.BLACK)
+        local sort_text = self.sort.text or "Сортировка"
+        if type(sort_text) == "function" then sort_text = sort_text() end
+        draw_btn(bw, 2 * bw, sort_text, ui.BLACK)
         zones[#zones + 1] = { x0 = bw, x1 = 2 * bw, y0 = 0, y1 = y0 + h, id = 6 }
     end
     -- «Вид: список/обложки» — без поясняющей надписи (п.4 ТЗ)
