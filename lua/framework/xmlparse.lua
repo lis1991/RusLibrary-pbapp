@@ -36,6 +36,59 @@ local function utf8_char(n)
 end
 M.utf8_char = utf8_char
 
+-- windows-1251 -> UTF-8: 0xC0..0xFF — русские буквы подряд
+-- (cp = 0x410 + байт - 0xC0), остальные байты — по таблице.
+local CP1251 = {}
+do
+    local special = {
+        [0x80] = 0x0402, [0x81] = 0x0403, [0x82] = 0x201A,
+        [0x83] = 0x0453, [0x84] = 0x201E, [0x85] = 0x2026,
+        [0x86] = 0x2020, [0x87] = 0x2021, [0x88] = 0x20AC,
+        [0x89] = 0x2030, [0x8A] = 0x0409, [0x8B] = 0x2039,
+        [0x8C] = 0x040A, [0x8D] = 0x040C, [0x8E] = 0x040B,
+        [0x8F] = 0x040F, [0x90] = 0x0452, [0x91] = 0x2018,
+        [0x92] = 0x2019, [0x93] = 0x201C, [0x94] = 0x201D,
+        [0x95] = 0x2022, [0x96] = 0x2013, [0x97] = 0x2014,
+        [0x98] = 0xFFFD, -- не определена в cp1251 — знак замены
+        [0x99] = 0x2122, [0x9A] = 0x0459, [0x9B] = 0x203A,
+        [0x9C] = 0x045A, [0x9D] = 0x045C, [0x9E] = 0x045B,
+        [0x9F] = 0x045F, [0xA0] = 0x00A0, [0xA1] = 0x040E,
+        [0xA2] = 0x045E, [0xA3] = 0x0408, [0xA4] = 0x00A4,
+        [0xA5] = 0x0490, [0xA6] = 0x00A6, [0xA7] = 0x00A7,
+        [0xA8] = 0x0401, [0xA9] = 0x00A9, [0xAA] = 0x0404,
+        [0xAB] = 0x00AB, [0xAC] = 0x00AC, [0xAD] = 0x00AD,
+        [0xAE] = 0x00AE, [0xAF] = 0x0407, [0xB0] = 0x00B0,
+        [0xB1] = 0x00B1, [0xB2] = 0x0406, [0xB3] = 0x0456,
+        [0xB4] = 0x0491, [0xB5] = 0x00B5, [0xB6] = 0x00B6,
+        [0xB7] = 0x00B7, [0xB8] = 0x0451, [0xB9] = 0x2116,
+        [0xBA] = 0x0454, [0xBB] = 0x00BB, [0xBC] = 0x0458,
+        [0xBD] = 0x0405, [0xBE] = 0x0455, [0xBF] = 0x0457,
+    }
+    for byte, cp in pairs(special) do CP1251[byte] = utf8_char(cp) end
+    for cp = 0x410, 0x44F do
+        CP1251[0xC0 + cp - 0x410] = utf8_char(cp)
+    end
+end
+
+-- Перекодировка в UTF-8 по прологу <?xml encoding=...?>. Без пролога
+-- или для utf-8 текст идёт как есть; windows-1251 — по таблице; прочие
+-- кодировки не поддерживаем (не притворяемся, что умеем).
+function M.to_utf8(text)
+    if type(text) ~= "string" then return text end
+    local encoding = text:match('encoding%s*=%s*"([^"]+)"')
+        or text:match("encoding%s*=%s*'([^']+)'")
+    if not encoding then return text end
+    encoding = encoding:lower()
+    if encoding == "utf-8" or encoding == "utf8" then return text end
+    if encoding ~= "windows-1251" and encoding ~= "cp1251"
+        and encoding ~= "1251" then
+        return text
+    end
+    return (text:gsub("[\128-\255]", function(ch)
+        return CP1251[ch:byte()] or ch
+    end))
+end
+
 local NAMED = {
     ["&amp;"] = "&", ["&lt;"] = "<", ["&gt;"] = ">",
     ["&quot;"] = '"', ["&apos;"] = "'", ["&nbsp;"] = " ",
@@ -121,6 +174,10 @@ function M.parse(text)
         return nil, "пустой XML"
     end
     local s = text
+    -- BOM до пролога (PHP-фиды иногда ставят EF BB BF)
+    if s:sub(1, 3) == "\xEF\xBB\xBF" then s = s:sub(4) end
+    -- не-UTF-8 кодировка из пролога (старые каталоги — windows-1251)
+    s = M.to_utf8(s)
     -- пролог, DOCTYPE, комментарии — вне дерева
     s = s:gsub("<%?xml[^>]*%?>", "")
     s = s:gsub("<!%-%-.-%-%->", "")

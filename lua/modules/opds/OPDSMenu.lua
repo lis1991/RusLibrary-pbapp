@@ -237,6 +237,7 @@ local function add_catalog_flow(s)
             show_info("Название и адрес каталога обязательны.", 10)
             return
         end
+        values.url = OPDSClient.normalize_url(values.url)
         local catalogs = get_catalogs(s)
         catalogs[#catalogs + 1] = values
         save_catalogs(s, catalogs)
@@ -269,7 +270,9 @@ local function manage_catalogs(s)
                                     values.name = values.name ~= ""
                                         and values.name or catalog.name
                                     values.url = values.url ~= ""
-                                        and values.url or catalog.url
+                                        and OPDSClient.normalize_url(
+                                            values.url)
+                                        or catalog.url
                                     catalogs[index] = values
                                     save_catalogs(s, catalogs)
                                     show_info("Сохранено.", 6)
@@ -486,6 +489,12 @@ local function feed_screen(s, client, catalog, title, feed, stack)
         local cover_pool = {}
         local function cover_fetch(card)
             if not (card.cover_url and card.cover_id) then return nil end
+            -- миниатюра прямо в фиде (Гутенберг отдаёт data:URI) —
+            -- декодируем без сети
+            if tostring(card.cover_url):sub(1, 5) == "data:" then
+                local _, bytes = OPDSClient.decode_data_uri(card.cover_url)
+                return bytes
+            end
             local resp = client:fetch(card.cover_url)
             if resp.ok and resp.body and #resp.body > 0 then
                 return resp.body
@@ -574,7 +583,7 @@ local function browse_catalog(s, catalog)
     show_info("Открываем «" .. tostring(catalog.name) .. "»…")
     online_flow(function()
         local client = open_client(catalog)
-        local feed, err = client:load(catalog.url)
+        local feed, err = client:load(OPDSClient.normalize_url(catalog.url))
         if not feed then
             show_info("Каталог не открылся:\n" .. tostring(err), 14)
             return

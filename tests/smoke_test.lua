@@ -5360,6 +5360,136 @@ do
     check("opds: client:load — фетч и разбор на моке",
         loaded ~= nil and loaded.title == "Каталог", tostring(lerr))
 
+    -- ЖИВЫЕ грабли (прогон по открытым каталогам 2026-12-29)
+    -- BOM: PHP-фиды некоторых каталогов начинаются с EF BB BF
+    local feed_bom = OPDSClient.parse_feed("\xEF\xBB\xBF" .. atom,
+        "https://h.org/index.xml")
+    check("opds: BOM не ломает разбор фида",
+        feed_bom ~= nil and feed_bom.title == "Каталог")
+    -- windows-1251: старые каталоги; «Азбука» из cp1251-байтов -> UTF-8
+    local feed_1251 = OPDSClient.parse_feed(
+        '<?xml version="1.0" encoding="windows-1251"?><feed><title>'
+        .. string.char(0xC0, 0xE7, 0xE1, 0xF3, 0xEA, 0xE0)
+        .. "</title></feed>", "https://h.org/")
+    check("opds: windows-1251 -> UTF-8 по прологу",
+        feed_1251 ~= nil
+            and feed_1251.title == "\xD0\x90\xD0\xB7\xD0\xB1\xD1\x83"
+                .. "\xD0\xBA\xD0\xB0")
+    check("xmlparse: to_utf8 — utf-8 не перекодируется",
+        xmlparse.to_utf8('<?xml encoding="utf-8"?><a>к</a>')
+            == '<?xml encoding="utf-8"?><a>к</a>')
+    -- data:URI и // — RFC 3986 (миниатюры Гутенберга — data:)
+    check("opds: resolve_url — data:URI не перекраивается",
+        R("https://h.org/", "data:image/png;base64,iVBOR")
+            == "data:image/png;base64,iVBOR")
+    check("opds: resolve_url — // наследует схему базы",
+        R("https://h.org/a/", "//cdn.h.org/x.epub")
+            == "https://cdn.h.org/x.epub")
+    -- прямой шаблон поиска сильнее описателя: f-w.in помечает ОБА своих
+    -- линка поиска как opensearchdescription, у флибусты шаблон вторым
+    local feed_two = OPDSClient.parse_feed(
+        '<feed xmlns="http://www.w3.org/2005/Atom"><title>t</title>'
+        .. '<link href="/osd.xml" rel="search"'
+        .. ' type="application/opensearchdescription+xml"/>'
+        .. '<link href="/opds/search?searchTerm={searchTerms}" rel="search"'
+        .. ' type="application/atom+xml"/></feed>', "https://h.org/opds")
+    check("opds: шаблон поиска берётся, даже если описатель первый",
+        feed_two ~= nil and feed_two.search_url
+            == "https://h.org/opds/search?searchTerm={searchTerms}",
+        tostring(feed_two and feed_two.search_url))
+
+    -- редиректы: парс против финального URL, креды только своему хосту
+    local function redirect_mock(routes)
+        local seen = { urls = {}, auth = {}, n = 0 }
+        return seen, {
+            request = function(req)
+                seen.urls[#seen.urls + 1] = req.url
+                seen.n = seen.n + 1
+                seen.auth[seen.n] = (req.headers or {}).Authorization ~= nil
+                local route = routes[req.url]
+                if not route then
+                    print("[opds-redirect] НЕТ МАРШРУТА: "
+                        .. tostring(req.url))
+                    return nil, "mock: нет маршрута", nil
+                end
+                if route.body then req.sink(route.body) end
+                return 1, route.status, route.headers or {}
+            end,
+        }
+    end
+    do
+        local seen, https = redirect_mock{
+            ["https://a.org/old.xml"] = { status = 301,
+                headers = { location = "/new.xml" } },
+            ["https://a.org/new.xml"] = { status = 200, body =
+                '<feed xmlns="http://www.w3.org/2005/Atom"><title>N</title>'
+                .. '<entry><title>Раздел</title>'
+                .. '<link rel="subsection" type="application/atom+xml"'
+                .. ' href="sub.xml"/></entry></feed>' },
+        }
+        local rcl = OPDSClient:new{ https = https,
+            user = "u", password = "p" }
+        local rfeed, rerr = rcl:load("https://a.org/old.xml")
+        check("opds: редирект — фид парсится, ссылка против финального URL",
+            rfeed ~= nil and rfeed.entries[1] ~= nil
+                and rfeed.entries[1].url == "https://a.org/sub.xml",
+            tostring(rerr) .. " / " .. tostring(rfeed and rfeed.entries[1]
+                and rfeed.entries[1].url))
+        check("opds: редирект в пределах хоста — Authorization живёт",
+            seen.auth[1] == true and seen.auth[2] == true)
+    end
+    do
+        local seen, https = redirect_mock{
+            ["https://a.org/x"] = { status = 302,
+                headers = { location = "https://b.org/y" } },
+            ["https://b.org/y"] = { status = 200, body =
+                '<feed xmlns="http://www.w3.org/2005/Atom">'
+                .. "<title>B</title></feed>" },
+        }
+        local acl = OPDSClient:new{ https = https,
+            user = "u", password = "p" }
+        acl:load("https://a.org/x")
+        check("opds: Authorization не уходит на чужой хост",
+            seen.auth[1] == true and seen.auth[2] ~= true)
+    end
+    do
+        local seen, https = redirect_mock{
+            ["https://a.org/p"] = { status = 301,
+                headers = { location = "//b.org/q" } },
+            ["https://b.org/q"] = { status = 200, body =
+                '<feed xmlns="http://www.w3.org/2005/Atom">'
+                .. "<title>Q</title></feed>" },
+        }
+        local qcl = OPDSClient:new{ https = https }
+        qcl:load("https://a.org/p")
+        check("opds: Location //host — схема наследуется",
+            seen.urls[2] == "https://b.org/q", tostring(seen.urls[2]))
+    end
+    -- data:URI-обложка декодируется без сети ("hello" -> aGVsbG8=)
+    local dmime, dbytes = OPDSClient.decode_data_uri(
+        "data:text/plain;base64,aGVsbG8=")
+    check("opds: data:URI обложки — декодирование",
+        dmime == "text/plain" and dbytes == "hello",
+        tostring(dmime) .. "/" .. tostring(dbytes))
+    check("opds: data:URI — мусор и nil молча отклоняются",
+        OPDSClient.decode_data_uri("data:image/png") == nil
+            and OPDSClient.decode_data_uri(nil) == nil)
+    -- адрес каталога без схемы (диалог добавления)
+    check("opds: normalize_url — https дописывается",
+        OPDSClient.normalize_url("flibusta.is/opds")
+            == "https://flibusta.is/opds")
+    check("opds: normalize_url — схема не задваивается, пробелы снимаются",
+        OPDSClient.normalize_url(" http://a.b/c ") == "http://a.b/c")
+    -- понятные причины отказа каталога
+    check("opds: 401 подсказывает про логин",
+        OPDSClient.status_hint(401, "HTTP 401"):find("логин", 1, true)
+            ~= nil)
+    check("opds: 403 подсказывает про блокировку",
+        OPDSClient.status_hint(403, "HTTP 403"):find("доступ", 1, true)
+            ~= nil)
+    check("opds: прочий статус — текст без приписок",
+        OPDSClient.status_hint(500, "HTTP 500") == "HTTP 500")
+
     -- полка скачанного (bookshelf): регистрация/сортировка/удаление.
     -- «Источник» — название каталога — пишется у каждой книги
     do

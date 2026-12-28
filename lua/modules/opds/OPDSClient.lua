@@ -147,14 +147,14 @@ local function percent_encode(text)
 end
 M.percent_encode = percent_encode
 
-function M:headers_for(extra)
+function M:headers_for(extra, no_auth)
     local headers = {
         ["Accept"] = "application/atom+xml, application/xml, "
             .. "application/opensearchdescription+xml, "
             .. "application/opds+json, application/json, */*",
         ["User-Agent"] = self.USER_AGENT,
     }
-    if self.user and self.user ~= "" then
+    if self.user and self.user ~= "" and not no_auth then
         -- Basic-аутентификация каталога (опциональна); yb_base64 —
         -- кросс-модульный require, как LitresClient -> yb_cookies
         local ok_b64, yb_base64 = pcall(require, "yb_base64")
@@ -174,7 +174,7 @@ function M:performRequest(opts, attempt)
     local response, status, response_headers = self._https.request({
         url = opts.url,
         method = opts.method or "GET",
-        headers = self:headers_for(opts.headers),
+        headers = self:headers_for(opts.headers, opts.no_auth),
         sink = sink,
         source = opts.body and ltn12.source.string(opts.body) or nil,
         protocol = "any",
@@ -185,9 +185,20 @@ function M:performRequest(opts, attempt)
         or status == 308)
         and type(response_headers) == "table" and response_headers.location then
         local location = response_headers.location
-        if location:sub(1, 1) == "/" then
-            local host = opts.url:match("^(https?://[^/]+)")
+        if location:sub(1, 2) == "//" then
+            -- Location без схемы: схема текущего адреса
+            location = (opts.url:match("^(%a[%w+.-]*):") or "https")
+                .. ":" .. location
+        elseif location:sub(1, 1) == "/" then
+            local host = opts.url:match("^(%a[%w+.-]*://[^/]+)")
             location = host and (host .. location) or location
+        end
+        -- креды не наследуются чужому хосту (RFC 9110: кросс-доменный
+        -- редирект не повторяет Authorization)
+        local old_host = opts.url:match("^(%a[%w+.-]*://[^/]+)")
+        local new_host = location:match("^(%a[%w+.-]*://[^/]+)")
+        if new_host and old_host and new_host ~= old_host then
+            opts.no_auth = true
         end
         if attempt < self.MAX_REDIRECTS then
             opts.url = location
@@ -206,13 +217,17 @@ end
 
 -- GET по URL: { ok, status, headers, body } | { ok = false, ... }
 function M:fetch(url)
-    local result, body = self:performRequest({ url = url })
+    local opts = { url = url }
+    local result, body = self:performRequest(opts)
     if not result.ok then
         return { ok = false, status = result.status,
                  error = result.error or ("HTTP " .. tostring(result.status)) }
     end
+    -- финальный URL после редиректов: относительные ссылки фида
+    -- резолвим против того адреса, откуда реально пришло тело
+    -- (f-w.in, iknigi: http -> https, иначе каждая ссылка идёт через 301)
     return { ok = true, status = result.status,
-             headers = result.headers, body = body }
+             headers = result.headers, body = body, url = opts.url }
 end
 
 -- ------------------------------------------------------------------
@@ -223,14 +238,19 @@ end
 -- ?query, #frag. Аналог xmlBuildURI (parser.c) / socket.url.absolute.
 function M.resolve_url(base, href)
     if not href or href == "" then return nil end
-    if href:match("^%a[%w+.-]*://") then return href end
+    -- любая схема делает ссылку абсолютной (RFC 3986: двоеточие в
+    -- первом сегменте): http(s), data: (миниатюры Гутенберга), urn:
+    if href:match("^%a[%w+.-]*:") then return href end
 
     local scheme, hostpart, bpath_query =
         base:match("^(%a[%w+.-]*://)([^/?#]*)([^#]*)")
     if not scheme then return href end
     local bpath = bpath_query:match("^[^?#]*") or "/"
 
-    if href:sub(1, 2) == "//" then return "http:" .. href end
+    -- протокол-относительная ссылка: схема наследуется от базы
+    if href:sub(1, 2) == "//" then
+        return (base:match("^(%a[%w+.-]*:)") or "http:") .. href
+    end
     if href:sub(1, 1) == "#" then return base .. href end
     if href:sub(1, 1) == "?" then
         return scheme .. hostpart .. (bpath:match("^(.*/)[^/]*$") or "/")
@@ -317,6 +337,44 @@ function M.parse_opensearch(xml_text, source_url)
     return nil, "в OpenSearch нет Url/@template"
 end
 
+-- Понятная причина отказа каталога. Живой кейс: первый раздел Wolne
+-- Lektury — приватный /opds/user/, без логина каталог «не открывается».
+function M.status_hint(status, err)
+    local text = tostring(err or ("HTTP " .. tostring(status)))
+    if status == 401 then
+        return text .. " — каталог требует логин и пароль "
+            .. "(Настройки каталогов → Изменить)"
+    end
+    if status == 403 then
+        return text .. " — сервер отказал в доступе "
+            .. "(возможна блокировка по IP)"
+    end
+    return text
+end
+
+-- data:URI обложек: Гутенберг отдаёт миниатюры прямо в фиде
+-- (data:image/png;base64,…) — качать нечего, байты уже там.
+function M.decode_data_uri(uri)
+    if type(uri) ~= "string" then return nil end
+    local mime, data = uri:match("^data:([^;,]+)%s*;%s*base64,(.+)$")
+    if not mime or data == "" then return nil end
+    local ok_b64, yb_base64 = pcall(require, "yb_base64")
+    if not (ok_b64 and yb_base64 and yb_base64.decode) then return nil end
+    local ok, bytes = pcall(yb_base64.decode, (data:gsub("%s", "")))
+    if not ok or type(bytes) ~= "string" or bytes == "" then return nil end
+    return mime, bytes
+end
+
+-- Адрес каталога из диалога: без схемы -> https:// (curl без схемы
+-- отвечает «URL rejected» — нечитаемо для человека)
+function M.normalize_url(url)
+    url = tostring(url or ""):gsub("^%s*(.-)%s*$", "%1")
+    if url ~= "" and not url:match("^%a[%w+.-]*://") then
+        url = "https://" .. url
+    end
+    return url
+end
+
 -- ------------------------------------------------------------------
 -- Разбор фида: Atom (OPDS 1) и JSON (OPDS 2) в одну структуру
 -- ------------------------------------------------------------------
@@ -377,12 +435,17 @@ local function apply_feed_links(result, links, resolve)
                 result.up_title = link.title
             elseif has_rel(rel, "start") and not result.start_url then
                 result.start_url = href
-            elseif rel:find("search", 1, true)
-                and not (result.search_url or result.search_descriptor_url) then
+            elseif rel:find("search", 1, true) then
+                -- собираем ОБА варианта: готовый шаблон дешевле описателя
+                -- (без догрузки запрос экономится); f-w.in помечает оба
+                -- своих линка поиска как opensearchdescription, у флибусты
+                -- шаблон идёт вторым после описателя
                 local media_type = (link.type or ""):lower()
                 if media_type:find("opensearchdescription", 1, true) then
-                    result.search_descriptor_url = href
-                else
+                    if not result.search_descriptor_url then
+                        result.search_descriptor_url = href
+                    end
+                elseif not result.search_url then
                     result.search_url =
                         M.search_template(link.href, result.source_url)
                 end
@@ -566,9 +629,10 @@ end
 function M:load(url)
     local resp = self:fetch(url)
     if not resp.ok then
-        return nil, resp.error or ("HTTP " .. tostring(resp.status))
+        return nil, M.status_hint(resp.status, resp.error)
     end
-    local feed, err = M.parse_feed(resp.body, url)
+    local source = resp.url or url
+    local feed, err = M.parse_feed(resp.body, source)
     if not feed then return nil, err end
     -- OpenSearch Description догружаем только когда прямого шаблона нет:
     -- экономим один запрос на каждое открытие каталога
