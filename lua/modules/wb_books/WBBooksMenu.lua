@@ -38,6 +38,7 @@ local CenterContainer = require("koshim.container").centercontainer
 
 local WBBooksClient = require("WBBooksClient")
 local WBBooksContent = require("WBBooksContent")
+local Bookshelf = require("bookshelf")
 local ybopf = require("yb_opf")
 local Vault = require("cookievault")
 local CookieImport = require("cookieimport")
@@ -130,7 +131,7 @@ local function resolve_content_path(client, book_id)
         .. "книга, возможно, не в доступе аккаунта"
 end
 
-function M.download_book_online(s, client, content_path)
+function M.download_book_online(s, client, content_path, author)
     local folder = s:readSetting("download_folder") or default_download_folder()
     ensure_dir(folder)
     local bid = WBBooksContent.book_id_from_path(content_path) or "book"
@@ -157,6 +158,19 @@ function M.download_book_online(s, client, content_path)
     s:saveSetting("last_book", final_path)
     s:saveSetting("last_title", info.title)
     s:flush()
+    -- ОБЩАЯ полка скачанного (bookshelf фреймворка): пометка источника —
+    -- «WB Книги». Обновления нет: у сервиса нет стабильного адреса
+    -- собранного EPUB.
+    Bookshelf.record{
+        path = final_path,
+        title = info.title,
+        author = author,
+        ext = "epub",
+        source = "WB Книги",
+        kind = "wb_books",
+        size = info.size,
+        time = os.time(),
+    }
 
     local summary = string.format(
         "Книга скачана: %s\nГлав: %d. Иллюстраций: %d. Размер: %d КБ.%s\n\nОткрыть её сейчас?",
@@ -204,7 +218,7 @@ local function card_download(s, client, book, want_sample)
                 .. "— книга, возможно, не в доступе аккаунта.", 12)
         return
     end
-    M.download_book_online(s, client, content_path)
+    M.download_book_online(s, client, content_path, authors_line(book))
 end
 
 -- «Скачать по ссылке…»: адрес страницы книги (/ebook/{id}/…, /book/{id})
@@ -283,14 +297,19 @@ local function show_items(title, items, opts)
     return container
 end
 
--- Строка книги → поля простого вида (автор/бейджи, без обложки).
-local function book_row(book)
+-- Авторы карточки одной строкой (для записи в общей полке и book_row).
+local function authors_line(book)
     local authors = {}
     for _, a in ipairs(type(book.authors) == "table" and book.authors or {}) do
         if type(a) == "table" and a.name then
             authors[#authors + 1] = a.name
         end
     end
+    return #authors > 0 and table.concat(authors, ", ") or nil
+end
+
+-- Строка книги → поля простого вида (автор/бейджи, без обложки).
+local function book_row(book)
     local info = {}
     if book.acquisition_model == "free" then
         info[#info + 1] = "бесплатно"
@@ -304,7 +323,7 @@ local function book_row(book)
     end
     return {
         text = book.name or "?",
-        subtitle = #authors > 0 and table.concat(authors, ", ") or nil,
+        subtitle = authors_line(book),
         info = #info > 0 and table.concat(info, " · ") or nil,
     }
 end

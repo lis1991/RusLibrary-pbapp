@@ -1,5 +1,5 @@
 --[[
-WebDavClient.lua — клиент WebDAV модуля «WebDAV синхронизация»
+WebDavClient.lua — клиент WebDAV модуля «WebDAV»
 Rus.Library. Перенос сетевой части скрипта webdav_sync2.app (curl):
   - PROPFIND Depth:1 с телом <D:propfind><D:allprop/> — список файлов и
     папок одного каталога (как get_webdav_resources_in_path);
@@ -15,7 +15,7 @@ curl --time-cond/--remote-time (см. WebDavSync.lua). Транспорт
 гоняет клиент без сети.
 
 Ресурс после propfind:
-  { href = "/dav/pocketbook/a.epub",   -- путь как в ответе (encoded)
+  { href = "/dav/books/a.epub",        -- путь как в ответе (encoded)
     dir  = false,                      -- true для папок (<D:collection/>)
     lm   = "Tue, 28 Jul 2026 01:02:03 GMT",  -- getlastmodified, как есть
     size = 123 }                       -- getcontentlength, может быть nil

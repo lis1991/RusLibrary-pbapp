@@ -38,10 +38,11 @@ local Screen = require("device").screen
 local CenterContainer = require("koshim.container").centercontainer
 
 local LitresClient = require("LitresClient")
+local Bookshelf = require("bookshelf")
 
 local ATUtils_ok, ATUtils = pcall(require, "ATUtils")
 
-local M = { VERSION = "1.1.0" }
+local M = { VERSION = "2.0.0" }
 
 -- ------------------------------------------------------------------
 -- Настройки и клиент
@@ -405,7 +406,7 @@ end
 -- Ссылка выдаётся ТОЛЬКО для книг в доступе аккаунта (куплено/подписка/
 -- бесплатно); «нужна подпись (422)» после обеих попыток значит «книга
 -- не в вашем доступе».
-local function download_file_flow(s, client, art_id, art_title)
+local function download_file_flow(s, client, art_id, art_title, authors)
     show_info("Получаем список файлов…")
     local files = client:art_files(art_id)
     if not files.ok or #(files.data or {}) == 0 then
@@ -457,6 +458,19 @@ local function download_file_flow(s, client, art_id, art_title)
                 fh:close()
                 s:saveSetting("last_download", path)
                 s:flush()
+                -- ОБЩАЯ полка скачанного (bookshelf фреймворка): пометка
+                -- источника — «ЛитРес». Обновления нет: ссылка подписанная
+                -- и одноразовая, поэтому url не сохраняем.
+                Bookshelf.record{
+                    path = path,
+                    title = art_title,
+                    author = authors,
+                    ext = ext,
+                    source = "ЛитРес",
+                    kind = "litres",
+                    size = #dl.data,
+                    time = os.time(),
+                }
                 UIM:show(ConfirmBox:new{
                     text = "Скачано: " .. path .. "\n\nОткрыть сейчас?",
                     ok_text = "Открыть",
@@ -525,7 +539,7 @@ local function book_card(s, client, art)
         callback = function()
             online_flow(s, function(cl)
                 download_file_flow(s, cl, card.id or art.id,
-                    card.title or art.title)
+                    card.title or art.title, authors)
             end)
         end,
     }

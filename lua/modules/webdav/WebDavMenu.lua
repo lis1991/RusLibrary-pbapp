@@ -1,16 +1,24 @@
 --[[
-WebDavMenu.lua — модуль «WebDAV синхронизация» Rus.Library: перенос
-скрипта webdav_sync2.app v1.4 (синхронизация папки устройства с WebDAV —
-Яндекс.Диск, Synology Drive и др.) в интерфейс koshim.
+WebDavMenu.lua — модуль «WebDAV» Rus.Library: перенос скрипта
+webdav_sync2.app v1.4 (синхронизация папки устройства с WebDAV) в
+интерфейс koshim.
 
-Экраны: список серверов (профилей) — их МОЖЕТ БЫТЬ НЕСКОЛЬКО; в первом
-профиле при первом запуске импортируется старый конфиг
-/mnt/ext1/applications/webdav.conf (совместимость с webdav_sync2.app);
-настройки профиля (адрес/путь/логин/пароль/папка/режим удаления);
-«Синхронизировать сейчас» — тот же поток, что в скрипте:
+Основной режим — КАТАЛОГ: открыли сервер → листинг папок (PROPFIND
+Depth:1) → выбрали файл → скачали (файл кладётся в папку устройства с
+тем же относительным путём и получает запись в полке скачанного с
+пометкой сервера).
+
+Экраны: список серверов (профилей) — их МОЖЕТ БЫТЬ НЕСКОЛЬКО («Добавить
+сервер…»); в первом профиле при первом запуске импортируется старый
+конфиг /mnt/ext1/applications/webdav.conf (совместимость с
+webdav_sync2.app); настройки профиля (адрес/путь/логин/пароль/папка/
+режим удаления); «Синхронизировать всё» — тот же поток, что в скрипте:
   чтение WebDAV рекурсивно (PROPFIND) → скачивание изменившихся файлов
   (штамп версии вместо curl --time-cond, см. WebDavSync.lua) → удаление
-  отсутствующих на сервере (off/dry_run/on) → сводка.
+  отсутствующих на сервере (off/dry_run/on) → сводка; скачанное
+  регистрируется в ОБЩЕЙ полке «Скачанные книги» (bookshelf
+  фреймворка, модуль shelf), удалённое — убирается из полки вместе со
+  строками в базе книг PocketBook (bookshelf.forget_book_db).
 Журнал — как в скрипте (append в webdav_sync.log, если он доступен),
 плюс host.log приложения.
 ]]
@@ -20,6 +28,7 @@ local InputDialog = require("koshim.inputdialog")
 local InfoMessage = require("koshim.infomessage")
 local ConfirmBox = require("koshim.confirmbox")
 local NetworkMgr = require("koshim.networkmgr")
+local ReaderUI = require("koshim.readerui")
 local LuaSettings = require("luasettings")
 local DataStorage = require("datastorage")
 local Screen = require("device").screen
@@ -28,14 +37,14 @@ local host = require("host")
 
 local WebDavClient = require("WebDavClient")
 local WebDavSync = require("WebDavSync")
+local Bookshelf = require("bookshelf")
 
-local M = { VERSION = "1.0.0" }
+local M = { VERSION = "2.0.0" }
 
 -- Константы скрипта
 local DEFAULT_DEVICE_PATH = "/mnt/ext1/webdav/"
 local DEFAULT_CONF_PATH = "/mnt/ext1/applications/webdav.conf"
 local DEFAULT_LOG_PATH = "/mnt/ext1/applications/webdav_sync.log"
-local DELETE_MODES = { "off", "dry_run", "on" }
 
 -- ------------------------------------------------------------------
 -- Настройки и журналы
@@ -56,6 +65,69 @@ end
 local function save_servers(s, servers)
     s:saveSetting("servers", servers)
     s:flush()
+end
+
+-- Клиент профиля (host/path/creds — все операции через него)
+local function open_client_for(profile)
+    return WebDavClient:new{
+        host = profile.host,
+        path = profile.path,
+        user = profile.user,
+        password = profile.password,
+    }
+end
+
+-- Регистрация скачанного файла в ОБЩЕЙ полке (книга с пометкой
+-- сервера-источника и адресом для обновления; владелец — этот модуль)
+local function register_download(book)
+    book.kind = "webdav"
+    Bookshelf.record(book)
+end
+
+-- Обновление скачанной книги: сервер ищется по имени из полки; файл
+-- не изменился (If-Modified-Since/штамп) — «актуальна», изменился —
+-- перекачивается; штамп и state синхронизируются. Экспортируется для
+-- провайдера общей полки (main.lua модуля).
+function M.update_book(s, book)
+    local profile
+    for _, candidate in ipairs(get_servers(s)) do
+        if tostring(candidate.name or "") == tostring(book.source or "") then
+            profile = candidate
+            break
+        end
+    end
+    if not profile then
+        return nil, "сервер «" .. tostring(book.source)
+            .. "» удалён из настроек — обновление недоступно"
+    end
+    local lm = book.stamp and tostring(book.stamp):match("^(.-)|") or nil
+    local dl = open_client_for(profile):download(book.url,
+        { if_modified_since = (lm and lm ~= "") and lm or nil })
+    if dl.unchanged then
+        return true, "На сервере изменений нет — книга актуальна."
+    end
+    if not dl.ok then
+        return nil, tostring(dl.error or "Ошибка скачивания")
+    end
+    if not dl.body or #dl.body == 0 then
+        return nil, "файл скачан с нулевым размером"
+    end
+    local fh = io.open(book.path, "wb")
+    if not fh then
+        return nil, "не удалось записать файл:\n" .. tostring(book.path)
+    end
+    fh:write(dl.body)
+    fh:close()
+    book.stamp = (dl.last_modified or "") .. "|" .. tostring(#dl.body)
+    book.size = #dl.body
+    if book.rel then
+        local state = s:readSetting(
+            "state_" .. tostring(profile.name or "")) or {}
+        state[book.rel] = book.stamp
+        s:saveSetting("state_" .. tostring(profile.name or ""), state)
+        s:flush()
+    end
+    return true, "Обновлено: " .. tostring(book.title or book.path)
 end
 
 -- Импорт webdav.conf (формат скрипта: KEY=значение). Тихий: файла нет
@@ -170,18 +242,178 @@ local function collect_server_files(client, profile, logger)
     return files
 end
 
+-- mkdir по сегментам (lfs-шим — mkdir(2) без рекурсии), как в OPDSMenu
+local function ensure_dirs(dir)
+    if not dir then return end
+    local ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if ok and lfs and lfs.mkdir then
+        local acc = ""
+        for seg in dir:gmatch("[^/]+") do
+            acc = acc .. "/" .. seg
+            pcall(lfs.mkdir, acc)
+        end
+    end
+end
+
 -- ------------------------------------------------------------------
--- Сам поток синхронизации (основной поток скрипта)
+-- КАТАЛОГ: навигация по папкам сервера, скачивание выбранного файла
+-- ------------------------------------------------------------------
+
+-- Скачивание файла, выбранного в каталоге. Файл кладётся в папку
+-- устройства с тем же ОТНОСИТЕЛЬНЫМ путём, получает штамп версии
+-- (следующая полная синхронизация не перекачает его) и запись в полке
+-- скачанного (источник — название сервера).
+local function download_from_browse(s, servers, index, file, name)
+    local profile = servers[index]
+    local device_path = profile.device_path or DEFAULT_DEVICE_PATH
+    UIM:show(ConfirmBox:new{
+        text = "Скачать «" .. name .. "»\nв папку " .. device_path .. "?",
+        ok_text = "Скачать",
+        cancel_text = "Отмена",
+        ok_callback = function()
+            NetworkMgr.runWhenConnected(function()
+                show_info("Скачиваем " .. name .. "…")
+                local dl = open_client_for(profile):download(file.href)
+                if not dl.ok then
+                    show_info(tostring(dl.error or "Ошибка скачивания"), 14)
+                    return
+                end
+                if not dl.body or #dl.body == 0 then
+                    show_info("Файл скачан с нулевым размером.", 12)
+                    return
+                end
+                local rel = WebDavSync.url_decode(
+                    WebDavSync.rel_of(file.href, profile.path)) or name
+                local local_path = device_path .. rel
+                ensure_dirs(local_path:match("^(.*/)[^/]+$"))
+                local fh = io.open(local_path, "wb")
+                if not fh then
+                    show_info("Не удалось записать файл:\n"
+                        .. local_path, 12)
+                    return
+                end
+                fh:write(dl.body)
+                fh:close()
+                local stamp = WebDavSync.stamp_of(file)
+                local state = s:readSetting(
+                    "state_" .. tostring(profile.name or "")) or {}
+                state[rel] = stamp
+                s:saveSetting("state_" .. tostring(profile.name or ""),
+                    state)
+                s:flush()
+                register_download({
+                    path = local_path,
+                    title = rel:match("[^/]+$") or rel,
+                    ext = rel:match("%.(%w+)$"),
+                    source = profile.name,
+                    url = file.href,
+                    stamp = stamp,
+                    rel = rel,
+                    size = #dl.body,
+                    time = os.time(),
+                })
+                UIM:show(ConfirmBox:new{
+                    text = "Скачано: " .. local_path
+                        .. string.format(
+                            "\n\nРазмер: %.1f МБ\n\nОткрыть сейчас?",
+                            #dl.body / 1048576),
+                    ok_text = "Открыть",
+                    cancel_text = "Позже",
+                    ok_callback = function()
+                        pcall(function()
+                            ReaderUI.showReader(ReaderUI, local_path)
+                        end)
+                    end,
+                })
+            end)
+        end,
+    })
+end
+
+-- Экран одного каталога сервера: папки — провалиться, файлы — скачать.
+-- Стек — как в OPDSMenu: кадр хранит свой стек, «← Назад» с любой
+-- глубины восстанавливает предыдущий каталог без повторных запросов.
+local function browse_server(s, servers, index, path, stack)
+    local profile = servers[index]
+    path = path or profile.path
+    stack = stack or {}
+    local container
+    local function open()
+        NetworkMgr.runWhenConnected(function()
+            show_info("Читаем " .. tostring(profile.host) .. path .. "…")
+            local resp = open_client_for(profile):propfind(path)
+            if not resp.ok then
+                show_info(tostring(resp.error or "Ошибка чтения каталога"),
+                    14)
+                return
+            end
+            local exts = WebDavSync.split_extensions(
+                profile.extensions or WebDavSync.DEFAULT_EXTENSIONS)
+            local files, folders = WebDavSync.split_resources(
+                resp.items, exts)
+            table.sort(folders, function(a, b) return a.href < b.href end)
+            table.sort(files, function(a, b) return a.href < b.href end)
+
+            local items = {}
+            for _, folder in ipairs(folders) do
+                local name = WebDavSync.url_decode(
+                    WebDavSync.rel_of(folder.href, path) or folder.href)
+                    :gsub("/$", "")
+                items[#items + 1] = {
+                    text = "▸ " .. name .. "/",
+                    callback = function()
+                        if container then UIM:close(container) end
+                        local inner = {}
+                        for i, frame in ipairs(stack) do
+                            inner[i] = frame
+                        end
+                        inner[#inner + 1] = { path = path, stack = stack }
+                        browse_server(s, servers, index, folder.href, inner)
+                    end,
+                }
+            end
+            for _, file in ipairs(files) do
+                local name = WebDavSync.url_decode(
+                    WebDavSync.rel_of(file.href, path) or file.href)
+                items[#items + 1] = {
+                    text = name,
+                    subtitle = Bookshelf.fmt_size(file.size),
+                    callback = function()
+                        download_from_browse(s, servers, index, file, name)
+                    end,
+                }
+            end
+            if #items == 0 then
+                items[#items + 1] = { text_block =
+                    "Папка пуста или книг в ней нет." }
+            end
+
+            local display = WebDavSync.url_decode(
+                WebDavSync.rel_of(path, profile.path) or "")
+            local title_text = (display == nil or display == "")
+                and "WebDAV: " .. tostring(profile.name or "?")
+                or "Каталог: " .. display
+            container = show_items(title_text, items, {
+                back = true,
+                back_text = #stack > 0 and "← Назад" or "← Выход",
+                on_back = #stack > 0 and function()
+                    local parent = stack[#stack]
+                    browse_server(s, servers, index, parent.path,
+                        parent.stack or {})
+                end or nil,
+            })
+        end)
+    end
+    open()
+end
+
+-- ------------------------------------------------------------------
+-- Сам поток полной синхронизации (основной поток скрипта)
 -- ------------------------------------------------------------------
 
 local function run_sync(s, profile)
     local logger = make_logger(profile)
-    local client = WebDavClient:new{
-        host = profile.host,
-        path = profile.path,
-        user = profile.user,
-        password = profile.password,
-    }
+    local client = open_client_for(profile)
 
     logger("Запуск синхронизации")
     show_info("Подключение к серверу " .. tostring(profile.host) .. "…")
@@ -220,6 +452,8 @@ local function run_sync(s, profile)
     }
 
     local num_errors = 0
+    -- полка ОБЩАЯ (bookshelf фреймворка): читаем её список, а не свой
+    local downloads = Bookshelf.shared_list()
     if #plan.downloads == 0 then
         logger("Нет файлов для синхронизации")
         show_info("Нет файлов для синхронизации"
@@ -250,22 +484,25 @@ local function run_sync(s, profile)
             pcall(os.remove, item.local_path)
             num_errors = num_errors + 1
         else
-            local dir = item.local_path:match("^(.*/)[^/]+$")
-            if dir then
-                local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
-                if ok_lfs and lfs and lfs.mkdir then
-                    local acc = ""
-                    for seg in dir:gmatch("[^/]+") do
-                        acc = acc .. "/" .. seg
-                        pcall(lfs.mkdir, acc)
-                    end
-                end
-            end
+            ensure_dirs(item.local_path:match("^(.*/)[^/]+$"))
             local fh = io.open(item.local_path, "wb")
             if fh then
                 fh:write(dl.body)
                 fh:close()
                 state[item.rel] = item.stamp -- аналог --remote-time
+                -- ОБЩАЯ полка скачанного: источник — имя сервера
+                downloads = Bookshelf.register(downloads, {
+                    path = item.local_path,
+                    title = item.rel:match("[^/]+$") or item.rel,
+                    ext = item.rel:match("%.(%w+)$"),
+                    source = profile.name,
+                    url = item.href,
+                    stamp = item.stamp,
+                    rel = item.rel,
+                    kind = "webdav",
+                    size = #dl.body,
+                    time = os.time(),
+                })
             else
                 logger("  => Ошибка записи: " .. item.local_path)
                 num_errors = num_errors + 1
@@ -273,7 +510,7 @@ local function run_sync(s, profile)
         end
     end
     s:saveSetting("state_" .. tostring(profile.name or ""), state)
-    s:flush()
+    Bookshelf.shared_save(downloads)
 
     -- 5) удаление отсутствующих на сервере (DELETE_MODE скрипта)
     local delete_mode = profile.delete_mode or "dry_run"
@@ -286,7 +523,14 @@ local function run_sync(s, profile)
             else
                 logger("  -> Удаление файла " .. rel)
                 local ok_rm = pcall(os.remove, device_path .. rel)
-                if ok_rm then num_deleted = num_deleted + 1 end
+                if ok_rm then
+                    num_deleted = num_deleted + 1
+                    -- файл ушёл с сервера: запись из полки и строки в
+                    -- базе книг PocketBook тоже убираем
+                    downloads = Bookshelf.remove_by_path(downloads,
+                        device_path .. rel)
+                    pcall(Bookshelf.forget_book_db, device_path .. rel)
+                end
             end
         end
         -- пустые папки (кроме корня) — только после файлов
@@ -318,6 +562,7 @@ local function run_sync(s, profile)
         summary = "Нет файлов для синхронизации."
     end
     if num_deleted > 0 then
+        Bookshelf.shared_save(downloads)
         summary = summary .. string.format("\nУдалено файлов: %d шт.",
             num_deleted)
     end
@@ -393,8 +638,8 @@ local function profile_fields(existing)
           value = existing and existing.host or "", hint = "https://…" },
         { key = "path", title = "Папка на сервере",
           description = "Со слэшами с обоих концов",
-          value = existing and existing.path or "/dav/pocketbook/",
-          hint = "/dav/pocketbook/" },
+          value = existing and existing.path or "/dav/",
+          hint = "/dav/" },
         { key = "user", title = "Логин", value = existing and existing.user
             or "", hint = "логин" },
         { key = "password", title = "Пароль", value = existing
@@ -448,7 +693,14 @@ local function server_menu(s, servers, index)
     local container
     local items = {
         {
-            text = "Синхронизировать сейчас",
+            text = "Открыть каталог (выбор файлов)",
+            callback = function()
+                if container then UIM:close(container) end
+                browse_server(s, servers, index)
+            end,
+        },
+        {
+            text = "Синхронизировать всё (как скрипт)",
             callback = function()
                 NetworkMgr.runWhenConnected(function()
                     run_sync(s, profile)
@@ -551,15 +803,17 @@ function M.show(s)
     }
     if #servers == 0 then
         items[#items + 1] = { text_block =
-            "Серверы не заданы.\n«Добавить сервер…» — адрес WebDAV "
-            .. "(Яндекс.Диск, Synology Drive и др.). Старый webdav.conf "
-            .. "подхватится автоматически при первом запуске." }
+            "Серверы не заданы.\n«Добавить сервер…» — адрес WebDAV-сервера. "
+            .. "Старый webdav.conf подхватится автоматически при первом "
+            .. "запуске." }
     end
-    container = show_items("WebDAV синхронизация", items, { back = true })
+    container = show_items("WebDAV", items, { back = true })
 end
 
 -- Экспорт для смок-теста (без экрана)
 M._import_conf_file = import_conf_file
 M._run_sync = run_sync
+M._profile_fields = profile_fields
+M._update_book = M.update_book
 
 return M

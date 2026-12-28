@@ -78,6 +78,7 @@ local Screen = require("device").screen
 local CenterContainer = require("koshim.container").centercontainer
 
 local Client = require("YandexBooksClient")
+local Bookshelf = require("bookshelf")
 local GraphQL = require("YandexBooksGraphQL")
 local Catalog = require("YandexBooksCatalog")
 local Rest = require("YandexBooksRest")
@@ -227,6 +228,18 @@ function M.download_book_online(s, uuid)
     s:saveSetting("last_book", final_path)
     s:saveSetting("last_title", info.title)
     s:flush()
+    -- ОБЩАЯ полка скачанного (bookshelf фреймворка): пометка источника —
+    -- «Яндекс Книги». Обновления нет: EPUB собирается из личной страницы
+    -- книги аккаунта, стабильного адреса файла у сервиса нет.
+    Bookshelf.record{
+        path = final_path,
+        title = info.title,
+        ext = "epub",
+        source = "Яндекс Книги",
+        kind = "yandex_books",
+        size = info.size,
+        time = os.time(),
+    }
 
     local summary = string.format(
         "Книга скачана: %s\nГлав: %d. Размер: %d КБ.%s\n\nОткрыть её сейчас?",

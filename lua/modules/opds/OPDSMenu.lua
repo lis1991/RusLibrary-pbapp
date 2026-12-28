@@ -13,7 +13,9 @@ InputDialog, ConfirmBox, InfoMessage; тулбар «← Выход» рисуе
 Навигация: вложенные разделы — новые экраны со стеком «← Назад»;
 постраничные фиды — «Ещё…» по rel=next; поиск — по OpenSearch-шаблону
 каталога (см. OPDSClient). Скачанные книги кладутся в папку
-{download_folder}/opds/<каталог>/ и открываются стандартной читалкой.
+{download_folder}/opds/<каталог>/, открываются стандартной читалкой и
+регистрируются в ОБЩЕЙ полке «Скачанные книги» (bookshelf фреймворка,
+модуль shelf): пометка источника — название каталога.
 ]]
 local UIM = require("koshim.uimanager")
 local Menu = require("koshim.menu")
@@ -28,8 +30,9 @@ local Screen = require("device").screen
 local CenterContainer = require("koshim.container").centercontainer
 
 local OPDSClient = require("OPDSClient")
+local Bookshelf = require("bookshelf")
 
-local M = { VERSION = "1.0.0" }
+local M = { VERSION = "2.0.0" }
 
 -- ------------------------------------------------------------------
 -- Настройки и клиент
@@ -61,6 +64,41 @@ local function open_client(catalog)
         user = catalog and catalog.user or nil,
         password = catalog and catalog.password or nil,
     }
+end
+
+-- Каталог по имени (для обновления скачанной книги с его creds)
+local function catalog_by_name(s, name)
+    for _, catalog in ipairs(get_catalogs(s)) do
+        if tostring(catalog.name or "") == tostring(name or "") then
+            return catalog
+        end
+    end
+    return nil
+end
+
+-- Обновление скачанной книги: перекачать тот же acquisition-файл.
+-- Экспортируется для провайдера общей полки (main.lua модуля).
+function M.update_book(s, book)
+    local catalog = catalog_by_name(s, book.source)
+    if not catalog then
+        return nil, "каталог «" .. tostring(book.source)
+            .. "» удалён из настроек — обновление недоступно"
+    end
+    local resp = open_client(catalog):fetch(book.url)
+    if not resp.ok then
+        return nil, resp.error or ("HTTP " .. tostring(resp.status))
+    end
+    if not resp.body or #resp.body == 0 then
+        return nil, "сервер вернул пустой файл"
+    end
+    local fh = io.open(book.path, "wb")
+    if not fh then
+        return nil, "не удалось записать файл:\n" .. tostring(book.path)
+    end
+    fh:write(resp.body)
+    fh:close()
+    book.size = #resp.body
+    return true, "Обновлено: " .. tostring(book.title or book.path)
 end
 
 local function show_info(text, timeout)
@@ -306,6 +344,20 @@ local function download_acquisition(s, client, catalog, entry, acq)
     end
     fh:write(resp.body)
     fh:close()
+    -- ОБЩАЯ полка скачанного (bookshelf фреймворка): книга появится в
+    -- «Скачанные книги» с пометкой источника (название каталога) и
+    -- адресом для обновления; владелец записи — этот модуль (kind)
+    Bookshelf.record{
+        path = path,
+        title = entry.title,
+        author = entry.author,
+        ext = tostring(acq.ext or "bin"),
+        source = catalog and catalog.name or "OPDS",
+        url = acq.href,
+        kind = "opds",
+        size = #resp.body,
+        time = os.time(),
+    }
     UIM:show(ConfirmBox:new{
         text = "Скачано: " .. path
             .. string.format("\n\nРазмер: %.1f МБ\n\nОткрыть сейчас?",
@@ -569,5 +621,6 @@ end
 
 -- Экспорт для смок-теста (без экрана): часть меню, проверяемая на ПК
 M._safe_name = safe_name
+M._update_book = M.update_book
 
 return M

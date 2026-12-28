@@ -29,6 +29,7 @@ local AuthorToday = require("author_today")
 local Storage = require("AuthorTodayStorage")
 local PBProgress = require("pb_progress")
 local ATCovers = require("ATCovers")
+local Bookshelf = require("bookshelf")
 
 local plugin = nil
 
@@ -152,6 +153,17 @@ local function install_cover_bridge(plugin)
         if ok and lib_work and lib_work.id then
             local entry = Storage:getWork(tostring(lib_work.id))
             if entry then
+                -- ОБЩАЯ полка «Скачанные книги»: работа появляется там
+                -- наравне с OPDS/WebDAV/ЛитРес (пометка источника —
+                -- «Author.Today»), независимо от судьбы обложки
+                pcall(Bookshelf.record, {
+                    path = entry.path,
+                    title = entry.title or (lib_work and lib_work.title),
+                    author = entry.author or (lib_work and lib_work.author),
+                    ext = entry.path and entry.path:match("%.(%w+)$"),
+                    source = "Author.Today",
+                    kind = "author_today",
+                })
                 local ok_inject, err_inject = pcall(inject_server_cover, entry, lib_work)
                 if not ok_inject then
                     -- ошибка вставки не роняет синхронизацию
@@ -181,6 +193,8 @@ local function install_delete_bridge(plugin)
                 local conn = PBProgress._conn()
                 if conn then PBProgress.forgetBook(conn, work.path) end
                 PBProgress.forgetWorkState(Storage, tostring(work.id))
+                -- запись убирается и из ОБЩЕЙ полки приложения
+                Bookshelf.shared_remove(work.path)
             end)
             if not ok then
                 host.log("pb_progress: cleanup after delete failed:",
@@ -190,6 +204,22 @@ local function install_delete_bridge(plugin)
         end)
     end
 end
+
+-- Провайдер общей полки для книг этого модуля: при удалении из «Скачанных
+-- книг» убрать и состояние работы (манифест + кеш глав + forgetWorkState);
+-- файл и строки базы PocketBook убирает сама полка.
+Bookshelf.set_provider("author_today", {
+    delete = function(book)
+        for _, work in ipairs(Storage:listWorks() or {}) do
+            if work.path == book.path and work.id then
+                Storage:removeWork(tostring(work.id))
+                pcall(PBProgress.forgetWorkState, Storage,
+                    tostring(work.id))
+                break
+            end
+        end
+    end,
+})
 
 -- Дескриптор модуля (контракт Rus.Library).
 local M = {

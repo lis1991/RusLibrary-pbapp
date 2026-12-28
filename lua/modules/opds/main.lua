@@ -8,23 +8,39 @@
 разбор фидов и поиск, PokOPDS + Pocketbook-OPDSClient). Интерфейс — как
 у модулей Author.Today / ЛитРес (OPDSMenu.lua, koshim-фреймворк).
 Каталогов может быть несколько: список хранится в settings/opds.lua.
+
+Скачанное регистрируется в ОБЩЕЙ полке «Скачанные книги»
+(lua/framework/bookshelf.lua, модуль shelf): при старте модуль
+переносит туда свой старый личный список (migrate) и заявляет себя
+владельцем своих книг (провайдер update — перекачка acquisition-файла).
 ]]
 
 local OPDSMenu = require("OPDSMenu")
+local Bookshelf = require("bookshelf")
 local LuaSettings = require("luasettings")
 local DataStorage = require("datastorage")
+
+local function settings()
+    return LuaSettings:open(DataStorage.getSettingsDir() .. "/opds.lua")
+end
 
 local M = {
     name = "opds",
     title = "OPDS-каталоги",
 
     init = function()
-        -- настроек при старте не требует: каталоги добавляются в меню
+        -- старый личный список скачанного — в общую полку (один раз)
+        Bookshelf.migrate("opds", settings())
+        -- обновление книг этой полки с OPDS-серверов — за этим модулем
+        Bookshelf.set_provider("opds", {
+            update = function(book)
+                return OPDSMenu.update_book(settings(), book)
+            end,
+        })
     end,
 
     show = function()
-        OPDSMenu.show(LuaSettings:open(
-            DataStorage.getSettingsDir() .. "/opds.lua"))
+        OPDSMenu.show(settings())
     end,
 }
 

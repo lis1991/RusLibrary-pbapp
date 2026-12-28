@@ -5359,10 +5359,57 @@ do
     local loaded, lerr = cl:load("https://h.org/index2.xml")
     check("opds: client:load — фетч и разбор на моке",
         loaded ~= nil and loaded.title == "Каталог", tostring(lerr))
+
+    -- полка скачанного (bookshelf): регистрация/сортировка/удаление.
+    -- «Источник» — название каталога — пишется у каждой книги
+    do
+        local Bookshelf = require("bookshelf")
+        local list = Bookshelf.register(nil, {
+            path = "/mnt/ext1/opds/А/Б.epub", title = "Б",
+            author = "Автор Б", source = "Каталог 2", time = 200,
+        })
+        list = Bookshelf.register(list, {
+            path = "/mnt/ext1/opds/А/а.epub", title = "А",
+            author = "Автор А", source = "Каталог 1", time = 100,
+        })
+        check("полка: регистрация двух книг", #list == 2)
+        list = Bookshelf.register(list, {
+            path = "/mnt/ext1/opds/А/а.epub", title = "А (v2)",
+            author = "Автор А", source = "Каталог 1", time = 300,
+        })
+        check("полка: перекачка заменяет запись по пути",
+            #list == 2 and list[#list].title == "А (v2)")
+        local by_time = Bookshelf.sort_items(list, "time", "desc")
+        check("полка: сортировка по дате — свежие сверху",
+            by_time[1].path == "/mnt/ext1/opds/А/а.epub")
+        local by_title = Bookshelf.sort_items(list, "title", "asc")
+        check("полка: сортировка по названию",
+            by_title[1].title == "А (v2)" and by_title[2].title == "Б")
+        list = Bookshelf.register(list, {
+            path = "/mnt/ext1/opds/В/в.epub", title = "В",
+            source = "Каталог 1", time = 400,
+        })
+        local by_author = Bookshelf.sort_items(list, "author", "asc")
+        check("полка: книга без автора — в конце списка",
+            by_author[#by_author].title == "В")
+        local key1, dir1 = Bookshelf.pick_sort("title", "asc", "title")
+        check("полка: повторный выбор ключа меняет направление",
+            key1 == "title" and dir1 == "desc")
+        local key2, dir2 = Bookshelf.pick_sort("title", "desc", "time")
+        check("полка: новый ключ — направление по умолчанию",
+            key2 == "time" and dir2 == "desc")
+        local removed
+        list, removed = Bookshelf.remove_by_path(list,
+            "/mnt/ext1/opds/А/а.epub")
+        check("полка: удаление по пути",
+            #list == 2 and removed ~= nil and removed.title == "А (v2)")
+        check("полка: чистка базы на ПК (базы нет) — не ошибка",
+            Bookshelf.forget_book_db("/mnt/ext1/opds/А/а.epub") == true)
+    end
 end
 
 ------------------------------------------------------------------------
--- Модуль «WebDAV синхронизация»: клиент PROPFIND/GET и чистая логика
+-- Модуль «WebDAV»: клиент PROPFIND/GET и чистая логика
 -- синка (перенос webdav_sync2.app v1.4)
 ------------------------------------------------------------------------
 
@@ -5563,9 +5610,127 @@ do
     os.remove(conf_path)
     check("webdav: импорт — файла нет -> nil (тихо)",
         WebDavMenu._import_conf_file("/nonexistent/webdav.conf") == nil)
+
+    -- форма добавления сервера: дефолты нейтральные (никаких чужих
+    -- адресов/путей в коде быть не должно — серверы добавляет человек)
+    do
+        local path_field
+        for _, f in ipairs(WebDavMenu._profile_fields(nil)) do
+            if f.key == "path" then path_field = f end
+        end
+        check("webdav: форма сервера — путь по умолчанию нейтральный",
+            path_field ~= nil and path_field.value == "/dav/"
+                and path_field.hint == "/dav/")
+    end
 end
 end
 smoke_section_new_modules()
+
+------------------------------------------------------------------------
+-- ОБЩАЯ полка скачанного (bookshelf 2.0): общее хранилище
+-- (settings/downloads.lua), провайдеры модулей-владельцев, миграция
+------------------------------------------------------------------------
+
+local function smoke_section_shelf()
+    local Bookshelf = require("bookshelf")
+    local LuaSettings = require("luasettings")
+    local DataStorage = require("datastorage")
+
+    -- чистое общее хранилище (файл живёт между запусками теста)
+    local shared = Bookshelf.shared()
+    shared:saveSetting("downloads", {})
+    shared:flush()
+
+    check("полка: запись отклоняется без пути",
+        Bookshelf.record{ title = "нет пути" } == false
+            and Bookshelf.record("строка") == false)
+
+    Bookshelf.record{ path = "/mnt/ext1/books/ат.epub",
+        title = "АТ", source = "Author.Today", kind = "author_today" }
+    Bookshelf.record{ path = "/mnt/ext1/books/опдс.epub",
+        title = "ОПДС", source = "Флибуста", kind = "opds",
+        url = "https://example.org/dl/1", time = 500 }
+    Bookshelf.record{ path = "/mnt/ext1/books/опдс.epub",
+        title = "ОПДС v2", source = "Флибуста", kind = "opds",
+        url = "https://example.org/dl/1", time = 600 }
+    local list = Bookshelf.shared_list()
+    check("полка: общее хранилище — перекачка заменяет запись по пути",
+        Bookshelf.count() == 2
+            and Bookshelf.find_by_path(list,
+                "/mnt/ext1/books/опдс.epub").title == "ОПДС v2")
+    check("полка: время скачивания проставляется автоматически",
+        type(Bookshelf.find_by_path(list,
+            "/mnt/ext1/books/ат.epub").time) == "number")
+
+    -- провайдеры модулей-владельцев: update/delete по kind
+    local calls = { update = 0, delete = 0 }
+    Bookshelf.set_provider("test_kind", {
+        update = function()
+            calls.update = calls.update + 1
+            return true, "обновлено"
+        end,
+        delete = function()
+            calls.delete = calls.delete + 1
+        end,
+    })
+    check("полка: провайдер находится по kind и только по нему",
+        Bookshelf.provider_for{ kind = "test_kind" } ~= nil
+            and Bookshelf.provider_for{ kind = "нет_такого" } == nil
+            and Bookshelf.provider_for("строка") == nil)
+    check("полка: обновление — только url + провайдер с update",
+        Bookshelf.can_update{ kind = "test_kind", url = "https://x" }
+            and not Bookshelf.can_update{ kind = "test_kind" }
+            and not Bookshelf.can_update{ kind = "нет_такого",
+                url = "https://x" }
+            and not Bookshelf.can_update{ kind = "author_today",
+                url = "https://x" }) -- у AT заявлен только delete
+    local p = Bookshelf.provider_for{ kind = "test_kind" }
+    p.update{}; p.delete{}
+    check("полка: колбэки провайдера вызываются",
+        calls.update == 1 and calls.delete == 1)
+
+    -- миграция старого личного списка модуля в общую полку
+    local legacy = LuaSettings:open(
+        DataStorage.getSettingsDir() .. "/opds.lua")
+    legacy:saveSetting("downloads", {
+        { path = "/mnt/ext1/opds/старая.epub", title = "Старая",
+          source = "Каталог", time = 1 },
+        { path = "/mnt/ext1/opds/старая2.epub", title = "Старая 2" },
+        "мусор",
+    })
+    legacy:flush()
+    local moved = Bookshelf.migrate("opds", legacy)
+    check("полка: миграция переносит записи и помечает kind",
+        moved == 2
+            and Bookshelf.find_by_path(Bookshelf.shared_list(),
+                "/mnt/ext1/opds/старая.epub").kind == "opds"
+            and legacy:readSetting("downloads") == nil)
+    check("полка: миграция повторно — no-op",
+        Bookshelf.migrate("opds", legacy) == 0)
+    check("полка: миграция без настроек — no-op",
+        Bookshelf.migrate("opds", nil) == 0)
+
+    Bookshelf.shared_remove("/mnt/ext1/books/ат.epub")
+    check("полка: shared_remove убирает запись",
+        Bookshelf.find_by_path(Bookshelf.shared_list(),
+            "/mnt/ext1/books/ат.epub") == nil)
+
+    -- каждый зарегистрированный модуль имеет загружаемый main.lua
+    -- (ловит опечатки вида "--[ain.lua" вместо "--[[main.lua")
+    local app_settings = dofile(root .. "/lua/settings.lua")
+    local broken
+    for _, mod in ipairs(app_settings.modules) do
+        local chunk, err = loadfile(
+            root .. "/lua/" .. mod.path .. "/main.lua")
+        if not chunk then broken = mod.name .. ": " .. tostring(err) end
+    end
+    check("модули: main.lua каждого модуля разбирается", broken == nil,
+        broken)
+    check("модули: полка зарегистрирована последним пунктом",
+        app_settings.app.version == "1.4.0"
+            and app_settings.modules[#app_settings.modules].name == "shelf")
+end
+smoke_section_shelf()
 
 ------------------------------------------------------------------------
 
