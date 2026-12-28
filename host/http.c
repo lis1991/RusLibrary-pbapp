@@ -317,6 +317,11 @@ int l_http_request(lua_State *L)
     size_t body_len = 0;
     const char *body = lua_isnoneornil(L, 4) ? NULL : luaL_checklstring(L, 4, &body_len);
     long timeout = (long)luaL_optnumber(L, 5, DEFAULT_TIMEOUT);
+    /* quiet: адрес сервера в журнал не пишется (WebDAV-сервер пользователя
+     * приватен — требование владельца 2026-12-28); ставит shim по
+     * hide_url запроса. Подробности ошибки при quiet опускаются:
+     * текст curl содержит имя хоста. */
+    int quiet = lua_toboolean(L, 6);
 
     CURL *curl = NULL;
     struct curl_slist *req_hdrs = NULL;
@@ -398,7 +403,8 @@ int l_http_request(lua_State *L)
         char fb_note[192] = {0};
         struct curl_slist *resolve = dns_fallback_slist(url, fb_note, sizeof(fb_note));
         if (resolve) {
-            http_journal(url, rc, fb_note);
+            http_journal(quiet ? "(адрес скрыт)" : url, rc,
+                         quiet ? "" : fb_note);
             curl_easy_setopt(curl, CURLOPT_RESOLVE, resolve);
             rc = curl_easy_perform(curl);
             curl_slist_free_all(resolve);
@@ -408,7 +414,8 @@ int l_http_request(lua_State *L)
         char msg[512];
         snprintf(msg, sizeof(msg), "curl: %s%s", errbuf[0] ? errbuf : curl_easy_strerror(rc),
                  rc == CURLE_OPERATION_TIMEDOUT ? " (timeout)" : "");
-        http_journal(url, rc, errbuf[0] ? errbuf : curl_easy_strerror(rc));
+        http_journal(quiet ? "(адрес скрыт)" : url, rc,
+                     quiet ? "" : (errbuf[0] ? errbuf : curl_easy_strerror(rc)));
         return finish_err(L, curl, req_hdrs, &body_buf, msg);
     }
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);

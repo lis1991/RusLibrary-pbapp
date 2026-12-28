@@ -5622,6 +5622,56 @@ do
             path_field ~= nil and path_field.value == "/dav/"
                 and path_field.hint == "/dav/")
     end
+
+    -- приватность (требование владельца 2026-12-28): адрес сервера не
+    -- попадает в журнал и в тексты. Клиент: ошибка сети без имени хоста.
+    do
+        local fail_https = { request = function()
+            return nil, "curl: Could not resolve host: dav.example.org"
+        end }
+        local fail_dav = require("WebDavClient"):new{
+            https = fail_https, host = "https://dav.example.org",
+            path = "/dav/pb/", user = "user", password = "pass" }
+        local fail_resp = fail_dav:propfind("/dav/pb/")
+        check("webdav: ошибка сети — адрес сервера вырезан из текста",
+            fail_resp and not fail_resp.ok
+                and fail_resp.error:find("dav.example.org", 1, true) == nil
+                and fail_resp.error:find("(адрес)", 1, true) ~= nil,
+            fail_resp and fail_resp.error)
+    end
+
+    -- приватность: shim (ssl.https) с hide_url не пишет адрес в журнал
+    do
+        package.loaded["shim.socketutil_state"] = { block = 30, total = 120 }
+        local shimlog, fail_arg = {}, nil
+        local fake_host = {
+            log = function(...)
+                local parts = {}
+                for i = 1, select("#", ...) do
+                    parts[#parts + 1] = tostring((select(i, ...)))
+                end
+                shimlog[#shimlog + 1] = table.concat(parts, "\t")
+            end,
+            http_request = function(_, url, method, hdrs, body, quiet)
+                fail_arg = { url = url, method = method, quiet = quiet }
+                return nil, "curl: Could not resolve host: dav.example.org"
+            end,
+        }
+        local https = require("framework/shim/preload")
+            ._ssl_https_factory(fake_host)
+        local ltn12 = require("ltn12")
+        local sink = ltn12.sink.table({})
+        https.request{ url = "https://dav.example.org/dav/pb/",
+            method = "PROPFIND", headers = { ["Content-Type"] = "text/xml" },
+            sink = sink, hide_url = true }
+        local logged = table.concat(shimlog, "\n")
+        check("webdav: shim hide_url — в журнале «(адрес скрыт)», quiet в C",
+            fail_arg and fail_arg.quiet == true
+                and logged:find("dav.example.org", 1, true) == nil
+                and logged:find("(адрес скрыт)", 1, true) ~= nil
+                and logged:find("PROPFIND", 1, true) ~= nil,
+            table.concat(shimlog, " | "))
+    end
 end
 end
 smoke_section_new_modules()
@@ -5727,7 +5777,7 @@ local function smoke_section_shelf()
     check("модули: main.lua каждого модуля разбирается", broken == nil,
         broken)
     check("модули: полка зарегистрирована последним пунктом",
-        app_settings.app.version == "1.4.0"
+        app_settings.app.version == "1.4.1"
             and app_settings.modules[#app_settings.modules].name == "shelf")
 end
 smoke_section_shelf()

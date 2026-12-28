@@ -223,7 +223,9 @@ local function collect_server_files(client, profile, logger)
 
     while #queue > 0 do
         local path = table.remove(queue)
-        logger("Чтение " .. profile.host .. path)
+        -- адрес сервера в журнал не пишем (приватен): только путь
+        logger("Чтение каталога "
+            .. (WebDavSync.rel_of(path, profile.path) or path))
         local resp = client:propfind(path)
         if not resp.ok then
             return nil, resp.error or "Ошибка чтения каталога"
@@ -340,7 +342,8 @@ local function browse_server(s, servers, index, path, stack)
     local container
     local function open()
         NetworkMgr.runWhenConnected(function()
-            show_info("Читаем " .. tostring(profile.host) .. path .. "…")
+            show_info("Читаем «"
+                .. tostring(profile.name or "сервер") .. "»…")
             local resp = open_client_for(profile):propfind(path)
             if not resp.ok then
                 show_info(tostring(resp.error or "Ошибка чтения каталога"),
@@ -416,7 +419,7 @@ local function run_sync(s, profile)
     local client = open_client_for(profile)
 
     logger("Запуск синхронизации")
-    show_info("Подключение к серверу " .. tostring(profile.host) .. "…")
+    show_info("Подключение…")
 
     local device_path = profile.device_path or DEFAULT_DEVICE_PATH
     if device_path == "" or device_path == "/" then
@@ -788,9 +791,10 @@ function M.show(s)
     local container
     local items = {}
     for index, profile in ipairs(servers) do
+        -- Приватность: адрес сервера в меню не показывается — только
+        -- название профиля (адрес виден в «Изменить настройки»).
         items[#items + 1] = {
             text = profile.name or ("#" .. tostring(index)),
-            subtitle = profile.host,
             callback = function() server_menu(s, servers, index) end,
         }
     end

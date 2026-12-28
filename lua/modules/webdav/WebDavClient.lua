@@ -78,6 +78,13 @@ end
 
 -- HTTP-запрос: { ok, status, headers, body } | { ok = false, error }
 -- (REDIRECTS не следуем: WebDAV-серверы обычно отдают коды напрямую)
+-- hide_url: сервер пользователя приватен (требование владельца
+-- 2026-12-28) — транспорт не пишет адрес в журнал; в текстах ошибок
+-- имя хоста вырезается (curl-сообщения его содержат).
+local function escape_pattern(text)
+    return (tostring(text):gsub("([%W])", "%%%1"))
+end
+
 function M:request(method, url, body, extra_headers)
     local ltn12 = require("ltn12")
     local sink, sink_table = ltn12.sink.table({})
@@ -89,15 +96,21 @@ function M:request(method, url, body, extra_headers)
         source = body and ltn12.source.string(body) or nil,
         protocol = "any",
         options = "all",
+        hide_url = true,
     })
     if response == 1 then
         return { ok = status == 200 or status == 207, status = status,
                  headers = response_headers,
                  body = table.concat(sink_table or {}) }
     end
+    local message = tostring(status or "network error")
+    local host_name = tostring(url):match("^%a[%w+.-]*://([^/]+)")
+    if host_name and host_name ~= "" then
+        message = message:gsub(escape_pattern(host_name), "(адрес)")
+    end
     return { ok = false, status = nil,
              error = "Сеть недоступна или сервер не ответил ("
-                 .. tostring(status) .. ")" }
+                 .. message .. ")" }
 end
 
 -- Карта ошибок скрипта: 401/403 → «доступ запрещён», прочие → сервер.

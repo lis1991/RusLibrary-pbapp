@@ -57,7 +57,11 @@ local function shim_ssl_https(host)
         -- (curl) видна на устройстве только как «Сеть недоступна или сервер
         -- не отвечает» — performRequest из плагина сообщение curl теряет
         -- (лог 2026-12-06 19:19: третий запрос подряд падал мгновенно).
-        host.log("HTTP", req.method or "GET", req.url)
+        -- URL в журнал не всегда: WebDAV-сервер пользователя приватен
+        -- (требование владельца 2026-12-28) — у запроса может стоять
+        -- hide_url = true, тогда вместо адреса пишется пометка.
+        local log_url = req.hide_url and "(адрес скрыт)" or req.url
+        host.log("HTTP", req.method or "GET", log_url)
 
         -- Прогресс на экран загрузки (хук ставит app.lua, см. draw_loading):
         -- большая библиотека — 30+ запросов на пару минут, и без обновления
@@ -66,11 +70,23 @@ local function shim_ssl_https(host)
 
         local status, resp_headers, resp_body =
             host.http_request(req.url, req.method or "GET",
-                flatten_headers(req.headers), body, state.total)
+                flatten_headers(req.headers), body, state.total,
+                req.hide_url and true or false)
 
         if not status then
             -- resp_headers здесь — сообщение об ошибке curl из host.http_request
-            host.log("HTTP FAIL:", req.url, "->", tostring(resp_headers or "network error"))
+            local detail = tostring(resp_headers or "network error")
+            if req.hide_url then
+                -- curl-текст содержит имя хоста («Could not resolve
+                -- host: …») — вырезаем, сервер в журнал не попадает
+                local host_name = tostring(req.url)
+                    :match("^%a[%w+.-]*://([^/]+)")
+                if host_name and host_name ~= "" then
+                    detail = detail:gsub(
+                        host_name:gsub("([%W])", "%%%1"), "(адрес)")
+                end
+            end
+            host.log("HTTP FAIL:", log_url, "->", detail)
             return nil, resp_headers or "network error", nil
         end
 
@@ -90,6 +106,10 @@ local function shim_ssl_https(host)
 
     return https
 end
+
+-- Фабрика экспортирована для смок-теста: маска hide_url проверяется
+-- на моке host без установки всех шимов разом.
+M._ssl_https_factory = shim_ssl_https
 
 function M.install()
     local host = require("host")
