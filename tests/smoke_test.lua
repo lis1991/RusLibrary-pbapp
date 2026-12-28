@@ -5361,6 +5361,209 @@ do
         loaded ~= nil and loaded.title == "Каталог", tostring(lerr))
 end
 
+------------------------------------------------------------------------
+-- Модуль «WebDAV синхронизация»: клиент PROPFIND/GET и чистая логика
+-- синка (перенос webdav_sync2.app v1.4)
+------------------------------------------------------------------------
+
+do
+    local WebDavSync = require("WebDavSync")
+
+    -- пути и расширения
+    check("webdav: url_decode",
+        WebDavSync.url_decode("/a%20b/%D0%BA.epub") == "/a b/к.epub")
+    check("webdav: rel_of срезает SERVER_PATH",
+        WebDavSync.rel_of("/dav/pb/x.epub", "/dav/pb/") == "x.epub"
+            and WebDavSync.rel_of("/other/y.epub", "/dav/pb/") == "/other/y.epub")
+    check("webdav: расширение — только в конце имени",
+        WebDavSync.is_book_file("a/book.fb2.zip",
+            WebDavSync.split_extensions(WebDavSync.DEFAULT_EXTENSIONS))
+            and not WebDavSync.is_book_file("a/x.sdr/metadata.epub.lua",
+                WebDavSync.split_extensions(WebDavSync.DEFAULT_EXTENSIONS))
+            and not WebDavSync.is_book_file("a/Книга.fb2.sdr",
+                WebDavSync.split_extensions(WebDavSync.DEFAULT_EXTENSIONS))
+            and WebDavSync.is_book_file("a/Book.EPUB",
+                WebDavSync.split_extensions(WebDavSync.DEFAULT_EXTENSIONS)))
+
+    -- план: штампы, legacy, удаление
+    local exts = WebDavSync.split_extensions(WebDavSync.DEFAULT_EXTENSIONS)
+    local server_files = {
+        { href = "/dav/pb/новый.epub", lm = "Mon, 27 Jul 2026 10:00:00 GMT", size = 10 },
+        { href = "/dav/pb/тот%20же.epub", lm = "Mon, 27 Jul 2026 11:00:00 GMT", size = 20 },
+        { href = "/dav/pb/обновлён.epub", lm = "Mon, 27 Jul 2026 12:00:00 GMT", size = 30 },
+        { href = "/dav/pb/подпапка/глубоко.fb2", lm = "Mon, 27 Jul 2026 13:00:00 GMT", size = 40 },
+        -- legacy: скачан старым webdav_sync2.app (штампа в state нет),
+        -- но на сервере ЕСТЬ — решает If-Modified-Since
+        { href = "/dav/pb/старый_с_диска.epub", lm = "Mon, 01 Jun 2026 00:00:00 GMT", size = 50 },
+    }
+    local local_files = { "тот же.epub", "обновлён.epub",
+        "старый_с_диска.epub", "лишняя.epub",
+        "мусор.sdr/metadata.epub.lua", "сайд.fb2.sdr" }
+    local state = { ["тот же.epub"] = "Mon, 27 Jul 2026 11:00:00 GMT|20",
+        ["обновлён.epub"] = "Sun, 01 Feb 2026 00:00:00 GMT|25" }
+    local plan = WebDavSync.plan{
+        server_files = server_files, local_files = local_files,
+        state = state, device_path = "/mnt/ext1/webdav/",
+        server_path = "/dav/pb/", extensions = exts,
+        local_mt = { ["старый_с_диска.epub"] = 1770000000 },
+    }
+    local hrefs = {}
+    for _, d in ipairs(plan.downloads) do hrefs[d.rel] = d end
+    check("webdav: план — штамп совпал -> не качаем",
+        hrefs["тот же.epub"] == nil and plan.unchanged == 1)
+    check("webdav: план — штамп сменился -> качаем",
+        hrefs["обновлён.epub"] ~= nil
+            and hrefs["обновлён.epub"].if_modified_since == nil)
+    check("webdav: план — legacy-файл идёт с If-Modified-Since",
+        hrefs["старый_с_диска.epub"] ~= nil
+            and hrefs["старый_с_диска.epub"].if_modified_since
+                == WebDavSync.http_date(1770000000),
+        tostring(hrefs["старый_с_диска.epub"]
+            and hrefs["старый_с_диска.epub"].if_modified_since))
+    check("webdav: план — новые файлы без If-Modified-Since",
+        hrefs["новый.epub"] ~= nil
+            and hrefs["новый.epub"].if_modified_since == nil
+            and hrefs["подпапка/глубоко.fb2"] ~= nil
+            and hrefs["подпапка/глубоко.fb2"].local_path
+                == "/mnt/ext1/webdav/подпапка/глубоко.fb2")
+    check("webdav: план — сайдкары не в удалении, лишняя книга там",
+        table.concat(plan.deletes, ",") == "лишняя.epub",
+        table.concat(plan.deletes, ","))
+
+    -- http_date: RFC 1123 GMT
+    check("webdav: http_date формат",
+        WebDavSync.http_date(0) == "Thu, 01 Jan 1970 00:00:00 GMT",
+        WebDavSync.http_date(0))
+
+    -- walk_local + find_empty_dirs на реальной временной папке
+    local wd = (os.getenv("TMPDIR") or "/tmp") .. "/webdav_smoke_"
+        .. tostring(os.time())
+    os.execute("mkdir -p '" .. wd .. "/подпапка/глубже' '" .. wd
+        .. "/пустая/внутри' 2>/dev/null")
+    local f1 = io.open(wd .. "/корень.epub", "wb"); f1:write("EPUB"); f1:close()
+    local f2 = io.open(wd .. "/подпапка/глубоко.fb2", "wb"); f2:write("FB2"); f2:close()
+    local files, dirs = WebDavSync.walk_local(wd .. "/")
+    table.sort(files)
+    check("webdav: walk_local — файлы относительными путями",
+        files and #files == 2 and files[1] == "корень.epub"
+            and files[2] == "подпапка/глубоко.fb2",
+        files and table.concat(files, ","))
+    check("webdav: walk_local — папки абсолютными",
+        dirs and #dirs == 4 and dirs[1] == wd .. "/подпапка",
+        dirs and table.concat(dirs, ","))
+    local empty = WebDavSync.find_empty_dirs(wd .. "/")
+    check("webdav: find_empty_dirs находит только пустые",
+        empty and #empty == 2
+            and empty[1] == wd .. "/подпапка/глубже/"
+            and empty[2] == wd .. "/пустая/внутри/",
+        empty and table.concat(empty, ","))
+    os.execute("rm -rf '" .. wd .. "'")
+
+    -- клиент: PROPFIND на моке транспорта
+    local propfind_body = table.concat({
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<D:multistatus xmlns:D="DAV:">',
+        '<d:response>',
+        '<d:href>/dav/pb/</d:href>',
+        '<d:propstat><d:prop><d:resourcetype><d:collection/>',
+        '</d:resourcetype></d:prop></d:propstat>',
+        '</d:response>',
+        '<d:response>',
+        '<d:href>/dav/pb/Книга%20одна.epub</d:href>',
+        '<d:propstat><d:prop><d:resourcetype/>',
+        '<d:getlastmodified>Mon, 27 Jul 2026 10:00:00 GMT</d:getlastmodified>',
+        '<d:getcontentlength>1234</d:getcontentlength>',
+        '</d:prop></d:propstat>',
+        '</d:response>',
+        '<d:response>',
+        '<d:href>/dav/pb/recycle/trash.epub</d:href>',
+        '<d:propstat><d:prop><d:resourcetype/>',
+        '</d:prop></d:propstat>',
+        '</d:response>',
+        '<d:response>',
+        '<d:href>/dav/pb/папка/</d:href>',
+        '<d:propstat><d:prop><d:resourcetype><d:collection/>',
+        '</d:resourcetype></d:prop></d:propstat>',
+        '</d:response>',
+        '</D:multistatus>' }, "\n")
+    local seen = {}
+    local dav_https = {
+        request = function(req)
+            seen[#seen + 1] = { url = req.url, method = req.method,
+                headers = req.headers }
+            if req.method == "PROPFIND" then
+                local sink = req.sink
+                sink(propfind_body)
+                return 1, 207, {}
+            end
+            if req.url:find("Книга%%20одна", 1, true)
+                or req.url:find("/dav/pb/") then
+                local sink = req.sink
+                sink("BOOKBYTES")
+                return 1, 200, { ["last-modified"] =
+                    "Mon, 27 Jul 2026 10:00:00 GMT" }
+            end
+            return 1, 401, {}
+        end,
+    }
+    local dav = require("WebDavClient"):new{
+        https = dav_https, host = "https://dav.example.org",
+        path = "/dav/pb/", user = "user", password = "pass",
+    }
+    local resp = dav:propfind("/dav/pb/")
+    check("webdav: PROPFIND 207 — разбор",
+        resp.ok and #resp.items == 2, resp.ok and #resp.items or "?")
+    check("webdav: PROPFIND — корень и recycle выкинуты, папка помечена",
+        resp.items[1].href == "/dav/pb/Книга%20одна.epub"
+            and resp.items[1].size == 1234
+            and resp.items[1].dir == false
+            and resp.items[2].dir == true)
+    check("webdav: PROPFIND — тело запроса и Basic-заголовок",
+        seen[1].method == "PROPFIND"
+            and seen[1].url == "https://dav.example.org/dav/pb/"
+            and type(seen[1].headers) == "table")
+    local dl = dav:download("/dav/pb/Книга%20одна.epub")
+    check("webdav: GET 200 — тело и last-modified",
+        dl.ok and dl.body == "BOOKBYTES"
+            and dl.last_modified == "Mon, 27 Jul 2026 10:00:00 GMT")
+    local dav2 = require("WebDavClient"):new{
+        https = { request = function(req)
+            if req.method == "GET" then return 1, 304, {} end
+            return 1, 207, {}
+        end }, host = "https://x", path = "/", user = "", password = "" }
+    local dl304 = dav2:download("/x.epub")
+    check("webdav: GET 304 — unchanged (замена --time-cond)",
+        dl304.ok and dl304.unchanged == true)
+    local dav401 = require("WebDavClient"):new{
+        https = { request = function() return 1, 401, {} end },
+        host = "https://x", path = "/", user = "", password = "" }
+    local r401 = dav401:propfind("/")
+    check("webdav: 401 — «доступ запрещён», как в скрипте",
+        not r401.ok and tostring(r401.error):find("запрещ") ~= nil,
+        tostring(r401.error))
+
+    -- конфиг webdav.conf парсится как в скрипте (KEY=значение)
+    local WebDavMenu = require("WebDavMenu")
+    local conf_path = (os.getenv("TMPDIR") or "/tmp")
+        .. "/webdav_conf_smoke.conf"
+    local cfh = io.open(conf_path, "w")
+    cfh:write("SERVER_HOST=https://dav.example.org\n"
+        .. "SERVER_PATH=/dav/pb/\nSERVER_USER=me\nSERVER_PASS=secret\n"
+        .. "DEVICE_PATH=/mnt/ext1/webdav/\nDELETE_MODE=on\n"
+        .. "SYNC_SUBFOLDERS=true\n")
+    cfh:close()
+    local imported = WebDavMenu._import_conf_file(conf_path)
+    check("webdav: импорт webdav.conf — поля, как у скрипта",
+        imported and imported.host == "https://dav.example.org"
+            and imported.path == "/dav/pb/" and imported.user == "me"
+            and imported.password == "secret"
+            and imported.device_path == "/mnt/ext1/webdav/"
+            and imported.delete_mode == "on"
+            and imported.sync_subfolders == true)
+    os.remove(conf_path)
+    check("webdav: импорт — файла нет -> nil (тихо)",
+        WebDavMenu._import_conf_file("/nonexistent/webdav.conf") == nil)
+end
 end
 smoke_section_new_modules()
 

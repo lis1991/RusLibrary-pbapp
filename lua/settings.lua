@@ -24,7 +24,7 @@ settings.lua — реестр модулей Rus.Library.
 return {
     app = {
         name = "Rus.Library",   -- название приложения (корневое меню)
-        version = "1.2.0",
+        version = "1.3.0",
     },
 
     -- «Фреймворк»: то, на чём работают модули, но что не является модулем —
@@ -46,5 +46,7 @@ return {
           path = "modules/wb_books" },
         { name = "opds", title = "OPDS-каталоги",
           path = "modules/opds" },
+        { name = "webdav", title = "WebDAV синхронизация",
+          path = "modules/webdav" },
     },
 }
