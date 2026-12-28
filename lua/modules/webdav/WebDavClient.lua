@@ -15,7 +15,9 @@ curl --time-cond/--remote-time (см. WebDavSync.lua). Транспорт
 гоняет клиент без сети.
 
 Ресурс после propfind:
-  { href = "/dav/books/a.epub",        -- путь как в ответе (encoded)
+  { href = "/dav/books/a.epub",        -- путь БЕЗ хоста (как в ответе,
+                                        -- закодированный; абсолютный href
+                                        -- обрезается до пути)
     dir  = false,                      -- true для папок (<D:collection/>)
     lm   = "Tue, 28 Jul 2026 01:02:03 GMT",  -- getlastmodified, как есть
     size = 123 }                       -- getcontentlength, может быть nil
@@ -38,12 +40,42 @@ M.percent_encode_path = percent_encode_path
 
 -- Пути приходят в двух видах: сырые от пользователя (корень) и уже
 -- закодированные href из PROPFIND (подпапки). Двойное кодирование %XX
--- -> %25XX ломает URL — кодируем только сырые.
+-- -> %25XX ломает URL — сервер декодирует один раз и получает путь с
+-- «%D0%…» в имени файла: 404 (живой кейс 2026-12-29). ВНИМАНИЕ: find
+-- с plain=true ищет ЛИТЕРАЛЬНУЮ подстроку, поэтому «%%» там — это два
+-- символа процента, а не один; одиночный % ищем паттерном «%%».
 local function ensure_encoded(path)
     path = tostring(path or "")
-    if path:find("%%", 1, true) then return path end
+    if path:find("%%") then return path end
     return percent_encode_path(path)
 end
+
+-- href из ответа бывает АБСОЛЮТНЫМ («https://host/dav/…», так делают
+-- Nextcloud и др.): для построения URL и сравнения нужен только путь
+local function strip_host(href)
+    return tostring(href):match("^%a[%w+.-]*://[^/]+(/.*)$")
+        or tostring(href)
+end
+M.strip_host = strip_host
+
+-- percent-decode (%XX; плюс, как в скрипте, не трогаем): путь профиля —
+-- сырой, href ответа — закодированный
+local function percent_decode(s)
+    return (tostring(s or ""):gsub("%%(%x%x)", function(hex)
+        return string.char(tonumber(hex, 16))
+    end))
+end
+M.percent_decode = percent_decode
+
+-- Сам запрошенный ресурс не должен попасть в список как «фантомная
+-- папка»: href и путь могут различаться хостом (абсолютный href) и
+-- кодированием (сырой кириллический путь профиля vs href ответа).
+local function is_self(href, path)
+    local tail = strip_host(href)
+    if tail == tostring(path) then return true end
+    return percent_decode(tail) == percent_decode(path)
+end
+M.is_self = is_self
 
 function M:new(o)
     o = o or {}
@@ -125,10 +157,18 @@ end
 --   { ok = true,  items = {ресурс…}, status = 207 }
 --   { ok = false, error = "…", status = N }
 -- Из списка выкинуты: корзина (recycle — как в скрипте) и сам запрошенный
--- путь (элемент-папка, скрипт отбрасывал его по точному совпадению).
+-- путь (элемент-папка; href и путь могут различаться хостом и
+-- кодированием — сравнение после снятия хоста и percent-decode).
 function M:propfind(path)
+    path = strip_host(path)
     local url = self.host .. ensure_encoded(path)
-    local resp = self:request("PROPFIND", url, M.PROPFIND_BODY)
+    -- Depth: 1 ОБЯЗАТЕЛЕН. Без заголовка серверы (Angie/nginx dav_ext)
+    -- отвечают по умолчанию Depth: infinity — всё поддерево разом:
+    -- каталог становится «плоским» (в корне — файлы всех подпапок), а
+    -- рекурсия синхронизации получает одни и те же файлы с каждого
+    -- уровня и качает их многократно.
+    local resp = self:request("PROPFIND", url, M.PROPFIND_BODY,
+        { ["Depth"] = "1" })
     if resp.status == nil then
         return { ok = false, error = resp.error }
     end
@@ -160,7 +200,7 @@ function M:propfind(path)
                 local size_node =
                     xmlparse.find_first(response_node, "getcontentlength")
                 items[#items + 1] = {
-                    href = href,
+                    href = strip_host(href),
                     dir = dir,
                     lm = lm_node and xmlparse.node_text(lm_node) or nil,
                     size = size_node and tonumber(
@@ -170,11 +210,11 @@ function M:propfind(path)
         end
     end
 
-    -- фильтры скрипта: корзина и элемент исходного пути
+    -- фильтры скрипта: корзина и сам запрошенный путь
     local filtered = {}
     for _, item in ipairs(items) do
         if not item.href:find("recycle", 1, true)
-            and item.href ~= path then
+            and not is_self(item.href, path) then
             filtered[#filtered + 1] = item
         end
     end

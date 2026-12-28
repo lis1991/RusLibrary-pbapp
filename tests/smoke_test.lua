@@ -5569,6 +5569,73 @@ do
         seen[1].method == "PROPFIND"
             and seen[1].url == "https://dav.example.org/dav/pb/"
             and type(seen[1].headers) == "table")
+    -- Depth: 1 обязателен: без заголовка Angie/nginx dav_ext отвечают
+    -- Depth: infinity — всё поддерево разом (живой сервер 2026-12-29:
+    -- 119 элементов вместо 84, каталог «плоский»)
+    check("webdav: PROPFIND — заголовок Depth: 1",
+        seen[1].headers and seen[1].headers["Depth"] == "1",
+        seen[1].headers and tostring(seen[1].headers["Depth"]))
+    -- сам-ресурс выкидывается и тогда, когда href закодирован/абсолютный,
+    -- а путь профиля сырой (кириллица в SERVER_PATH): иначе в каталоге
+    -- появляется «фантомная» папка, ссылающаяся сама на себя
+    do
+        local body_self = table.concat({
+            '<?xml version="1.0" encoding="utf-8"?>',
+            '<D:multistatus xmlns:D="DAV:">',
+            '<d:response>',
+            '<d:href>https://dav.example.org/dav/%D0%BA%D0%BD%D0%B8%D0%B3%D0%B8/</d:href>',
+            '<d:propstat><d:prop><d:resourcetype><d:collection/>',
+            '</d:resourcetype></d:prop></d:propstat>',
+            '</d:response>',
+            '<d:response>',
+            '<d:href>/dav/%D0%BA%D0%BD%D0%B8%D0%B3%D0%B8/%D0%9A%D0%BD%D0%B8%D0%B3%D0%B0.fb2.zip</d:href>',
+            '<d:propstat><d:prop><d:resourcetype/>'
+                .. '<d:getcontentlength>77</d:getcontentlength>'
+                .. '</d:prop></d:propstat>',
+            '</d:response>',
+            '</D:multistatus>' }, "\n")
+        local raw_path = "/dav/книги/"
+        local dav_self = require("WebDavClient"):new{
+            https = { request = function(req)
+                if req.method == "PROPFIND" then
+                    req.sink(body_self)
+                    return 1, 207, {}
+                end
+                return 1, 200, {}
+            end }, host = "https://dav.example.org", path = raw_path,
+            user = "", password = "" }
+        local r_self = dav_self:propfind(raw_path)
+        check("webdav: сам-ресурс (абсолютный+закодированный href) выкинут",
+            r_self.ok and #r_self.items == 1
+                and r_self.items[1].href
+                    == "/dav/%D0%BA%D0%BD%D0%B8%D0%B3%D0%B8/%D0%9A%D0%BD%D0%B8%D0%B3%D0%B0.fb2.zip"
+                and r_self.items[1].size == 77,
+            r_self.ok and #r_self.items or "?")
+    end
+    -- ДВОЙНОЕ КОДИРОВАНИЕ: href из PROPFIND уже закодирован — URL должен
+    -- уйти с ним как есть (%D0%9A…), а не с %25D0%259A… (иначе сервер
+    -- декодирует один раз и получает «%D0%9A…» в имени файла: 404).
+    -- Сырой кириллический путь, наоборот, кодируется один раз.
+    do
+        local seen_url
+        local dav_enc = require("WebDavClient"):new{
+            https = { request = function(req)
+                seen_url = req.url
+                req.sink('<D:multistatus xmlns:D="DAV:"/>')
+                return 1, 207, {}
+            end }, host = "https://dav.example.org", path = "/dav/pb/",
+            user = "", password = "" }
+        dav_enc:propfind("/dav/pb/%D0%9A%D0%BD%D0%B8%D0%B3%D0%B8/")
+        check("webdav: закодированный href не кодируется повторно",
+            seen_url == "https://dav.example.org"
+                .. "/dav/pb/%D0%9A%D0%BD%D0%B8%D0%B3%D0%B8/",
+            tostring(seen_url))
+        dav_enc:propfind("/dav/pb/Книги/")
+        check("webdav: сырой путь кодируется один раз",
+            seen_url == "https://dav.example.org"
+                .. "/dav/pb/%D0%9A%D0%BD%D0%B8%D0%B3%D0%B8/",
+            tostring(seen_url))
+    end
     local dl = dav:download("/dav/pb/Книга%20одна.epub")
     check("webdav: GET 200 — тело и last-modified",
         dl.ok and dl.body == "BOOKBYTES"
