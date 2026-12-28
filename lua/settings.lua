@@ -44,5 +44,7 @@ return {
           path = "modules/litres" },
         { name = "wb_books", title = "WB Книги",
           path = "modules/wb_books" },
+        { name = "opds", title = "OPDS-каталоги",
+          path = "modules/opds" },
     },
 }

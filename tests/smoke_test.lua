@@ -5184,6 +5184,187 @@ end
 smoke_section_at_settings()
 
 ------------------------------------------------------------------------
+-- Модуль «OPDS-каталоги»: xmlparse + OPDSClient (перенос PokOPDS +
+-- Pocketbook-OPDSClient) — без сети, транспорт и JSON на моках
+------------------------------------------------------------------------
+
+-- пути модулей OPDS/WebDAV — как у остальных (см. шапку файла)
+package.path = root .. "/lua/modules/opds/?.lua;" .. root
+    .. "/lua/modules/webdav/?.lua;" .. package.path
+
+local function smoke_section_new_modules()
+do
+    local xmlparse = require("xmlparse")
+    local OPDSClient = require("OPDSClient")
+    -- xmlparse: Atom + сущности + CDATA + ошибки
+    local x = xmlparse.parse('<feed><title>a &amp; b &#171;к&#187;</title>'
+        .. '<entry><![CDATA[x < y]]></entry>'
+        .. '<link rel="next" href="/n?x=1&amp;y=2"/>'
+        .. '<self/><empty></empty></feed>')
+    check("xmlparse: корень и дети", x ~= nil and x.name == "feed"
+        and #x.kids == 5)
+    check("xmlparse: сущности именованные и числовые",
+        xmlparse.node_text(xmlparse.find_first(x, "title"))
+            == "a & b «к»")
+    check("xmlparse: CDATA", xmlparse.node_text(
+        xmlparse.find_first(x, "entry")) == "x < y")
+    check("xmlparse: атрибуты с &amp;",
+        xmlparse.find_first(x, "link").attrs.href == "/n?x=1&y=2")
+    check("xmlparse: локальное имя NS-тега",
+        xmlparse.local_name("d:getlastmodified") == "getlastmodified")
+    local bad, bad_reason = xmlparse.parse("<a><b></a>")
+    check("xmlparse: несбалансированный тег -> nil+причина",
+        bad == nil and type(bad_reason) == "string" and bad_reason ~= "")
+
+    -- resolve_url (аналог xmlBuildURI из parser.c)
+    local R = function(base, href) return OPDSClient.resolve_url(base, href) end
+    check("opds: resolve_url — относительный в каталоге",
+        R("https://h.org/a/b/c.xml", "d.xml") == "https://h.org/a/b/d.xml")
+    check("opds: resolve_url — ../",
+        R("https://h.org/a/b/", "../x/y.xml") == "https://h.org/a/x/y.xml")
+    check("opds: resolve_url — корневой",
+        R("https://h.org/a/", "/root.xml") == "https://h.org/root.xml")
+    check("opds: resolve_url — только query",
+        R("https://h.org/a/b/c.xml", "?p=2") == "https://h.org/a/b/?p=2")
+    check("opds: resolve_url — абсолютный не трогаем",
+        R("https://h.org/a/", "https://o.io/z.xml") == "https://o.io/z.xml")
+
+    -- форматы: kepub раньше epub (parser.c), fb2.zip -> FB2
+    check("opds: формат kepub раньше epub",
+        OPDSClient.format_name{ type = "application/epub+zip",
+            href = "/kepub-book.epub" } == "KEPUB")
+    check("opds: формат fb2 по MIME и расширению",
+        OPDSClient.format_name{ type = "application/x-fb2+zip" } == "FB2"
+            and OPDSClient.format_name{ href = "/b.fb2.zip" } == "FB2")
+    check("opds: расширение файла для сохранения",
+        OPDSClient.format_ext({ type = "application/epub+zip" }, "EPUB")
+            == "epub"
+            and OPDSClient.format_ext({ href = "/b.fb2.zip" }, "FB2")
+                == "zip")
+    check("opds: приоритет EPUB > PDF > FB2 > прочее", function()
+        local sorted = OPDSClient.sort_acquisitions{
+            { href = "/b.txt", label = "TXT" },
+            { href = "/b.fb2.zip", label = "FB2" },
+            { href = "/b.epub", label = "EPUB" },
+            { href = "/b.pdf", label = "PDF" },
+            { href = "/b.acsm", label = "ACSM" },
+        }
+        return sorted[1].label == "EPUB" and sorted[2].label == "PDF"
+            and sorted[3].label == "FB2" and sorted[#sorted].label == "ACSM"
+    end and true)
+
+    -- Atom-фид: OPDS 1
+    local atom = table.concat({
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<feed xmlns="http://www.w3.org/2005/Atom">',
+        '<title>Каталог</title>',
+        '<link rel="self" href="/index.xml"/>',
+        '<link rel="next" href="/index.xml?page=2"/>',
+        '<link rel="up" href="/" title="Корень"/>',
+        '<link rel="search" type="application/atom+xml"',
+        ' href="/search?query={searchTerms}"/>',
+        '<entry><title>Книга</title>',
+        '<author><name>Автор Один</name><name>Лишний узел</name></author>',
+        '<summary>Аннотация</summary>',
+        '<link rel="http://opds-spec.org/image" href="/c.png" type="image/png"/>',
+        '<link rel="http://opds-spec.org/image/thumbnail" href="/ct.png"/>',
+        '<link rel="http://opds-spec.org/acquisition" href="/b.epub"',
+        ' type="application/epub+zip"/>',
+        '</entry>',
+        '<entry><title>Раздел</title>',
+        '<link rel="subsection" type="application/atom+xml" href="/sec.xml"/>',
+        '</entry>',
+        '</feed>' }, "\n")
+    local feed, perr = OPDSClient.parse_feed(atom, "https://h.org/index.xml")
+    check("opds: Atom — разбор без ошибок", feed ~= nil, tostring(perr))
+    check("opds: Atom — заголовок и rel-ссылки",
+        feed and feed.title == "Каталог"
+            and feed.next_url == "https://h.org/index.xml?page=2"
+            and feed.up_url == "https://h.org/" and feed.up_title == "Корень")
+    check("opds: Atom — прямой шаблон поиска",
+        feed and feed.search_url == "https://h.org/search?query={searchTerms}")
+    check("opds: Atom — публикация: авторы, файлы, обложки",
+        feed and feed.entries[1].publication
+            and feed.entries[1].author == "Автор Один"
+            and #feed.entries[1].acquisitions == 1
+            and feed.entries[1].image == "https://h.org/c.png"
+            and feed.entries[1].thumbnail == "https://h.org/ct.png")
+    check("opds: Atom — навигационная запись",
+        feed and not feed.entries[2].publication
+            and feed.entries[2].url == "https://h.org/sec.xml")
+
+    -- OpenSearch Description -> шаблон -> URL с запросом
+    local osd = '<OpenSearchDescription>'
+        .. '<Url type="text/html" template="https://h.org/html?q={searchTerms}"/>'
+        .. '<Url type="application/atom+xml" template="https://h.org/os?q={searchTerms}&amp;limit=20"/>'
+        .. '</OpenSearchDescription>'
+    local tmpl = OPDSClient.parse_opensearch(osd,
+        "https://h.org/osd.xml")
+    check("opds: OpenSearch — Url с atom+xml выбран",
+        tmpl == "https://h.org/os?q={searchTerms}&limit=20",
+        tostring(tmpl))
+    local surl = OPDSClient.build_search_url(tmpl, "а б/с")
+    check("opds: подстановка запроса с процент-кодированием",
+        surl == "https://h.org/os?q=%D0%B0%20%D0%B1%2F%D1%81&limit=20",
+        tostring(surl))
+    -- необязательные списки {?a,searchTerms} (PokOPDS searchTemplate)
+    local opt_tmpl = OPDSClient.search_template(
+        "https://h.org/s{?q,lang}", nil)
+    check("opds: шаблон с {?…} превращается в ?q={searchTerms}",
+        opt_tmpl == "https://h.org/s?q={searchTerms}", tostring(opt_tmpl))
+
+    -- OPDS 2 (JSON)
+    local opds2 = '{"metadata":{"title":"Каталог 2"},'
+        .. '"links":[{"rel":"next","href":"/p2"},{"rel":"search",'
+        .. '"href":"/osd.xml","type":"application/opensearchdescription+xml"}],'
+        .. '"navigation":[{"href":"/nav","title":"Новинки"}],'
+        .. '"publications":[{"metadata":{"title":"Книга 2",'
+        .. '"author":[{"name":"Автор Два"}],"description":"<p>Аннот.</p>"},'
+        .. '"links":[{"rel":"http://opds-spec.org/acquisition/open-access",'
+        .. '"href":"/2.epub","type":"application/epub+zip"},'
+        .. '{"rel":"http://opds-spec.org/image","href":"/2.png"}]}]}'
+    local feed2, jerr = OPDSClient.parse_feed(opds2,
+        "https://h.org/catalog.json")
+    check("opds: OPDS 2 — разбор без ошибок", feed2 ~= nil, tostring(jerr))
+    check("opds: OPDS 2 — навигация и публикация",
+        feed2 and feed2.title == "Каталог 2"
+            and feed2.next_url == "https://h.org/p2"
+            and feed2.entries[1].url == "https://h.org/nav"
+            and feed2.entries[2].title == "Книга 2"
+            and feed2.entries[2].author == "Автор Два"
+            and feed2.entries[2].summary == "Аннот."
+            and feed2.entries[2].publication
+            and feed2.entries[2].acquisitions[1].label == "EPUB"
+            and feed2.entries[2].image == "https://h.org/2.png")
+
+    -- load(): фетч+разбор+догрузка OpenSearch на моке транспорта
+    local opds_routes = {
+        ["https://h.org/index2.xml"] = { 200,
+            atom:gsub('/search%-description%.xml', '/index.xml?page=9') },
+        ["https://h.org/osd.xml"] = { 200, osd },
+    }
+    local mock_https = {
+        request = function(req)
+            local route = opds_routes[req.url]
+            if not route then
+                print("[opds-mock] НЕТ МАРШРУТА: " .. tostring(req.url))
+                return nil, "mock: нет маршрута", nil
+            end
+            local sink = req.sink
+            sink(route[2])
+            return 1, route[1], {}
+        end,
+    }
+    local cl = OPDSClient:new{ https = mock_https }
+    local loaded, lerr = cl:load("https://h.org/index2.xml")
+    check("opds: client:load — фетч и разбор на моке",
+        loaded ~= nil and loaded.title == "Каталог", tostring(lerr))
+end
+
+end
+smoke_section_new_modules()
+
+------------------------------------------------------------------------
 
 print(string.format("\nИтого: %d ok, %d fail", passed, failed))
 -- вывод идёт в пайп (CI): os.exit() терял бы ещё не сброшенный буфер —
