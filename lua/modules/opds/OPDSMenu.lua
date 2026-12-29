@@ -7,7 +7,8 @@ InputDialog, ConfirmBox, InfoMessage; тулбар «← Выход» рисуе
 
 Несколько каталогов: настройки модуля (settings/opds.lua) хранят СПИСОК
 каталогов {name, url, user, password}; корневое меню модуля — строки
-каталогов, «Добавить каталог…» и «Настройки каталогов…» (изменить/удалить).
+каталогов, «Готовые каталоги…» (пресеты из OPDSPresets.lua), «Добавить
+каталог…» и «Настройки каталогов…» (изменить/удалить).
 Каждый каталог может требовать свой логин/пароль (HTTP Basic, опционально).
 
 Навигация: вложенные разделы — новые экраны со стеком «← Назад»;
@@ -30,6 +31,7 @@ local Screen = require("device").screen
 local CenterContainer = require("koshim.container").centercontainer
 
 local OPDSClient = require("OPDSClient")
+local Presets = require("OPDSPresets")
 local Bookshelf = require("bookshelf")
 
 local M = { VERSION = "2.0.0" }
@@ -244,6 +246,39 @@ local function add_catalog_flow(s)
         show_info("Каталог «" .. values.name .. "» добавлен.", 6)
         M.show(s) -- перерисовать корень с новым каталогом
     end)
+end
+
+-- Готовые каталоги (OPDSPresets.lua): открытые OPDS с проверенными
+-- адресами. Пресет копируется в пользовательский список и дальше живёт
+-- как обычный каталог (можно менять и удалять). Свой сервер — через
+-- «Добавить каталог…», логинов у пресетов нет.
+local function choose_preset(s)
+    local container
+    local items = {}
+    for _, preset in ipairs(Presets.list) do
+        items[#items + 1] = {
+            text = preset.name,
+            subtitle = preset.note or preset.url,
+            callback = function()
+                local catalogs, added = Presets.add(get_catalogs(s), preset)
+                if not added then
+                    show_info("«" .. tostring(preset.name)
+                        .. "» уже в списке каталогов.", 8)
+                    return
+                end
+                save_catalogs(s, catalogs)
+                if container then UIM:close(container) end
+                show_info("Каталог «" .. tostring(preset.name)
+                    .. "» добавлен.", 6)
+                M.show(s) -- перерисовать корень с новым каталогом
+            end,
+        }
+    end
+    items[#items + 1] = { text_block =
+        "Готовые — открытые OPDS-каталоги с проверенными адресами. "
+        .. "Свой сервер (Calibre, calibre-web и т.п.) добавляйте через "
+        .. "«Добавить каталог…»." }
+    container = show_items("Готовые каталоги", items, { back = true })
 end
 
 local function manage_catalogs(s)
@@ -616,12 +651,20 @@ function M.show(s)
         end,
     }
     items[#items + 1] = {
+        text = "Готовые каталоги…",
+        callback = function()
+            if container then UIM:close(container) end
+            choose_preset(s)
+        end,
+    }
+    items[#items + 1] = {
         text = "Настройки каталогов…",
         callback = function() manage_catalogs(s) end,
     }
     if #catalogs == 0 then
         items[#items + 1] = { text_block =
-            "Каталогов пока нет.\n«Добавить каталог…» — адрес корневого "
+            "Каталогов пока нет.\n«Готовые каталоги…» — открытые каталоги "
+            .. "одним тапом; «Добавить каталог…» — адрес корневого "
             .. "OPDS-фида (OPDS 1/Atom и OPDS 2/JSON); логин и пароль — "
             .. "только для закрытых каталогов." }
     end

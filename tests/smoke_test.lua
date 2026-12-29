@@ -5490,6 +5490,40 @@ do
     check("opds: прочий статус — текст без приписок",
         OPDSClient.status_hint(500, "HTTP 500") == "HTTP 500")
 
+    -- готовые каталоги (OPDSPresets.lua): данные и чистая функция
+    -- добавления — без сети и без экрана
+    do
+        local Presets = require("OPDSPresets")
+        check("opds: пресеты — список не пуст", type(Presets.list) == "table"
+            and #Presets.list >= 3)
+        local ok_data, seen, dup = true, {}, nil
+        for _, preset in ipairs(Presets.list) do
+            local url = tostring(preset.url or "")
+            if type(preset.name) ~= "string" or preset.name == ""
+                or (url:sub(1, 8) ~= "https://" and url:sub(1, 7) ~= "http://")
+                or preset.user or preset.password then
+                ok_data = false
+            end
+            if seen[url] then dup = url end
+            seen[url] = true
+        end
+        check("opds: пресеты — имя, http(s)-адрес, без логинов", ok_data)
+        check("opds: пресеты — адреса без дублей", dup == nil, dup)
+        local list, added = Presets.add({}, Presets.list[1])
+        check("opds: пресет добавляется — имя и адрес, без пароля",
+            #list == 1 and added == true
+                and list[1].name == Presets.list[1].name
+                and list[1].url == Presets.list[1].url
+                and list[1].user == nil and list[1].password == nil)
+        local list2, again = Presets.add(list, Presets.list[1])
+        check("opds: повторное добавление пресета не дублирует",
+            #list2 == 1 and again == false)
+        local list3, second = Presets.add(list2, Presets.list[2])
+        check("opds: второй пресет добавляется рядом с первым",
+            #list3 == 2 and second == true
+                and list3[2].url == Presets.list[2].url)
+    end
+
     -- полка скачанного (bookshelf): регистрация/сортировка/удаление.
     -- «Источник» — название каталога — пишется у каждой книги
     do
