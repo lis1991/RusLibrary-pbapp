@@ -18,6 +18,17 @@ xmlparse); относительные ссылки резолвит свой res
 автоматически: сначала Content-Type ответа (opds+json / atom+xml),
 запасной путь — первый непробельный символ тела ({ или <).
 
+Соответствие стандарту (OPDS 1.2 / OPDS 2.0, specs.opds.io):
+  - acquisition-rel в любом виде: полные IRI (…/acquisition/open-access,
+    …/borrow, …/buy), голый rel="acquisition", download/publication;
+  - indirectAcquisition: OPDS 1.2 — дочерний узел линка (opds:),
+    OPDS 2 — properties.indirectAcquisition;
+  - обложки: rel-ссылки image/thumbnail (OPDS 1) и коллекция images
+    (RWPM §2.3, OPDS 2);
+  - группы OPDS 2.1 (navigation/publications внутри groups), пагинация
+    next/previous/first/last, поиск rel="search" (шаблон + OpenSearch
+    Description), фасеты намеренно игнорируются (нет в интерфейсе).
+
 Структура фида после parse_feed / load:
   { title, entries = { { title, author, summary, publication,
       url = <навигация>, acquisitions = { {href, type, title, label, ext} },
@@ -120,8 +131,11 @@ end
 
 local function is_acquisition_rel(rel)
     for _, r in ipairs(rel_list(rel)) do
-        if r:match("^http://opds%-spec%.org/acquisition")
-            or r == "download" or r == "publication" then
+        -- «acquisition» ловит и полные IRI OPDS (…/acquisition/open-access,
+        -- …/acquisition/borrow, …/acquisition/buy), и голый rel="acquisition"
+        -- старых каталогов; download/publication — то, что брал parser.c
+        if r:find("acquisition", 1, true) or r == "download"
+            or r == "publication" then
             return true
         end
     end
@@ -463,7 +477,27 @@ local function finish_entry(item)
         acq.ext = M.format_ext(acq, acq.label)
     end
     item.publication = #item.acquisitions > 0
+    -- одиночная обложка работает в обоих видах (перенос parser.c:
+    -- thumb_url/cover_url резервируют друг друга)
+    if item.image and not item.thumbnail then
+        item.thumbnail = item.image
+    end
+    if item.thumbnail and not item.image then
+        item.image = item.thumbnail
+    end
     return item
+end
+
+-- OPDS 1.2 indirect acquisition: у borrow/buy-линка настоящий формат
+-- файла — в дочернем <indirectAcquisition type="…"/> (в т.ч. в
+-- пространстве имён opds:), сам link отдает страницу выдачи.
+local function indirect_type(link_node)
+    for _, kid in ipairs(link_node.kids or {}) do
+        if xmlparse.local_name(kid.name) == "indirectAcquisition" then
+            return kid.attrs and kid.attrs.type or nil
+        end
+    end
+    return nil
 end
 
 -- Atom (OPDS 1): перенос parseAtom PokOPDS на xmlparse.
@@ -511,7 +545,9 @@ function M.parse_atom(xml_text, source_url)
                     item.url = href
                 elseif href and is_acquisition_rel(link.rel) then
                     item.acquisitions[#item.acquisitions + 1] =
-                        { href = href, type = media_type, title = link.title }
+                        { href = href,
+                          type = indirect_type(node) or media_type,
+                          title = link.title }
                 elseif href and media_type:lower():find("application/pdf")
                     and link.rel ~= "subsection" then
                     -- pdf без acquisition-rel: парсер j2robin берёт такие
@@ -565,6 +601,30 @@ local function is_manifest_type(media_type)
         or media_type:find("webpub+json", 1, true) ~= nil
 end
 
+-- Обложки OPDS 2 (RWPM §2.3 images): отдельная коллекция вместо rel-
+-- ссылок. Первый image — основная обложка, thumbnail — самый мелкий по
+-- метаданным width×height (без метрик — первый же, парсер j2robin в
+-- этом случае сводит cover и thumbnail к одной картинке).
+local function pub_images(pub, resolve)
+    local image, thumbnail, thumb_area
+    for _, img in ipairs(type(pub.images) == "table" and pub.images or {}) do
+        if type(img) == "table" and type(img.href) == "string"
+            and img.href ~= "" then
+            local href = resolve(img.href)
+            if href then
+                image = image or href
+                local w = tonumber(img.width) or 0
+                local h = tonumber(img.height) or 0
+                local area = w > 0 and h > 0 and w * h or math.huge
+                if not thumb_area or area < thumb_area then
+                    thumbnail, thumb_area = href, area
+                end
+            end
+        end
+    end
+    return image, thumbnail
+end
+
 -- Публикация OPDS 2 ({ metadata, links }) → запись общей структуры.
 local function parse_publication(pub, resolve)
     local pm = type(pub.metadata) == "table" and pub.metadata or {}
@@ -578,20 +638,24 @@ local function parse_publication(pub, resolve)
         local href = resolve(link.href)
         if href then
             if is_acquisition_rel(link.rel) then
-                local media_type = link.type or ""
-                if not is_manifest_type(media_type) then
-                    if media_type == "" and type(link.properties) == "table" then
-                        -- формат в самом линке не указан: OPDS 2 indirect
-                        -- acquisition — реальный тип в свойствах
-                        local indirect =
-                            type(link.properties.indirectAcquisition)
-                                == "table"
-                                and link.properties.indirectAcquisition or nil
-                        local first = indirect and indirect[1] or nil
-                        if type(first) == "table"
-                            and type(first.type) == "string" then
-                            media_type = first.type
-                        end
+                -- borrow/buy отдают «страницу» (text/html) или манифест:
+                -- настоящий формат файла живёт в
+                -- properties.indirectAcquisition; сама ссылка-манифест
+                -- (opds-publication+json / webpub+json) — не файл книги.
+                -- Манифестность решает исходный type линка, формат —
+                -- indirectAcquisition (в приоритете перед link.type)
+                if not is_manifest_type(link.type) then
+                    local media_type = link.type or ""
+                    local properties = type(link.properties) == "table"
+                        and link.properties or nil
+                    local indirect = properties
+                        and type(properties.indirectAcquisition) == "table"
+                        and properties.indirectAcquisition or nil
+                    local first = indirect and indirect[1] or nil
+                    if type(first) == "table"
+                        and type(first.type) == "string"
+                        and first.type ~= "" then
+                        media_type = first.type
                     end
                     item.acquisitions[#item.acquisitions + 1] =
                         { href = href, type = media_type, title = link.title }
@@ -604,6 +668,11 @@ local function parse_publication(pub, resolve)
                 item.thumbnail = href
             end
         end
+    end
+    if not item.image or not item.thumbnail then
+        local pub_image, pub_thumb = pub_images(pub, resolve)
+        item.image = item.image or pub_image
+        item.thumbnail = item.thumbnail or pub_thumb
     end
     return finish_entry(item)
 end

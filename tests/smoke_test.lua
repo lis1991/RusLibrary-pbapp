@@ -5427,6 +5427,68 @@ do
     check("opds: OPDS 2.1 — next группы не перебивает next корня",
         feed3 and feed3.next_url == "https://openlibrary.org/opds/?page=2")
 
+    -- соответствие стандарту (OPDS 1.2 / OPDS 2.0, specs.opds.io):
+    -- голый rel="acquisition" старых каталогов — тоже файл книги
+    local atom_plain_rel = OPDSClient.parse_feed(
+        '<feed xmlns="http://www.w3.org/2005/Atom"><title>t</title>'
+        .. '<entry><title>Книга</title>'
+        .. '<link rel="acquisition" type="application/epub+zip"'
+        .. ' href="/b.epub"/></entry></feed>', "https://h.org/")
+    check("opds: голый rel=acquisition — файл книги",
+        atom_plain_rel and #atom_plain_rel.entries == 1
+            and atom_plain_rel.entries[1].acquisitions[1].label == "EPUB",
+        tostring(atom_plain_rel and #atom_plain_rel.entries))
+    -- OPDS 1.2: формат borrow-линка — в дочернем <opds:indirectAcquisition>
+    local atom_indirect = OPDSClient.parse_feed(
+        '<feed xmlns="http://www.w3.org/2005/Atom" '
+        .. 'xmlns:opds="http://opds-spec.org/2010/catalog">'
+        .. '<title>t</title><entry><title>Книга</title>'
+        .. '<link rel="http://opds-spec.org/acquisition/borrow" '
+        .. 'type="application/atom+xml;profile=opds-catalog;'
+        .. 'kind=acquisition" href="/b.epub">'
+        .. '<opds:indirectAcquisition type="application/epub+zip"/>'
+        .. '</link></entry></feed>', "https://h.org/")
+    check("opds: OPDS 1.2 indirectAcquisition — EPUB из дочернего узла",
+        atom_indirect and #atom_indirect.entries == 1
+            and atom_indirect.entries[1].acquisitions[1].label == "EPUB"
+            and atom_indirect.entries[1].acquisitions[1].ext == "epub",
+        tostring(atom_indirect and #atom_indirect.entries))
+    -- OPDS 2: borrow best practice — type text/html, формат в
+    -- properties.indirectAcquisition; обложки — коллекция images
+    -- (RWPM §2.3): cover — первая, thumbnail — самый мелкий
+    local opds2_images = OPDSClient.parse_feed('{"metadata":{"title":"i"},'
+        .. '"publications":[{"metadata":{"title":"Книга"},'
+        .. '"images":[{"href":"/big.png","type":"image/png",'
+        .. '"width":800,"height":1200},'
+        .. '{"href":"/small.png","type":"image/png",'
+        .. '"width":160,"height":240}],'
+        .. '"links":[{"rel":"http://opds-spec.org/acquisition/borrow",'
+        .. '"href":"/borrow","type":"text/html","properties":'
+        .. '{"indirectAcquisition":[{"type":"application/epub+zip"}]}}]}]}',
+        "https://h.org/")
+    check("opds: OPDS 2 borrow text/html — формат из indirectAcquisition",
+        opds2_images and #opds2_images.entries == 1
+            and opds2_images.entries[1].acquisitions[1].label == "EPUB",
+        tostring(opds2_images and opds2_images.entries[1]
+            and opds2_images.entries[1].acquisitions[1].label))
+    check("opds: обложки RWPM images — cover и thumbnail",
+        opds2_images and opds2_images.entries[1].image == "https://h.org/big.png"
+            and opds2_images.entries[1].thumbnail == "https://h.org/small.png",
+        tostring(opds2_images and opds2_images.entries[1].image))
+    -- одиночная обложка работает в обоих видах (перенос parser.c:
+    -- thumb_url/cover_url резервируют друг друга)
+    local atom_one_cover = OPDSClient.parse_feed(
+        '<feed xmlns="http://www.w3.org/2005/Atom"><title>t</title>'
+        .. '<entry><title>Книга</title>'
+        .. '<link rel="http://opds-spec.org/image/thumbnail"'
+        .. ' type="image/png" href="/c.png"/></entry></feed>',
+        "https://h.org/")
+    check("opds: одиночная обложка — thumbnail и cover совпадают",
+        atom_one_cover and atom_one_cover.entries[1].image
+            == "https://h.org/c.png"
+            and atom_one_cover.entries[1].thumbnail == "https://h.org/c.png",
+        tostring(atom_one_cover and atom_one_cover.entries[1].image))
+
     -- load(): фетч+разбор+догрузка OpenSearch на моке транспорта
     local opds_routes = {
         ["https://h.org/index2.xml"] = { 200,

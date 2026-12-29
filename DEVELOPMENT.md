@@ -86,6 +86,7 @@ PBSDK=<путь к SDK-B288> make package   # ruslibrary.zip
 ## Тесты
 
 - **Смоук** (на ПК, LuaJIT): `luajit tests/smoke_test.lua` — проверки клиента Author.Today, мостов к C-хосту, тулбара и карточек, клиентов Яндекс Книг (REST v5 + мобильные витрины), ЛитРес и WB Книг (включая ридер-контур: публикация → EPUB офлайн-моком);
+- **OPDS E2E** (на ПК, LuaJIT): `luajit tests/opds_e2e_test.lua` — Lua-модуль против виртуального OPDS-сервера (`tests/opds_test_server.py`): один корпус книг в OPDS 1.2 (Atom) и OPDS 2.0 (JSON) — навигация, пагинация, поиск, обложки, indirectAcquisition, скачивание и краевые случаи; сервер тест поднимает сам (нужны python3 и curl);
 - **E2E обложек**: `luajit tests/at_covers_e2e.lua` — сквозная проверка на настоящих байтах обложки (`fixtures/at_cover_real.jpeg`);
 - **webp-поддержка Lua-слоя**: `luajit tests/webp_support_test.lua` — гейт `host.webp_to_png` (новый бинарь/старый), конвертация для FB2, приём webp-обложек карточками (`fixtures/tiny_real.webp`). Сам декод libwebp проверяется настольным прогоном C-части (обе ветки deflate — zlib и stored — сверены с PIL пиксель-в-пиксель);
 - `make desktop-check` — синтаксис C-хоста (включая `webp_conv.c`; без скачанной libwebp компилируется через `__has_include` с ручными объявлениями API).
@@ -124,7 +125,7 @@ Lua-код не требует пересборки: скопируйте сод
 host/                     C-хост: main.c, http.c, pbdb.c, crashlog.c
 lua/                      app.lua, settings.lua, framework/, modules/
 pocketbook_sync2sided.koplugin   плагин двустороннего синка прогресса для KOReader
-tests/                    smoke_test.lua, at_covers_e2e.lua, fixtures/
+tests/                    smoke_test.lua, opds_e2e_test.lua + opds_test_server.py (виртуальный OPDS), at_covers_e2e.lua, fixtures/
 tools/                    вспомогательные скрипты
 SYNC_SPEC.md              спецификация синхронизации прогресса чтения
 BOOK_SERVICES_API.md      справочник API Яндекс Книг / ЛитРес / WB Книг

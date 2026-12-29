@@ -705,6 +705,23 @@ jobs:
           echo "${LINE}" | grep -qE '^Итого: [0-9]+ ok, 0 fail$' \
             || { echo "::error::Smoke не зелёный (${LINE:-нет итога}) — релиз запрещён"; exit 1; }
 
+      - name: OPDS E2E — Lua-модуль против виртуального OPDS-сервера (гейт релиза)
+        # Сквозной прогон OPDS-модуля: тест сам поднимает
+        # tests/opds_test_server.py (python3 есть на раннере) и гоняет
+        # клиент по нему — OPDS 1.2 и OPDS 2.0, пагинация, поиск,
+        # скачивание, краевые случаи. Упал — run красный, релиза нет.
+        run: |
+          set -e
+          APT_OPTS="-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2"
+          command -v luajit >/dev/null 2>&1 \
+            || { apt-get update -qq $APT_OPTS && apt-get install -y -qq $APT_OPTS luajit; }
+          luajit tests/opds_e2e_test.lua > e2e.log 2>&1 || true
+          grep -E '^FAIL' e2e.log | head -10 || true
+          LINE="$(grep -E '^Итого:' e2e.log | tail -1)"
+          tail -1 e2e.log
+          echo "${LINE}" | grep -qE '^Итого: [0-9]+ ok, 0 fail$' \
+            || { echo "::error::OPDS E2E не зелёный (${LINE:-нет итога}) — релиз запрещён"; exit 1; }
+
       - name: Upload artifact (страница прогона — «проба» на устройстве)
         if: always()
         uses: actions/upload-artifact@v4
