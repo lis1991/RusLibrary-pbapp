@@ -15,7 +15,7 @@ PocketBook (<накопитель>/system/config/desktop/view.json).
   1) находит накопитель по exec_dir приложения (…/applications/<имя> →
      корень накопителя; не похоже на applications/<имя> — умолчание
      /mnt/ext1, как у всей раскладки пакета);
-  2) читает и разбирает JSON (yb_json — чистый Lua, работает и на ПК в
+  2) читает и разбирает JSON (jsonparse — чистый Lua, работает и на ПК в
      тестах). БИТЫЙ файл не трогает: чинить чужой конфиг «перепишу как
      думаю» нельзя — только журнал;
   3) записи U_RusLibrary нет или она устарела (другой path/title/icon/
@@ -334,7 +334,7 @@ function M.ensure_registered()
         return { status = "error", message = "verify после создания не прошёл" }
     end
 
-    local json = require("yb_json")
+    local json = require("jsonparse")
     local config = json.decode(original)
     if type(config) ~= "table" then
         host.log("desktopreg: view.json не декодируется — НЕ трогаю ("
@@ -426,7 +426,7 @@ function M.verify(path)
     path = path or M.view_json_path()
     local data = read_file(path)
     if not data then return false end
-    local json = require("yb_json")
+    local json = require("jsonparse")
     local config = json.decode(data)
     local entry = type(config) == "table" and config.applications
     return entry_matches(type(entry) == "table" and entry[APP_KEY] or nil,
@@ -439,7 +439,7 @@ end
 -- jjrrw174/PocketBook-Desktop-and-App-Customizations):
 --   * ТОЛЬКО LF: сырое \r в файл не попадает никогда (пользователь 2026-12-23:
 --     конфиг с CR LF прошивка не принимает); \r внутри строковых значений
---     уходит «\r»-последовательностью — экранирование делает yb_json;
+--     уходит «\r»-последовательностью — экранирование делает jsonparse;
 --   * отступ — табуляция, члены «"ключ": значение», файл кончается «}\n»;
 --   * «object path» ({ "path": … }) — однострочники, как в _comment;
 --   * массивы объектов — со слитной «[{» (как «groups» в образце),
@@ -447,12 +447,12 @@ end
 --   * ключи нашей записи (метатаблица __entry) — в порядке рабочего
 --     образца (focused_icon, path, icon, title); прочие объекты — по
 --     алфавиту: байты детерминированы, повторная правка даёт тот же файл.
--- yb_json остаётся кодеком DECODE (verify) и экранирования скаляров —
+-- jsonparse остаётся кодеком DECODE (verify) и экранирования скаляров —
 -- раскладку байтов конфига он не задаёт (там компактный однострочник).
 -- ------------------------------------------------------------------
 
 local function scalar_json(value)
-    local json = require("yb_json")
+    local json = require("jsonparse")
     return json.encode(value)
 end
 

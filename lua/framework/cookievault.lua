@@ -245,7 +245,9 @@ local function parse_json_cookies(text)
         and type(at.json.decode) == "function" then
         decoders[#decoders + 1] = at.json.decode
     end
-    for _, name in ipairs({ "json", "dkjson", "cjson" }) do
+    -- jsonparse — свой кодек фреймворка: на устройстве из этого списка
+    -- реально есть только он (json/dkjson/cjson — для ПК-сред)
+    for _, name in ipairs({ "jsonparse", "json", "dkjson", "cjson" }) do
         local ok_m, m = pcall(require, name)
         if ok_m and type(m) == "table" and type(m.decode) == "function" then
             decoders[#decoders + 1] = m.decode

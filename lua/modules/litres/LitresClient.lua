@@ -36,7 +36,8 @@ local https = require("ssl.https")
 local ltn12 = require("ltn12")
 
 local ATUtils_ok, ATUtils = pcall(require, "ATUtils")
-local ybjson = require("yb_json")
+-- jsonparse — общий кодек фреймворка (framework/jsonparse.lua)
+local jsoncodec = require("jsonparse")
 local ybcookies_ok, ybcookies = pcall(require, "yb_cookies")
 local logger = ATUtils_ok and ATUtils.logger or nil
 
@@ -62,7 +63,7 @@ function M:new(o)
     o._https = o.https or https
     o.json = o.json
         or (ATUtils_ok and ATUtils.json or nil)
-        or ybjson
+        or jsoncodec
     if not o.json then
         error("LitresClient: не найден JSON-кодек (передайте opts.json)", 0)
     end
