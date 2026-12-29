@@ -12,8 +12,11 @@ OPDSClient.lua — OPDS-клиент модуля «OPDS-каталоги» Rus.
 
 Отличия от источников: транспорт (ssl.https) инъецируется (opts.https) —
 смок-тест гоняет клиент без сети; XML — xmlparse.lua фреймворка вместо
-libxml/socket.url; относительные ссылки резолвит свой resolve_url
-(RFC 3986 в объёме OPDS-фидов).
+libxml/socket.url, JSON — jsonparse.lua (тоже фреймворк, рядом с
+xmlparse); относительные ссылки резолвит свой resolve_url
+(RFC 3986 в объёме OPDS-фидов). Формат фида (OPDS 1/OPDS 2) выбирается
+автоматически: сначала Content-Type ответа (opds+json / atom+xml),
+запасной путь — первый непробельный символ тела ({ или <).
 
 Структура фида после parse_feed / load:
   { title, entries = { { title, author, summary, publication,
@@ -129,7 +132,7 @@ function M:new(o)
     o = o or {}
     setmetatable(o, M)
     o._https = o.https or require("ssl.https")
-    o.json = o.json or require("yb_json")
+    o.json = o.json or require("jsonparse")
     if not o.json then
         error("OPDSClient: не найден JSON-кодек (передайте opts.json)", 0)
     end
@@ -530,13 +533,95 @@ function M.parse_atom(xml_text, source_url)
     return result
 end
 
+-- Авторы публикации OPDS 2: metadata.author бывает массивом {name}
+-- (Open Library), одиночным объектом {name} или просто строкой.
+local function json_authors(pm)
+    local raw = pm.author
+    local names = {}
+    if type(raw) == "string" then
+        if raw ~= "" then names[1] = raw end
+    elseif type(raw) == "table" then
+        if raw.name then
+            names[1] = tostring(raw.name)
+        else
+            for _, person in ipairs(raw) do
+                if type(person) == "table" and person.name then
+                    names[#names + 1] = tostring(person.name)
+                end
+            end
+        end
+    end
+    return #names > 0 and table.concat(names, ", ") or nil
+end
+
+-- Манифесты OPDS 2 (OPDS Publication / Readium WebPub): тип говорит, что
+-- за ссылкой — описание издания, а не файл книги. Скачивание отдало бы
+-- JSON-текст; в список файлов книги такие ссылки не попадают (живой кейс:
+-- borrow-ссылки Open Library на archive.org).
+local function is_manifest_type(media_type)
+    media_type = (media_type or ""):lower()
+    -- plain-поиск: в типе встречаются «+», которые в Lua-паттерне — кванторы
+    return media_type:find("opds-publication+json", 1, true) ~= nil
+        or media_type:find("webpub+json", 1, true) ~= nil
+end
+
+-- Публикация OPDS 2 ({ metadata, links }) → запись общей структуры.
+local function parse_publication(pub, resolve)
+    local pm = type(pub.metadata) == "table" and pub.metadata or {}
+    local item = {
+        title = pm.title or "Без названия",
+        author = json_authors(pm),
+        summary = plain_text(pm.description),
+        acquisitions = {},
+    }
+    for _, link in ipairs(type(pub.links) == "table" and pub.links or {}) do
+        local href = resolve(link.href)
+        if href then
+            if is_acquisition_rel(link.rel) then
+                local media_type = link.type or ""
+                if not is_manifest_type(media_type) then
+                    if media_type == "" and type(link.properties) == "table" then
+                        -- формат в самом линке не указан: OPDS 2 indirect
+                        -- acquisition — реальный тип в свойствах
+                        local indirect =
+                            type(link.properties.indirectAcquisition)
+                                == "table"
+                                and link.properties.indirectAcquisition or nil
+                        local first = indirect and indirect[1] or nil
+                        if type(first) == "table"
+                            and type(first.type) == "string" then
+                            media_type = first.type
+                        end
+                    end
+                    item.acquisitions[#item.acquisitions + 1] =
+                        { href = href, type = media_type, title = link.title }
+                end
+            elseif not item.image
+                and has_rel(link.rel, "http://opds-spec.org/image") then
+                item.image = href
+            elseif not item.thumbnail
+                and has_rel(link.rel, "http://opds-spec.org/image/thumbnail") then
+                item.thumbnail = href
+            end
+        end
+    end
+    return finish_entry(item)
+end
+
 -- OPDS 2 (JSON): перенос parseJSON PokOPDS (без language-facets —
--- в интерфейсе Rus.Library они не показываются).
--- JSON-кодек: инъекция в new(); при статическом вызове (тесты) — yb_json.
+-- в интерфейсе Rus.Library они не показываются) плюс живые грабли
+-- OPDS 2.1 (Open Library, 2026-12-29):
+--  * groups — публикации только в группах (верхнеуровневые publications
+--    пусты), без групп каталог показал бы одни категории;
+--  * формат файла в properties.indirectAcquisition, когда у линка
+--    acquisition сам type не указан (заимствование Internet Archive);
+--  * ссылки с типом манифеста (opds-publication+json/webpub+json) — это
+--    описание издания, а не файл книги: в скачивание не попадают.
+-- JSON-кодек: инъекция в new(); при статическом вызове (тесты) — jsonparse.
 function M.parse_json(json_text, source_url)
     local json_codec = type(self) == "table" and self.json or nil
     if not json_codec then
-        local ok, j = pcall(require, "yb_json")
+        local ok, j = pcall(require, "jsonparse")
         json_codec = ok and j or nil
     end
     if not json_codec then return nil, "нет JSON-кодека" end
@@ -552,9 +637,8 @@ function M.parse_json(json_text, source_url)
         source_url = source_url,
         entries = {},
     }
-    apply_feed_links(result, doc.links, function(href)
-        return M.resolve_url(source_url, href)
-    end)
+    local resolve = function(href) return M.resolve_url(source_url, href) end
+    apply_feed_links(result, doc.links, resolve)
     if result.search_descriptor_url == nil and result.search_url == nil then
         for _, link in ipairs(type(doc.links) == "table" and doc.links or {}) do
             if has_rel(link.rel, "search")
@@ -565,58 +649,57 @@ function M.parse_json(json_text, source_url)
         end
     end
 
-    -- навигация: {href, title}
-    for _, nav in ipairs(type(doc.navigation) == "table" and doc.navigation
-        or {}) do
-        if type(nav) == "table" and nav.href then
-            result.entries[#result.entries + 1] = finish_entry({
-                title = nav.title or "Без названия",
-                url = M.resolve_url(source_url, nav.href),
-                acquisitions = {},
-            })
+    -- навигация и публикации одной секции: { navigation, publications }
+    local function merge_section(section)
+        for _, nav in ipairs(type(section.navigation) == "table"
+            and section.navigation or {}) do
+            if type(nav) == "table" and nav.href then
+                result.entries[#result.entries + 1] = finish_entry({
+                    title = nav.title or "Без названия",
+                    url = resolve(nav.href),
+                    acquisitions = {},
+                })
+            end
+        end
+        for _, pub in ipairs(type(section.publications) == "table"
+            and section.publications or {}) do
+            if type(pub) == "table" then
+                result.entries[#result.entries + 1] =
+                    parse_publication(pub, resolve)
+            end
         end
     end
-    -- публикации
-    for _, pub in ipairs(type(doc.publications) == "table"
-        and doc.publications or {}) do
-        local pm = type(pub.metadata) == "table" and pub.metadata or {}
-        local authors = {}
-        for _, person in ipairs(type(pm.author) == "table" and pm.author
-            or {}) do
-            if type(person) == "table" and person.name then
-                authors[#authors + 1] = person.name
-            end
+    merge_section(doc)
+    -- группы OPDS 2.1: та же структура, что у фида (metadata, links,
+    -- navigation, publications). Ссылки группы заполняют только пустые
+    -- слоты пагинации/поиска — верхнеуровневые сильнее (у Open Library
+    -- next корня продолжает весь каталог, включая его группы).
+    for _, group in ipairs(type(doc.groups) == "table" and doc.groups
+        or {}) do
+        if type(group) == "table" then
+            apply_feed_links(result, group.links, resolve)
+            merge_section(group)
         end
-        local item = {
-            title = pm.title or "Без названия",
-            author = #authors > 0 and table.concat(authors, ", ") or nil,
-            summary = plain_text(pm.description),
-            acquisitions = {},
-        }
-        for _, link in ipairs(type(pub.links) == "table" and pub.links
-            or {}) do
-            local href = M.resolve_url(source_url, link.href)
-            if href and is_acquisition_rel(link.rel) then
-                item.acquisitions[#item.acquisitions + 1] =
-                    { href = href, type = link.type or "", title = link.title }
-            elseif href and not item.image
-                and has_rel(link.rel, "http://opds-spec.org/image") then
-                item.image = href
-            elseif href and not item.thumbnail
-                and has_rel(link.rel, "http://opds-spec.org/image/thumbnail") then
-                item.thumbnail = href
-            end
-        end
-        result.entries[#result.entries + 1] = finish_entry(item)
     end
     return result
 end
 
--- Точка входа разбора: тело ответа → структура фида. Atom или OPDS 2
--- JSON определяется по первому непробельному символу.
-function M.parse_feed(body, source_url)
+-- Точка входа разбора: тело ответа → структура фида. Формат — по
+-- Content-Type (явные opds+json/atom+xml сильнее эвристики — они и есть
+-- самообъявление сервера), запасной путь — первый непробельный символ
+-- ({ — OPDS 2, иначе Atom). BOM до тела срезается: JSON-кодек его не
+-- знает, xmlparse свой BOM обрабатывает сам.
+function M.parse_feed(body, source_url, content_type)
     if type(body) ~= "string" or body == "" then
         return nil, "пустой ответ каталога"
+    end
+    body = body:gsub("^\239\187\191", "")
+    local hint = tostring(content_type or ""):lower()
+    if hint:find("json", 1, true) then
+        return M.parse_json(body, source_url)
+    end
+    if hint:find("xml", 1, true) then
+        return M.parse_atom(body, source_url)
     end
     local first = body:match("^%s*(%S)")
     if first == "{" then
@@ -632,7 +715,20 @@ function M:load(url)
         return nil, M.status_hint(resp.status, resp.error)
     end
     local source = resp.url or url
-    local feed, err = M.parse_feed(resp.body, source)
+    -- Content-Type ответа — главный довод автовыбора формата (спека OPDS:
+    -- opds+json → OPDS 2, atom+xml → OPDS 1); в ssl.https ключи строчными,
+    -- на всякий случай ищем и без учёта регистра
+    local headers = type(resp.headers) == "table" and resp.headers or {}
+    local ctype = headers["content-type"]
+    if not ctype then
+        for k, v in pairs(headers) do
+            if tostring(k):lower() == "content-type" then
+                ctype = v
+                break
+            end
+        end
+    end
+    local feed, err = M.parse_feed(resp.body, source, ctype)
     if not feed then return nil, err end
     -- OpenSearch Description догружаем только когда прямого шаблона нет:
     -- экономим один запрос на каждое открытие каталога

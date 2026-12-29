@@ -5337,6 +5337,96 @@ do
             and feed2.entries[2].acquisitions[1].label == "EPUB"
             and feed2.entries[2].image == "https://h.org/2.png")
 
+    -- автовыбор формата: Content-Type сильнее первого байта (спека OPDS:
+    -- opds+json → OPDS 2, atom+xml → OPDS 1), запасной путь — первый
+    -- непробельный символ; BOM до JSON-тела срезается
+    local feed_ct = OPDSClient.parse_feed(opds2, "https://h.org/catalog.json",
+        "application/opds+json; charset=utf-8")
+    check("opds: автовыбор по Content-Type opds+json",
+        feed_ct ~= nil and feed_ct.title == "Каталог 2",
+        tostring(feed_ct and feed_ct.title))
+    local feed_ct_xml = OPDSClient.parse_feed(atom, "https://h.org/index.xml",
+        "application/atom+xml;profile=opds-catalog")
+    check("opds: автовыбор по Content-Type atom+xml",
+        feed_ct_xml ~= nil and feed_ct_xml.title == "Каталог")
+    local feed_ct_json_body = OPDSClient.parse_feed('{"x":1}', "https://h.org/",
+        "application/atom+xml;profile=opds-catalog")
+    check("opds: hint atom+xml уводит {…}-тело в Atom-парсер (отказ)",
+        feed_ct_json_body == nil, tostring(feed_ct_json_body))
+    local feed_bom2 = OPDSClient.parse_feed("\xEF\xBB\xBF" .. opds2,
+        "https://h.org/catalog.json")
+    check("opds: BOM до OPDS 2 JSON не ломает разбор",
+        feed_bom2 ~= nil and feed_bom2.title == "Каталог 2")
+
+    -- OPDS 2.1 groups — живой случай Open Library (2026-12-29):
+    -- верхнеуровневые publications ПУСТЫ, книги только в группах;
+    -- формат borrow-линка — в properties.indirectAcquisition; манифестные
+    -- ссылки (opds-publication+json) в файлы книги не попадают
+    local opds2_groups = '{"metadata":{"title":"Open Library"},'
+        .. '"links":[{"rel":"next","href":"?page=2"},{"rel":"search",'
+        .. '"href":"/opds/search{?query,language,mode}",'
+        .. '"type":"application/opds+json"}],'
+        .. '"navigation":[{"href":"/opds/search?category=classics",'
+        .. '"title":"Classics"}],"publications":[],'
+        .. '"groups":['
+        .. '{"metadata":{"title":"Reading interests"},'
+        .. '"navigation":[{"href":"/opds/interests/history",'
+        .. '"title":"History"}]},'
+        .. '{"metadata":{"title":"Trending books"},'
+        .. '"links":[{"rel":"next","href":"/opds/trending?page=2"}],'
+        .. '"publications":['
+        .. '{"metadata":{"title":"Pride and Prejudice",'
+        .. '"author":[{"name":"Jane Austen"}]},'
+        .. '"links":[{"rel":"self","href":"/opds/books/1",'
+        .. '"type":"application/opds-publication+json"},'
+        .. '{"rel":"http://opds-spec.org/acquisition/open-access",'
+        .. '"href":"https://standardebooks.org/ebooks/pnp.epub",'
+        .. '"type":"application/epub+zip","properties":'
+        .. '{"availability":"available","indirectAcquisition":'
+        .. '[{"type":"application/epub+zip"}]}}]},'
+        .. '{"metadata":{"title":"The Art of War",'
+        .. '"author":[{"name":"Sunzi"}]},'
+        .. '"links":[{"rel":"http://opds-spec.org/acquisition/borrow",'
+        .. '"href":"https://archive.org/loan/2","properties":'
+        .. '{"indirectAcquisition":[{"type":"application/pdf"}]}}]},'
+        .. '{"metadata":{"title":"Только заимствование"},'
+        .. '"links":[{"rel":"http://opds-spec.org/acquisition/borrow",'
+        .. '"href":"/webpub/3","type":"application/opds-publication+json"}]}'
+        .. ']}]}'
+    local feed3, gerr = OPDSClient.parse_feed(opds2_groups,
+        "https://openlibrary.org/opds/")
+    check("opds: OPDS 2.1 groups — разбор без ошибок",
+        feed3 ~= nil, tostring(gerr))
+    check("opds: OPDS 2.1 groups — категории, навигация и книги группы",
+        feed3
+            and feed3.next_url == "https://openlibrary.org/opds/?page=2"
+            and feed3.entries[1].url
+                == "https://openlibrary.org/opds/search?category=classics"
+            and feed3.entries[2].title == "History"
+            and feed3.entries[2].url
+                == "https://openlibrary.org/opds/interests/history"
+            and feed3.entries[3].title == "Pride and Prejudice"
+            and feed3.entries[3].author == "Jane Austen"
+            and feed3.entries[3].publication
+            and feed3.entries[3].acquisitions[1].href
+                == "https://standardebooks.org/ebooks/pnp.epub"
+            and feed3.entries[3].acquisitions[1].label == "EPUB"
+            and feed3.entries[4].title == "The Art of War"
+            and feed3.entries[4].acquisitions[1].label == "PDF"
+            and feed3.entries[4].acquisitions[1].ext == "pdf"
+            and feed3.entries[5].title == "Только заимствование"
+            and not feed3.entries[5].publication
+            and #feed3.entries[5].acquisitions == 0,
+        tostring(feed3 and feed3.entries[1] and feed3.entries[1].url))
+    check("opds: OPDS 2 — поиск по URI-Template {?query,…}",
+        feed3 and feed3.search_url
+            == "https://openlibrary.org/opds/search?query={searchTerms}",
+        tostring(feed3 and feed3.search_url))
+    -- ссылки группы не перебивают верхнеуровневую пагинацию: next группы
+    -- заполняет только пустой слот (проверка — next уже занят корнем)
+    check("opds: OPDS 2.1 — next группы не перебивает next корня",
+        feed3 and feed3.next_url == "https://openlibrary.org/opds/?page=2")
+
     -- load(): фетч+разбор+догрузка OpenSearch на моке транспорта
     local opds_routes = {
         ["https://h.org/index2.xml"] = { 200,
