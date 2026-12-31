@@ -65,8 +65,9 @@ local function atlog(...)
 end
 
 -- Дамп страницы при провале определения логина/userId: реальная разметка
--- ляжет в <data dir>/<name>.html — по ней чинится парсер (гадать по
--- размеру ответа нельзя: у анонима и у вошедшего главная ~228 КБ).
+-- ляжет в <data dir>/<name>.<CACHE_EXT> (расширение кеша, не html — иначе
+-- сканер книг PocketBook принимает дамп за книгу) — по ней чинится парсер
+-- (гадать по размеру ответа нельзя: у анонима и у вошедшего главная ~228 КБ).
 local function dumpPage(name, html)
     if not (type(host) == "table" and type(host.data_dir) == "function") then
         return nil
@@ -781,7 +782,7 @@ function AuthorTodayClient:checkWebSession()
         tostring(home_html:find("account/recovery", 1, true) ~= nil),
         tostring(login or "-"), tostring(logged_in)))
     if not logged_in then
-        dumpPage("at_homepage.html", home_html)
+        dumpPage("at_homepage." .. ATUtils.CACHE_EXT, home_html)
         return { ok = false,
             error = "Куки не авторизуют: сессия сайта истекла. Войдите на сайте "
                 .. "в браузере, выгрузите куки заново и импортируйте их "
@@ -790,7 +791,7 @@ function AuthorTodayClient:checkWebSession()
 
     local lib_url = login and (self.WEB .. "/u/" .. login .. "/library") or nil
     if not lib_url then
-        dumpPage("at_homepage.html", home_html)
+        dumpPage("at_homepage." .. ATUtils.CACHE_EXT, home_html)
         return { ok = false, error = "Не удалось определить логин по кукам" }
     end
     local lib_html, lib_err = self:fetchWebPage(lib_url)
@@ -800,7 +801,7 @@ function AuthorTodayClient:checkWebSession()
     end
     local parsed = ATWebParse.parseLibraryPage(lib_html)
     if not parsed.user_id then
-        dumpPage("at_library.html", lib_html)
+        dumpPage("at_library." .. ATUtils.CACHE_EXT, lib_html)
         return { ok = false, error = "Не удалось определить userId по кукам" }
     end
 

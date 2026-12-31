@@ -27,7 +27,7 @@ main.lua — точка входа KOReader-плагина author_today.koplugin
   - инкрементальные обновления: качаются только новые и изменённые главы
     (сравнение даты изменения главы и crc32 из кеша), FB2 пересобирается
     из кеша; HTML глав и обложки хранятся во временной папке кеша
-    ({data}/cache/author_today) в файлах {chapterId}.html.cache — чтобы
+    ({data}/cache/author_today) в файлах {chapterId}.rlcache — чтобы
     сканеры книг PocketBook не считали их книгами, метаданные глав —
     meta.json (crc32 + дата изменения), готовый FB2 — в обычной папке
     загрузки;
@@ -1754,43 +1754,59 @@ end
 -- Финансовый индикатор (претензия 2026-12-20, фото 151746: «бесплатно»
 -- было у всех подряд): куплено → «куплено»; не куплено → ЦЕНА ПОКУПКИ
 -- («цена: 149 руб.»); изначально бесплатная → «бесплатно»; ничего не
--- известно → слота нет вовсе. Источники: манифест (price/is_paid — снимок
--- details при скачивании/синке; is_paid = платная И НЕ купленная,
--- paidNotOwned) и, если сервер прислал их прямо в списке библиотеки,
--- isPurchased/price. «Статус покупки — везде»: работает и для скачанных,
--- и для строк, где цена пришла с сервером.
-local function moneyBadge(view, downloaded)
+-- известно → слота нет вовсе (strict: «—»). Источники: манифест
+-- (price/is_paid — снимок details при скачивании/синке; is_paid = платная
+-- И НЕ купленная, paidNotOwned) и, если сервер прислал их прямо в списке
+-- библиотеки, isPurchased/price. «Статус покупки — везде»: работает и для
+-- скачанных, и для строк, где цена пришла с сервера.
+-- is_paid == false при известном манифесте означает «не платная-некупленная»:
+-- либо куплено, либо бесплатная — бесплатная книга тоже получает
+-- индикатор, а не пустой слот.
+local function moneyBadge(view, downloaded, strict)
     local price = tonumber(view.price)
     local paid_not_owned = view.is_paid
+    local purchased = view.isPurchased == true
     if downloaded then
         -- манифест точнее: снимок details на момент скачивания/синхронизации
         price = tonumber(downloaded.price) or price
         paid_not_owned = downloaded.is_paid
+        if downloaded.is_purchased == true then purchased = true end
     end
-    local purchased = view.isPurchased == true
-    if downloaded and price ~= nil and price > 0 and paid_not_owned == false then
-        -- is_paid=false у ПЛАТНОЙ книги = куплена (paidNotOwned был ложью)
+    -- is_paid=false у ПЛАТНОЙ книги = куплена (paidNotOwned был ложью)
+    if price ~= nil and price > 0 and paid_not_owned == false then
         purchased = true
     end
     if purchased then return _("куплено") end
-    if price == nil then return nil end
+    if paid_not_owned == true then
+        if price and price > 0 then return T(_("цена: %1 руб."), price) end
+        return strict and _("платная") or nil
+    end
+    if paid_not_owned == false then return _("бесплатно") end
+    if price == nil then return strict and _("—") or nil end
     if price == 0 then return _("бесплатно") end
     return T(_("цена: %1 руб."), price)
 end
 
 -- Словесные статусы карточки ОДНОЙ строкой через «|» (п.9 ТЗ, по скетчу
 -- «ЗАВЕРШЕНА | ЧИТАЮ | КУПЛЕНО»): завершение | полка | финансовый индикатор.
-local function cardStatusBadges(view, downloaded)
+-- strict (список скачанных; жалоба 2026-12-31: «где-то „читаю“, где-то
+-- „онгоинг“, где-то полная строка»): строка ВСЕГДА из трёх сегментов в одном
+-- порядке — неизвестный факт показывается как «—», а не пропускается.
+local function cardStatusBadges(view, downloaded, strict)
     local parts = {}
     if view.isFinished == true then
         parts[#parts + 1] = _("завершена")
     elseif view.isFinished == false then
         parts[#parts + 1] = _("онгоинг")
+    elseif strict then
+        parts[#parts + 1] = _("—")
     end
     local shelf = shelfShortLabel(view.inLibraryState)
-    if shelf then parts[#parts + 1] = shelf end
-    local money = moneyBadge(view, downloaded)
-    if money then parts[#parts + 1] = money end
+    if shelf then parts[#parts + 1] = shelf
+    elseif strict then parts[#parts + 1] = _("—") end
+    local money = moneyBadge(view, downloaded, strict)
+    if money then parts[#parts + 1] = money
+    elseif strict then parts[#parts + 1] = _("—") end
     return #parts > 0 and table.concat(parts, " | ") or nil
 end
 
@@ -1842,7 +1858,7 @@ function AuthorToday:cardForWork(view, downloaded, with_cover)
             and Storage:getWorkCacheDir(work_id) .. "/cover.img" or nil,
         author = (view.authorFIO and view.authorFIO ~= "")
             and view.authorFIO or _("автор не указан"),
-        badges = cardStatusBadges(view, downloaded),
+        badges = cardStatusBadges(view, downloaded, downloaded ~= nil),
         downloaded = downloaded ~= nil,
         synced = synced,
         new_chapters = new_chapters,
@@ -4797,24 +4813,43 @@ function AuthorToday:buildDownloadedItems()
     -- имя `_` занято gettext: переменная цикла не должна её затенять
     -- (внутри цикла вызываются `_(...)` — см. infoItem в начале файла)
     local with_cover = self:rowListView() == "cards"
+    -- пробелы манифестов старых версий (без завершённости/полки/цены)
+    -- закрывает кеш библиотеки — записи API с теми же полями; после
+    -- ближайшей синхронизации манифест становится полным сам
+    -- (applyDetailsSnapshot), а строка статуса у всех книг — одинаковой
+    local lib = {}
+    local cache = Storage:read("library_cache")
+    for _, lw in ipairs(cache and type(cache.works) == "table" and cache.works or {}) do
+        lib[tostring(lw.id)] = lw
+    end
+    local function pick(a, b)
+        if a ~= nil then return a end
+        return b
+    end
     for work_index, work in ipairs(works) do
         local title = tostring(work.title or work.id)
+        local lw = lib[tostring(work.id)] or {}
         local view = {
             id = work.id,
             title = work.title,
             authorFIO = work.author,
-            inLibraryState = work.in_library_state,
-            isFinished = work.is_finished,
+            inLibraryState = pick(work.in_library_state, lw.inLibraryState),
+            isFinished = pick(work.is_finished, lw.isFinished),
             lastUpdateTime = work.last_modification_time,
             lastChapterProgress = work.pushed_percent,
-            size = work.size,
-            price = work.price,
+            size = pick(work.size, lw.size),
+            price = pick(work.price, lw.price),
             is_paid = work.is_paid,
+            isPurchased = pick(work.is_purchased, lw.isPurchased),
         }
         local card = self:cardForWork(view, work, with_cover)
+        -- число глав — у всех книг, когда оно известно: у собранных из глав
+        -- это кеш манифеста, у серверных — chapter_count снимка details
         local lines = {}
-        if work.chapters and #work.chapters > 0 then
-            lines[#lines + 1] = T(_("глав: %1"), #work.chapters)
+        local chapter_total = (work.chapters and #work.chapters > 0 and #work.chapters)
+            or tonumber(work.chapter_count)
+        if chapter_total and chapter_total > 0 then
+            lines[#lines + 1] = T(_("глав: %1"), chapter_total)
         end
         local synced = formatIsoDate(work.last_sync)
         if synced then lines[#lines + 1] = T(_("синх. %1"), synced) end
@@ -5714,12 +5749,19 @@ end
 (без progress_base), первая синхронизация просто фиксирует базу.
 ]]
 function AuthorToday:rescaleProgressAfterBuild(work_id, path, prev_entry, chapters_for_fb2)
+    -- Мера длины должна быть ОДНОЙ И ТОЙ ЖЕ у старой и новой записи
+    -- (SYNC_SPEC.md §8): сумма байт HTML глав и размер готового FB2 —
+    -- разные меры (в FB2 входят XML-обёртки и обложка), их отношение — не
+    -- рост книги. Способ сборки записывается в базу (measure); если он
+    -- сменился — пересчёт невозможен (у баз без measure меру считаем той же).
+    local measure_new = (chapters_for_fb2 and #chapters_for_fb2 > 0) and "html" or "file"
     local total_new = 0
     for _, entry in ipairs(chapters_for_fb2 or {}) do
         total_new = total_new + #(entry.html or "")
     end
     if total_new <= 0 and path then
         -- серверная сборка (глав локально нет): мерой будет сам файл FB2
+        measure_new = "file"
         local file = io.open(path, "rb")
         if file then
             total_new = file:seek("end") or 0
@@ -5730,6 +5772,10 @@ function AuthorToday:rescaleProgressAfterBuild(work_id, path, prev_entry, chapte
 
     local base_old = prev_entry and prev_entry.progress_base
     local total_old = base_old and tonumber(base_old.total) or nil
+    -- у баз, записанных до появления measure, меру считаем той же (иначе
+    -- книги существующих установок на один цикл теряли бы пересчёт)
+    local same_measure = base_old == nil or base_old.measure == nil
+        or base_old.measure == measure_new
 
     -- позиция устройства в СТАРОМ файле: sidecar живёт своей жизнью
     -- (KOReader читал книгу), база — запасной источник
@@ -5740,16 +5786,19 @@ function AuthorToday:rescaleProgressAfterBuild(work_id, path, prev_entry, chapte
         fraction_old = tonumber(base_old.percent)
     end
 
+    -- файл вырос, и старый объём выражен той же мерой — доля пересчитывается
+    local grew = same_measure and total_old ~= nil and total_old > 0 and total_old < total_new
     local read_old = nil
-    if total_old and total_old > 0 and fraction_old ~= nil then
+    if grew and fraction_old ~= nil then
         read_old = math.min(fraction_old, 1) * total_old
     elseif fraction_old ~= nil then
-        -- первая база для книги, собранной старой версией: фиксируем точку
+        -- первая база для книги (или сменилась мера длины): фиксируем точку
+        -- в объёме нового файла
         read_old = math.min(fraction_old, 1) * total_new
     end
 
     local fraction_new = fraction_old
-    if read_old ~= nil and total_old and total_old > 0 and total_old < total_new then
+    if grew and read_old ~= nil then
         fraction_new = read_old / total_new
         if fraction_new < 0 then fraction_new = 0 end
         if fraction_new > 1 then fraction_new = 1 end
@@ -5765,20 +5814,21 @@ function AuthorToday:rescaleProgressAfterBuild(work_id, path, prev_entry, chapte
         Storage:writeLocalProgress(path, fraction_new)
     end
 
+    -- Доля УСТРОЙСТВА (books_settings) относится к старому файлу и
+    -- пересчитывается в pb_progress.staleDeviceFraction — честная позиция =
+    -- db_fraction * prev_total / total. prev_*/built_at пишутся только тогда,
+    -- когда пересчёт возможен (файл вырос той же мерой); built_at — момент
+    -- сборки, по нему мост отличает запись старого файла (раньше сборки) от
+    -- записи нового.
     return {
         total = total_new,
+        measure = measure_new,
         percent = fraction_new or 0,
         read = read_old or 0,
         at = os.time(),
-        -- Файл вырос: доля УСТРОЙСТВА (books_settings) относится к старому
-        -- файлу и подлежит пересчёту в pb_progress.staleDeviceFraction —
-        -- честная позиция = db_fraction * prev_total / total. prev_* пишутся
-        -- только когда пересчёт возможен (есть старая мера и файл вырос);
-        -- для книг, скачанных базой без progress_base, пересчёта нет.
-        prev_total = (total_old and total_old > 0 and total_old < total_new)
-            and total_old or nil,
-        prev_percent = (total_old and total_old > 0 and total_old < total_new)
-            and fraction_old or nil,
+        prev_total = grew and total_old or nil,
+        prev_percent = grew and fraction_old or nil,
+        built_at = grew and os.time() or nil,
     }
 end
 
@@ -5817,6 +5867,26 @@ local LOCKED_RETRY_INTERVAL = 86400 -- сутки между повторным�
 local function paidNotOwned(details)
     local price = details and tonumber(details.price)
     return price ~= nil and price > 0 and details.isPurchased ~= true
+end
+
+--[[ Поля манифеста — снимок details книги с сервера (завершённость,
+доступ и цена, обложка, форма/цикл/жанры для фильтров). Единый список для
+пути сборки/перекачки и пути «книга не менялась»: манифест любой книги
+после синхронизации содержит один и тот же набор фактов о ней. ]]
+local function applyDetailsSnapshot(entry, details)
+    entry.is_paid = paidNotOwned(details)
+    entry.price = tonumber(details.price)
+    entry.is_purchased = details.isPurchased == true
+    entry.free_chapter_count = tonumber(details.freeChapterCount)
+    entry.cover_url = details.coverUrl
+    entry.work_form = details.workForm
+    entry.series_id = details.seriesId
+    entry.series_title = details.seriesTitle
+    entry.series_order = details.seriesOrder
+    entry.tags = details.tags or {}
+    entry.genre_ids = workGenreIds(details)
+    entry.is_finished = details.isFinished
+    entry.last_update_time = details.lastUpdateTime or details.lastModificationTime
 end
 
 -- Закрытая глава платной книги (сервер отказал в тексте) — НЕ сбой сети:
@@ -5888,6 +5958,12 @@ function AuthorToday:finishWorkUnchanged(work_id, details, lib_work, prev_entry,
     if details.lastModificationTime then
         prev_entry.last_modification_time = details.lastModificationTime
     end
+    -- снимок полей книги — как у только что скачанной (жалоба 2026-12-31:
+    -- у неизменённых книг манифесты старых версий навсегда оставались без
+    -- завершённости/цены/статуса покупки, и строка статуса в «Скачанных
+    -- книгах» получалась у всех разная). Длины глав не трогаем: они
+    -- относятся к файлу, а он не пересобирался.
+    applyDetailsSnapshot(prev_entry, details)
     -- серверные записи старых версий не знают built_add_cover: ставим
     -- текущую настройку как факт о файле — с этого момента её смена
     -- вызывает перескачивание (см. workUnchangedSince)
@@ -6065,7 +6141,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
     local work_id = tostring(lib_work.id)
 
     -- одноразовые миграции: старый кеш из папки загрузок и старые имена
-    -- файлов глав ({id}.html → {id}.html.cache: сканеры PocketBook считали
+    -- файлов глав ({id}.html[.cache] → {id}.rlcache: сканеры PocketBook считали
     -- служебные html-файлы «новыми книгами»)
     pcall(function() Storage:migrateWorkCache(work_id) end)
     pcall(function() Storage:migrateChapterExtensions(work_id) end)
@@ -6241,17 +6317,10 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     last_sync = os.time(),
                     chapters = {},          -- главы собраны сервером, локального кеша нет
                     server_built = true,
-                    -- доступ к книге (для значка ₽ и довоза после покупки)
-                    is_paid = paidNotOwned(details),
-                    price = tonumber(details.price),
-                    is_purchased = details.isPurchased == true,
-                    free_chapter_count = tonumber(details.freeChapterCount),
                     locked_chapters = (prev_entry and prev_entry.locked_chapters) or nil,
                     locked_at = (prev_entry and prev_entry.locked_at) or nil,
                     -- база расчёта позиции: прочитано read знаков из total
                     progress_base = progress_base,
-                    -- адрес обложки (докачка для карточек без полной сборки)
-                    cover_url = details.coverUrl,
                     -- для пропуска неизменённых книг: параметр запроса и дата
                     -- изменения книги (lastUpdateTime меняется от активности
                     -- вокруг книги, для решения «качать ли» не годится)
@@ -6266,15 +6335,10 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     pushed_percent = pushed and pushed.percent
                         or (prev_entry and prev_entry.pushed_percent),
                     pushed_at = pushed and pushed.at or (prev_entry and prev_entry.pushed_at),
-                    work_form = details.workForm,
-                    series_id = details.seriesId,
-                    series_title = details.seriesTitle,
-                    series_order = details.seriesOrder,
-                    tags = details.tags or {},
-                    genre_ids = workGenreIds(details),
-                    is_finished = details.isFinished,
-                    last_update_time = details.lastUpdateTime or details.lastModificationTime,
                 }
+                -- доступ к книге (значок ₽, довоз после покупки), обложка,
+                -- форма/цикл/жанры, завершённость — общий снимок details
+                applyDetailsSnapshot(entry, details)
                 if pushed then updateProgressBase(entry, pushed.percent, pushed.at) end
                 Storage:saveWork(entry, true)
                 if stats then
@@ -6479,7 +6543,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
     end
 
     -- убрать кеш глав, которых больше нет в книге (удалены автором/модерацией):
-    -- иначе файлы .html.cache живут в {cache}/{workId} бесконечно
+    -- иначе файлы .rlcache живут в {cache}/{workId} бесконечно
     local remote_ids = {}
     for _, chapter in ipairs(chapters_remote) do remote_ids[tostring(chapter.id)] = true end
     for _, entry in ipairs(Storage:listDir(cache_dir) or {}) do
@@ -6644,10 +6708,6 @@ function AuthorToday:syncOneWork(lib_work, stats)
         chapters = {},
         -- доступ к книге: платная некупленная = ознакомительный фрагмент
         -- (значок ₽ в списках), закрытые главы — чтобы не пытаться снова
-        is_paid = paidNotOwned(details),
-        price = tonumber(details.price),
-        is_purchased = details.isPurchased == true,
-        free_chapter_count = tonumber(details.freeChapterCount),
         locked_chapters = next(locked_chapters) and locked_chapters or nil,
         -- время блокировки закрытых глав (для суточного повтора проверки)
         locked_at = next(locked_at) and locked_at or nil,
@@ -6655,8 +6715,6 @@ function AuthorToday:syncOneWork(lib_work, stats)
         pushed_at = pushed and pushed.at or (prev_entry and prev_entry.pushed_at),
         -- база расчёта позиции: прочитано read знаков из total
         progress_base = progress_base,
-        -- адрес обложки (докачка для карточек без полной сборки)
-        cover_url = details.coverUrl,
         -- для пропуска неизменённых книг: дата изменения книги и настройки,
         -- с которыми файл собран (смена настроек требует пересборки)
         built_add_cover = add_cover,
@@ -6665,16 +6723,10 @@ function AuthorToday:syncOneWork(lib_work, stats)
         -- объём для дельт итогов синхронизации (±знаки, ±главы)
         text_chars = file_chars,
         chapter_count = #chapters_for_fb2,
-        -- поля для фильтров и сортировок браузера библиотеки
-        work_form = details.workForm,
-        series_id = details.seriesId,
-        series_title = details.seriesTitle,
-        series_order = details.seriesOrder,
-        tags = details.tags or {},
-        genre_ids = workGenreIds(details),
-        is_finished = details.isFinished,
-        last_update_time = details.lastUpdateTime or details.lastModificationTime,
     }
+    -- доступ к книге (значок ₽), обложка, форма/цикл/жанры, завершённость —
+    -- общий снимок details
+    applyDetailsSnapshot(manifest_entry, details)
     if pushed then updateProgressBase(manifest_entry, pushed.percent, pushed.at) end
     for _, chapter in ipairs(chapters_for_fb2) do
         manifest_entry.chapters[#manifest_entry.chapters + 1] = {

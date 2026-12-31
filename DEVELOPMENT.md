@@ -25,6 +25,7 @@
 - `settings.lua` — реестр модулей (единственное место, где они перечислены);
 - `framework/ui.lua` — рисование и события inkview, шрифты;
 - `framework/pb_progress.lua` — мост прогресса чтения с системной базой PocketBook (позиция устройство ↔ сервер, правила арбитража — в [SYNC_SPEC.md](SYNC_SPEC.md));
+- `framework/bookshelf.lua` — общая полка «Скачанные книги»: хранение, провайдеры модулей (`update`/`delete`/`discover`/`source`), авторегистрация книг, уже имеющихся у модулей (`discover_all`, `scan_folder`);
 - `framework/desktopreg.lua` — саморегистрация на рабочем столе: при старте (хук EVT_INIT в `app.lua`) дописывает в `<накопитель>/system/config/desktop/view.json` запись `U_RusLibrary` (имя «Rus.Library», иконка `applications/ruslibrary/icon.bmp`) и ярлык в первую группу; тихая и идемпотентная — при верной записи файл не переписывается, перед первой правкой создаётся `view.json.backup-ruslibrary`, после записи файл перечитывается (verify), битый JSON не трогается. Имя/иконка на десктопе появляются после перезапуска прошивки — десктоп читает конфиг только при старте;
 - `framework/koshim/` — UI-слой KOReader, приспособленный к inkview-хосту (Menu, UIManager, диалоги, NetworkMgr). Сеть включается только здесь: модули вызывают `NetworkMgr:runWhenConnected`;
 - `framework/shim/` — заменители KOReader-модулей, которых в standalone-приложении нет (datastorage, DocSettings и т.д.);
@@ -90,6 +91,7 @@ PBSDK=<путь к SDK-B288> make package   # ruslibrary.zip
 - **E2E обложек**: `luajit tests/at_covers_e2e.lua` — сквозная проверка на настоящих байтах обложки (`fixtures/at_cover_real.jpeg`);
 - **webp-поддержка Lua-слоя**: `luajit tests/webp_support_test.lua` — гейт `host.webp_to_png` (новый бинарь/старый), конвертация для FB2, приём webp-обложек карточками (`fixtures/tiny_real.webp`). Сам декод libwebp проверяется настольным прогоном C-части (обе ветки deflate — zlib и stored — сверены с PIL пиксель-в-пиксель);
 - `make desktop-check` — синтаксис C-хоста (включая `webp_conv.c`; без скачанной libwebp компилируется через `__has_include` с ручными объявлениями API).
+- Внутри smoke: регрессии по журналам устройства — «затухающая доля» прогресса после довоза глав (`pb Q1–Q6`: пересчёт один раз на сборку, `opentime` записи сохраняется, при свежем сервере ничего не уходит на сервер), единообразная строка статуса в «Скачанных книгах» AT (`downloaded:`), авторегистрация книг модулей на общей полке (`discover:`), единое расширение кеша и миграция старого кеша (`cache:`, включая страж по исходникам).
 
 ## Обновление Lua-кода на устройстве без пересборки
 
@@ -106,6 +108,8 @@ Lua-код не требует пересборки: скопируйте сод
 | Файл | Что это |
 |---|---|
 | `<data>/author.today/` | скачанные FB2 (по умолчанию; меняется настройкой `download_folder`) |
+| `<data>/cache/author_today/{id}/{chapter}.rlcache` | кеш глав. Единое расширение кеша — `ATUtils.CACHE_EXT` (`.rlcache`): имя кеша не должно быть похоже на html, иначе сканер книг PocketBook принимает его за книгу. Старые имена (`{id}.html`, `{id}.html.cache`) переименовываются при старте модуля и при синхронизации книги. Страж в smoke-тесте не позволяет вернуть html-подобные имена в код `lua/` |
+| `<data>/settings/downloads.lua` | общая полка «Скачанные книги» (ключ `downloads`); при открытии полки книги, уже имеющиеся у модулей, регистрируются автоматически (`Bookshelf.discover_all`) |
 | `<data>/yandex_books/` | скачанные EPUB (настройка `download_folder` в `settings/yandex_books.lua`) |
 | `<data>/*.txt`, `<data>/*.json` (любое имя) | выгрузки кук: единое окно показывает их списком (cookieimport, свежие сверху); у AT самая свежая подходит при старте — импорт в vault и удаление файла (`main.lua` try_import_cookies) |
 | `<data>/yandex_books_cookies.txt` | вход Яндекс Книг |

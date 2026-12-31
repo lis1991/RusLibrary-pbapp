@@ -29,6 +29,7 @@ local AuthorToday = require("author_today")
 local Storage = require("AuthorTodayStorage")
 local PBProgress = require("pb_progress")
 local ATCovers = require("ATCovers")
+local ATUtils = require("ATUtils")
 local Bookshelf = require("bookshelf")
 
 local plugin = nil
@@ -209,6 +210,19 @@ end
 -- книг» убрать и состояние работы (манифест + кеш глав + forgetWorkState);
 -- файл и строки базы PocketBook убирает сама полка.
 Bookshelf.set_provider("author_today", {
+    source = "Author.Today",
+    -- книги, скачанные до появления общей полки (или без записи в ней):
+    -- манифест модуля знает путь, название и автора каждой книги
+    discover = function()
+        local out = {}
+        for _, work in ipairs(Storage:listWorks() or {}) do
+            if type(work.path) == "string" and work.path ~= "" then
+                out[#out + 1] = { path = work.path, title = work.title,
+                    author = work.author }
+            end
+        end
+        return out
+    end,
     delete = function(book)
         for _, work in ipairs(Storage:listWorks() or {}) do
             if work.path == book.path and work.id then
@@ -220,6 +234,16 @@ Bookshelf.set_provider("author_today", {
         end
     end,
 })
+
+--[[ Кеш глав старых имён ({id}.html, {id}.html.cache) — под единое
+расширение кеша (ATUtils.CACHE_EXT). При старте модуля и по всему кешу:
+так переименовываются и книги, которые больше не синхронизируются. ]]
+local function migrate_cache_ext()
+    local ok, renamed = pcall(Storage.migrateAllCacheExtensions, Storage)
+    if ok and tonumber(renamed) and renamed > 0 then
+        host.log("AT: кеш глав переименован в ." .. ATUtils.CACHE_EXT .. ":", renamed)
+    end
+end
 
 -- Дескриптор модуля (контракт Rus.Library).
 local M = {
@@ -233,6 +257,7 @@ local M = {
         install_cover_bridge(plugin)
         install_delete_bridge(plugin)
         plugin:init()
+        migrate_cache_ext()
     end,
 
     show = function()
@@ -243,6 +268,7 @@ local M = {
             install_cover_bridge(plugin)
             install_delete_bridge(plugin)
             plugin:init()
+            migrate_cache_ext()
         end
         plugin:onOpenAuthorTodayMenu()
     end,

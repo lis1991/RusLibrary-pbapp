@@ -23,13 +23,15 @@ local M = {
 
     init = function()
         -- своего состояния у модуля нет: старые списки других модулей
-        -- переносят в общую полку их собственные main.lua (migrate)
+        -- переносят в общую полку их собственные main.lua (migrate), а
+        -- книги, уже имеющиеся у модулей, полка обнаруживает сама при
+        -- открытии (Bookshelf.discover_all → провайдер discover модуля)
     end,
 
     show = function()
-        Bookshelf.show{
-            title = "Скачанные книги (" .. Bookshelf.count() .. ")",
-        }
+        -- заголовок с числом книг полка строит сам Bookshelf.show — после
+        -- авторегистрации книг, уже имеющихся у модулей (discover_all)
+        Bookshelf.show{}
     end,
 }
 

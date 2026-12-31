@@ -212,6 +212,12 @@ end
 --   update = function(book) -> true[, сообщение] | nil, ошибка
 --   delete = function(book)          -- убрать своё состояние (кеш,
 --                                    -- манифесты…) ДО удаления файла
+--   discover = function() -> { { path, title?, author?, url?, time? } }
+--                                    -- книги, уже имеющиеся у модуля
+--                                    -- (файлы на диске, манифесты) — полка
+--                                    -- регистрирует их автоматически
+--   source = "Название модуля"       -- пометка «откуда книга» для
+--                                    -- обнаруженных книг
 -- Нет провайдера — полка сама справляется (файл + база + запись).
 local providers = {}
 
@@ -236,6 +242,171 @@ function M.can_update(book)
     local provider = M.provider_for(book)
     return type(book.url) == "string" and book.url ~= ""
         and provider ~= nil and type(provider.update) == "function"
+end
+
+-- ------------------------------------------------------------------
+-- Авторегистрация книг, уже имеющихся у модулей (жалоба 2026-12-31:
+-- «общее окно скачанных книг должно автоматически регистрировать
+-- имеющиеся файлы книг у модулей» — до этого книга попадала на полку
+-- только в момент скачивания, и всё скачанное до появления полки
+-- оставалось невидимым)
+-- ------------------------------------------------------------------
+
+-- Расширения файлов, которые полка считает книгами при обходе папок
+-- модулей (ключи — с точкой, в нижнем регистре).
+M.BOOK_EXTS = {
+    [".fb2"] = true, [".epub"] = true, [".pdf"] = true, [".mobi"] = true,
+    [".azw3"] = true, [".djvu"] = true, [".txt"] = true, [".rtf"] = true,
+    [".doc"] = true, [".docx"] = true, [".html"] = true, [".htm"] = true,
+    [".cbz"] = true, [".cbr"] = true, [".kepub"] = true,
+}
+
+-- Расширение имени файла («.epub», «.fb2.zip» — целиком) | nil
+local function file_ext(name)
+    local lower = tostring(name or ""):lower()
+    if lower:match("%.fb2%.zip$") then return ".fb2.zip" end
+    return lower:match("%.[a-z0-9]+$")
+end
+
+-- Слово начинается с прописной буквы: латиница A–Z или кириллица
+-- U+0400–U+042F (UTF-8: D0 80–D0 AF; Ё и исторические буквы включены)
+local function starts_uppercase(word)
+    local b1, b2 = word:byte(1), word:byte(2)
+    if not b1 then return false end
+    if b1 >= 65 and b1 <= 90 then return true end
+    return b1 == 0xD0 and b2 ~= nil and b2 >= 0x80 and b2 <= 0xAF
+end
+
+-- «Автор - Название» в имени файла → author, title; иначе title = имя.
+-- Разбиваем только при уверенности: автор — 1–3 слова с прописной
+-- («Иванов», «Лев Толстой»), название тоже с прописной. Иначе тире внутри
+-- названия («Маги - это наш профиль!») не считается разделителем.
+local function title_from_filename(base)
+    local author, title = base:match("^(.-)%s*%-%s+(.+)$")
+    if not author or author == "" or title == "" or not starts_uppercase(title) then
+        return base, nil
+    end
+    local words, plausible = 0, true
+    for word in author:gmatch("%S+") do
+        words = words + 1
+        if words > 3 or not starts_uppercase(word) then
+            plausible = false
+            break
+        end
+    end
+    if not plausible then return base, nil end
+    return title, author
+end
+
+local function file_mtime(path)
+    local ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if ok and type(lfs) == "table" then
+        local mtime = lfs.attributes(path, "modification")
+        if type(mtime) == "number" then return mtime end
+    end
+    return nil
+end
+
+--[[ Обход папки модуля: файлы-книги по расширению. opts:
+   recursive — спускаться в подпапки (каталоги OPDS, циклы);
+   exts      — свой набор расширений (таблица «.ext = true»), иначе BOOK_EXTS;
+   source    — пометка «откуда книга»: строка или function(rel_dir).
+   Возвращает список записей { path, title, author, ext, source, time } —
+   time = время изменения файла (сортировка «по дате скачивания»). ]]
+function M.scan_folder(root, opts)
+    opts = opts or {}
+    local out = {}
+    local ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not ok or type(lfs) ~= "table" or type(lfs.dir) ~= "function"
+        or type(root) ~= "string" or root == "" then
+        return out
+    end
+    if lfs.attributes(root, "mode") ~= "directory" then return out end
+    local exts = opts.exts or M.BOOK_EXTS
+    local source_of = type(opts.source) == "function" and opts.source
+        or function() return opts.source end
+    local function walk(dir, rel)
+        local iter, dir_obj = lfs.dir(dir)
+        for name in iter, dir_obj do
+            if name ~= "." and name ~= ".." and name:sub(1, 1) ~= "." then
+                local full = dir .. "/" .. name
+                local mode = lfs.attributes(full, "mode")
+                if mode == "directory" then
+                    if opts.recursive then
+                        walk(full, rel ~= "" and (rel .. "/" .. name) or name)
+                    end
+                elseif mode == "file" then
+                    local ext = file_ext(name)
+                    if ext and exts[ext] then
+                        local title, author = title_from_filename(name:sub(1, #name - #ext))
+                        out[#out + 1] = {
+                            path = full,
+                            title = title,
+                            author = author,
+                            ext = ext:sub(2),
+                            source = source_of(rel),
+                            time = file_mtime(full),
+                        }
+                    end
+                end
+            end
+        end
+    end
+    walk(root, "")
+    return out
+end
+
+--[[ Спросить модули об уже имеющихся книгах и добавить на полку те,
+которых на ней нет. Существующие записи не меняются (в них могут быть
+адрес обновления и штамп версии). Ошибка одного модуля не мешает
+остальным. Возвращает число добавленных записей. ]]
+function M.discover_all()
+    local list = M.shared_list()
+    local known = {}
+    for _, item in ipairs(list) do known[item.path] = true end
+    local added = 0
+    for kind, provider in pairs(providers) do
+        if type(provider.discover) == "function" then
+            local ok, books = pcall(provider.discover)
+            if not ok then
+                -- модуль упал — остальные обрабатываются, полка открывается
+                local ok_h, host = pcall(require, "host")
+                if ok_h and type(host) == "table" and type(host.log) == "function" then
+                    host.log("bookshelf: модуль «" .. tostring(kind) .. "» не перечислил свои книги:", tostring(books))
+                end
+            end
+            if ok and type(books) == "table" then
+                for _, book in ipairs(books) do
+                    local mtime = type(book) == "table" and file_mtime(book.path) or nil
+                    if mtime and type(book.path) == "string"
+                        and book.path ~= "" and not known[book.path] then
+                        -- файла нет на диске (хранилище не смонтировано,
+                        -- удалён вне программы) — не регистрируем
+                        known[book.path] = true
+                        local ext = file_ext(book.path)
+                        local title, author = book.title, book.author
+                        if not title or title == "" then
+                            title, author = title_from_filename(
+                                book.path:match("([^/]+)$") or book.path)
+                        end
+                        list[#list + 1] = {
+                            path = book.path,
+                            title = title,
+                            author = book.author or author,
+                            ext = ext and ext:sub(2) or nil,
+                            source = book.source or provider.source or kind,
+                            kind = kind,
+                            url = book.url,
+                            time = book.time or mtime,
+                        }
+                        added = added + 1
+                    end
+                end
+            end
+        end
+    end
+    if added > 0 then M.shared_save(list) end
+    return added
 end
 
 -- ------------------------------------------------------------------
@@ -328,6 +499,8 @@ M.fmt_size = fmt_size
 --   { title, back_text, on_back } — хранилище всегда одно (shared).
 function M.show(opts)
     opts = opts or {}
+    -- книги, уже имеющиеся у модулей, — на полку до отрисовки списка
+    pcall(M.discover_all)
     local shared = M.shared()
     local container
 
@@ -484,7 +657,8 @@ function M.show(opts)
             }
         end
 
-        container = show_items(tostring(opts.title or "Скачанные книги"),
+        container = show_items(tostring(opts.title
+                or ("Скачанные книги (" .. #sorted .. ")")),
             items, { back = true,
               back_text = opts.back_text or "← Выход",
               on_back = opts.on_back })

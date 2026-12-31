@@ -11,13 +11,16 @@ Per-book переопределения (update_mode / add_cover / add_images) �
 книги: если не заданы, берётся глобальный параметр (см. workSetting).
 
 Кеш скачивания (временные данные, см. getCacheDir):
-  {cache}/{workId}/{chapterId}.html.cache — HTML скачанных глав (расширение
-      .html.cache, а не .html: сканеры книг PocketBook считали служебные
-      файлы «новыми книгами»);
+  {cache}/{workId}/{chapterId}.rlcache — HTML скачанных глав (расширение
+      ЕДИНОЕ для всех кешей Rus.Library — ATUtils.CACHE_EXT; оно не похоже
+      на html: сканер книг PocketBook не должен принимать кеш за книгу);
   {cache}/{workId}/cover.img       — обложка;
   {cache}/{workId}/meta.json       — метаданные глав для сверки обновлений:
       { [chapterId] = { crc32, update_time, text_length, title } } —
       crc32 скачанного HTML и время последнего изменения главы на сайте.
+  Старые имена ({id}.html, {id}.html.cache) переименовываются в {id}.rlcache
+  при старте модуля (migrateAllCacheExtensions) и при синхронизации книги
+  (migrateChapterExtensions).
 
 FB2-книги (готовый результат) лежат в обычной папке загрузки —
 см. getDownloadFolder.
@@ -348,6 +351,14 @@ function AuthorTodayStorage:readFile(path)
     return data
 end
 
+-- Существует ли обычный файл (без чтения содержимого).
+function AuthorTodayStorage:fileExists(path)
+    if lfs_ok and lfs.attributes(path, "mode") == "file" then return true end
+    local file = io.open(path, "rb")
+    if file then file:close() return true end
+    return false
+end
+
 -- Список файлов/папок каталога (без "." и ".."); nil, если каталог недоступен.
 -- lfs.dir возвращает итератор, а не таблицу — собираем список вручную.
 function AuthorTodayStorage:listDir(path)
@@ -448,9 +459,11 @@ function AuthorTodayStorage:migrateWorkCache(work_id)
             local source = old_dir .. "/" .. entry
             local data = self:readFile(source)
             if data then
-                -- главы {id}.html переименовываем в {id}.html.cache при переносе
+                -- главы {id}.html / {id}.html.cache при переносе получают
+                -- расширение кеша
                 local chapter_id = entry:match("^(%d+)%.html$")
-                local target_name = chapter_id and (chapter_id .. ".html.cache") or entry
+                    or entry:match("^(%d+)%.html%.cache$")
+                local target_name = chapter_id and ATUtils.cacheFileName(chapter_id) or entry
                 self:writeFile(new_dir .. "/" .. target_name, data)
                 pcall(os.remove, source)
                 moved = true
@@ -468,21 +481,26 @@ function AuthorTodayStorage:migrateWorkCache(work_id)
     return moved
 end
 
---[[
-Переименовывает главы старого кеша {id}.html в {id}.html.cache: сканеры книг
-(PocketBook) принимали .html-файлы кеша за книги. Вызывается при синхронизации
-книги, до чтения кеша. Возвращает число переименованных файлов.
-]]
+--[[ Переименовывает главы кеша старых имён — {id}.html (самые старые
+установки) и {id}.html.cache — в {id}.<CACHE_EXT>: сканер книг PocketBook
+принимал файлы с «html» в имени за книги. Вызывается при синхронизации
+книги, до чтения кеша. Если файл нового имени уже существует, старый
+просто удаляется (это та же глава). Возвращает число переименованных
+файлов. ]]
 function AuthorTodayStorage:migrateChapterExtensions(work_id)
     local dir = self:getWorkCacheDir(work_id)
     if not self:isDir(dir) then return 0 end
     local renamed = 0
     for _, entry in ipairs(self:listDir(dir) or {}) do
         local chapter_id = entry:match("^(%d+)%.html$")
+            or entry:match("^(%d+)%.html%.cache$")
         if chapter_id then
             local source = dir .. "/" .. entry
-            local target = dir .. "/" .. chapter_id .. ".html.cache"
-            if os.rename(source, target) then
+            local target = dir .. "/" .. ATUtils.cacheFileName(chapter_id)
+            if self:fileExists(target) then
+                pcall(os.remove, source) -- та же глава уже лежит под новым именем
+                renamed = renamed + 1
+            elseif os.rename(source, target) then
                 renamed = renamed + 1
             else
                 -- os.rename не всегда доступен (не все сборки Lua) — копия+удаление
@@ -492,6 +510,21 @@ function AuthorTodayStorage:migrateChapterExtensions(work_id)
                     renamed = renamed + 1
                 end
             end
+        end
+    end
+    return renamed
+end
+
+--[[ Однократный обход ВСЕГО кеша модуля при старте: старые имена глав
+переименовываются во всех книгах сразу — в том числе в тех, которые больше
+не синхронизируются (закрытые, удалённые из библиотеки). Возвращает общее
+число переименований. ]]
+function AuthorTodayStorage:migrateAllCacheExtensions()
+    local root = self:getCacheDir()
+    local renamed = 0
+    for _, entry in ipairs(self:listDir(root) or {}) do
+        if self:isDir(root .. "/" .. entry) then
+            renamed = renamed + self:migrateChapterExtensions(entry)
         end
     end
     return renamed

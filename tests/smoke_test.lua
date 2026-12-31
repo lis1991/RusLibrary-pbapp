@@ -422,9 +422,21 @@ end
 mock_host.db_exec = function(_, sql, ...)
     local params = { ... }
     if sql:find("UPDATE books_settings", 1, true) then
-        local row = pb_db.books[pb_key(params[4], params[5])]
+        -- два варианта записи: cpage/completed/opentime (доля сервера или
+        -- устройства) и cpage/npage/completed/opentime (пересчёт с оценкой
+        -- пагинации нового файла). Диспетчер — по тексту SQL: порядок
+        -- параметров до WHERE разный.
+        local row, cpage, npage, completed, opentime
+        if sql:find("npage = ?", 1, true) then
+            row = pb_db.books[pb_key(params[5], params[6])]
+            cpage, npage, completed, opentime = params[1], params[2], params[3], params[4]
+        else
+            row = pb_db.books[pb_key(params[4], params[5])]
+            cpage, completed, opentime = params[1], params[2], params[3]
+        end
         if not row then return 0 end
-        row.cpage, row.completed, row.opentime = params[1], params[2], params[3]
+        row.cpage, row.completed, row.opentime = cpage, completed, opentime
+        if npage then row.npage = npage end
         return 1
     elseif sql:find("INSERT INTO books_settings", 1, true) then
         pb_db.books[pb_key(params[1], params[2])] = {
@@ -1252,6 +1264,162 @@ pb_db.files["9|late.fb2"] = nil
 pb_db.folders[ghost_dir] = nil
 end
 run_pb_race_tests()
+
+-- Q. Регрессия «затухающая доля» (жалоба 2026-12-29, книга 671897,
+--    ruslibrary.log): после довоза глав пересчёт срабатывал на КАЖДОМ синке
+--    (доля 1,000 → 0,116 → 0,097 → 0,081 → 0,068, коэффициент
+--    prev_total/total за синк) и каждый раз уезжал на сервер — книгу на
+--    читалке не открывали, сервер был свежее записи устройства.
+--    Правила: пересчёт — один раз на сборку файла; opentime записи при
+--    пересчёте сохраняется (пересчёт — не чтение); на сервер уходит только
+--    позиция, реально более свежая, чем серверная.
+do
+local T0 = os.time()
+local DIR_Q = TMP .. "/pb_q_dir"
+local PATH_Q = DIR_Q .. "/ongoing.fb2"
+pb_db.folders[DIR_Q] = 11
+pb_db.files["11|ongoing.fb2"] = 1002
+local W = "671897"
+local function sync_q(server_time, fraction_chapter, chapter_percent)
+    return PBProgress.syncBook({ work_id = W, details = { chapters = chapters },
+        path = PATH_Q, lib_work = { lastReadTime = iso(server_time),
+            lastChapterId = fraction_chapter, lastChapterProgress = chapter_percent } })
+end
+local function row_q()
+    local r = pb_db.books["1002|1"]
+    return r and r.cpage / r.npage or nil, r
+end
+local base_q = { total = 1200, percent = 1.0, read = 1200, at = T0 - 1000,
+    prev_total = 1000, prev_percent = 1.0, built_at = T0 - 1000 }
+Storage:saveWork({ id = W, title = "Онгоинг", path = PATH_Q,
+    progress_base = base_q }, true)
+-- запись устройства: 100% СТАРОГО файла, читано за 2000 с до сих пор
+pb_db.books["1002|1"] = { cpage = 300, npage = 300, completed = 1, opentime = T0 - 2000 }
+PBProgress.resetCache()
+clear_pushed()
+Storage:write("pb_progress_pending_adopt", nil)
+
+-- Q1. Сервер СТАРШЕ записи устройства (пользователь дочитал на телефоне
+--     позже): nothing уходит на сервер, серверная позиция усыновляется
+local n_upd_Q = count_req("/v1/reader/update-progress")
+local rQ1 = sync_q(T0 - 500, 33, 100)
+local frac_Q1 = row_q()
+check("pb Q1: сервер свежее устройства — пересчитанная доля НЕ уходит на сервер",
+    rQ1 ~= nil and rQ1.pushed == false
+        and count_req("/v1/reader/update-progress") == n_upd_Q,
+    rQ1 and ("pushed=" .. tostring(rQ1.pushed)) or "nil")
+check("pb Q1: серверная позиция (100%) усыновлена — затухания нет",
+    rQ1 and rQ1.adopted == true and frac_Q1 == 1.0,
+    tostring(frac_Q1))
+
+-- Q2. Устройство свежее сервера (читали на читалке после телефона):
+--     пересчёт один раз (100% старого → 5/6 нового), cpage сохранён,
+--     npage масштабирован, opentime записи — время ЧТЕНИЯ, не «сейчас».
+--     Часы «идут» (каждый вызов os.time() — новая секунда): на устройстве
+--     между записью блока 0 и финальным блоком syncBook проходят секунды
+--     сети — из-за этого запись и оказывалась «старше» сдвинутого «at».
+local real_os_time = os.time
+local tick = T0 + 2000
+os.time = function(t)
+    if t ~= nil then return real_os_time(t) end -- разбор дат — настоящий
+    tick = tick + 1
+    return tick
+end
+pb_db.books["1002|1"] = { cpage = 300, npage = 300, completed = 1, opentime = T0 - 2000 }
+Storage:saveWork({ id = W, title = "Онгоинг", path = PATH_Q,
+    progress_base = { total = 1200, percent = 1.0, read = 1200, at = T0 - 1000,
+        prev_total = 1000, prev_percent = 1.0, built_at = T0 - 1000 } }, true)
+PBProgress.resetCache()
+clear_pushed()
+local rQ2 = sync_q(T0 - 3000, 33, 100)
+local frac_Q2, rowQ2 = row_q()
+check("pb Q2: устройство свежее — пересчёт 100% старого → 5/6 нового, отправлено один раз",
+    rQ2 ~= nil and rQ2.pushed == true and frac_Q2 ~= nil
+        and math.abs(frac_Q2 - 5 / 6) < 0.01,
+    tostring(frac_Q2))
+check("pb Q2: cpage не менялся (300), npage масштабирован (360), opentime = время чтения",
+    rowQ2 and rowQ2.cpage == 300 and rowQ2.npage == 360
+        and rowQ2.opentime == T0 - 2000,
+    rowQ2 and ("cpage=" .. rowQ2.cpage .. " npage=" .. rowQ2.npage .. " t=" .. rowQ2.opentime))
+local base_after = Storage:getWork(W).progress_base
+check("pb Q2: база пересчёта израсходована (prev_total снят) — повторного пересчёта не будет",
+    base_after ~= nil and base_after.prev_total == nil
+        and math.abs((base_after.percent or 0) - 5 / 6) < 0.01,
+    tostring(base_after and base_after.prev_total))
+
+-- Q3. Серия повторных синков (как в логе): доля не меняется, эха на сервер нет
+local n_upd_Q3 = count_req("/v1/reader/update-progress")
+local stable = true
+for i = 1, 6 do
+    tick = T0 + 2000 + i * 600 -- очередной синк через 10 минут
+    PBProgress.syncBook({ work_id = W, details = { chapters = chapters },
+        path = PATH_Q, lib_work = { lastReadTime = iso(T0 - 3000 + i),
+            lastChapterId = 33, lastChapterProgress = 50 } })
+    local f = row_q()
+    if f == nil or math.abs(f - 5 / 6) >= 0.01 then stable = false end
+end
+check("pb Q3: шесть синков подряд — доля не затухает (5/6), на сервер ничего не ушло",
+    stable and count_req("/v1/reader/update-progress") == n_upd_Q3,
+    tostring(row_q()))
+
+-- Q4. Пользователь вернул 100% на телефоне ПОЗЖЕ чтения на устройстве:
+--     сервер побеждает, усыновление; дальнейшие синки ничего не трогают
+tick = T0 + 10000
+local rQ4 = sync_q(T0 + 9000, 33, 100)
+local frac_Q4, rowQ4 = row_q()
+check("pb Q4: сервер свежее — 100% усыновлен, на сервер не отправлено",
+    rQ4 and rQ4.adopted == true and rQ4.pushed == false and frac_Q4 == 1.0,
+    tostring(frac_Q4))
+local n_upd_Q4 = count_req("/v1/reader/update-progress")
+tick = T0 + 11000
+local rQ4b = sync_q(T0 + 9000, 33, 100)
+check("pb Q4: повторный синк — без пуша и без записи",
+    rQ4b and not rQ4b.pushed and not rQ4b.adopted
+        and count_req("/v1/reader/update-progress") == n_upd_Q4
+        and row_q() == 1.0,
+    tostring(row_q()))
+os.time = real_os_time
+
+-- Q5. Манифест СТАРОГО формата (без built_at — писала версия с багом):
+--     пересчёт не выполняется вовсе (нельзя отличить «уже пересчитано
+--     много раз» от «ждёт пересчёта»), prev_total снимается
+pb_db.books["1002|1"] = { cpage = 21, npage = 300, completed = 0, opentime = T0 - 2000 }
+Storage:saveWork({ id = W, title = "Онгоинг", path = PATH_Q,
+    progress_base = { total = 1200, percent = 0.07, read = 84, at = T0 - 1900,
+        prev_total = 1000, prev_percent = 0.07 } }, true)
+PBProgress.resetCache()
+clear_pushed()
+local n_upd_Q5 = count_req("/v1/reader/update-progress")
+local rQ5 = sync_q(T0 - 3000, 33, 10)
+check("pb Q5: база старого формата — без пересчёта, доля устройства не тронута",
+    rQ5 ~= nil and row_q() ~= nil and math.abs(row_q() - 0.07) < 0.001
+        and count_req("/v1/reader/update-progress") == n_upd_Q5 + 1,
+    tostring(row_q()))
+check("pb Q5: prev_total старого формата снят с манифеста",
+    Storage:getWork(W).progress_base.prev_total == nil)
+
+-- Q6. Читалка уже писала в НОВЫЙ файл (запись свежее сборки): пересчёта нет
+pb_db.books["1002|1"] = { cpage = 150, npage = 300, completed = 0, opentime = T0 - 500 }
+Storage:saveWork({ id = W, title = "Онгоинг", path = PATH_Q,
+    progress_base = { total = 1200, percent = 0.5, read = 600, at = T0 - 1000,
+        prev_total = 1000, prev_percent = 1.0, built_at = T0 - 1000 } }, true)
+PBProgress.resetCache()
+clear_pushed()
+local rQ6 = sync_q(T0 - 3000, 11, 100)
+check("pb Q6: запись свежее сборки — доля не пересчитывается (0.5 и осталось)",
+    rQ6 ~= nil and rQ6.pushed == true and math.abs(row_q() - 0.5) < 0.001,
+    tostring(row_q()))
+check("pb Q6: npage записи не масштабировался (писан читалкой по новому файлу)",
+    pb_db.books["1002|1"].npage == 300)
+
+-- уборка за кейсом Q
+Storage:removeWork(W)
+pb_db.books["1002|1"] = nil
+pb_db.files["11|ongoing.fb2"] = nil
+pb_db.folders[DIR_Q] = nil
+clear_pushed()
+PBProgress.resetCache()
+end
 
 ------------------------------------------------------------------------
 -- 10. koshim/refresh: полная перерисовка каждый 20-й экран
@@ -3286,25 +3454,21 @@ check("sync: файл не вырос — доля осталась, sidecar н�
 Storage.readLocalProgress = orig_rlp
 Storage.writeLocalProgress = orig_wlp
 
--- l) pb_progress: решение об исправлении устаревшей доли устройства
-check("pb: доля старше базы и запись старше пересчёта — исправить",
+-- l) pb_progress: без меры роста (prev_total) запись устройства не
+--    трогается никогда. Прежнее «исправление до base.percent» могло
+--    сбросить несинхронизированное чтение (запись старше сборки, но новее
+--    прошлой отправки) либо обнулить позицию (base.percent = 0).
+check("pb: база без prev_total — запись устройства не трогается",
     PBProgress.staleDeviceFraction(100, 1.0,
-        { total = 1200, percent = 0.833, read = 1000, at = 200 }) == 0.833)
-check("pb: устройство читало ПОСЛЕ пересчёта — не трогать",
-    PBProgress.staleDeviceFraction(300, 1.0,
-        { total = 1200, percent = 0.833, read = 1000, at = 200 }) == nil)
-check("pb: доля в пределах дельты — не трогать",
-    PBProgress.staleDeviceFraction(100, 0.834,
         { total = 1200, percent = 0.833, read = 1000, at = 200 }) == nil)
 check("pb: нет базы (книга не в манифесте) — не трогать",
     PBProgress.staleDeviceFraction(100, 1.0, nil) == nil)
 
 -- l2) пересчёт после довоза глав с prev_total: доля устройства относится
---     к СТАРОМУ файлу, чтение между синками больше не блокирует исправление
---     (старый guard «time >= base.at» оставлял долю 100% — курсор «прыгал»
---     в конец выросшего файла при открытии книги)
+--     к СТАРОМУ файлу; запись старше сборки (built_at) пересчитывается
+--     один раз, запись нового файла не трогается
 local base25 = { total = 1200, percent = 0.833, read = 1000, at = 200,
-    prev_total = 1000 }
+    prev_total = 1000, built_at = 200 }
 check("pb: prev_total — 100% старого файла → 1000/1200 в новом",
     math.abs(PBProgress.staleDeviceFraction(100, 1.0, base25)
         - 1000 / 1200) < 0.001,
@@ -3312,10 +3476,13 @@ check("pb: prev_total — 100% старого файла → 1000/1200 в нов
 check("pb: prev_total — 50% старого → пропорционально",
     math.abs(PBProgress.staleDeviceFraction(100, 0.5, base25)
         - 0.5 * 1000 / 1200) < 0.001)
-check("pb: prev_total — читалка уже писала в новый файл (time >= at) — не трогать",
+check("pb: prev_total — читалка уже писала в новый файл (time >= built_at) — не трогать",
     PBProgress.staleDeviceFraction(300, 1.0, base25) == nil)
 check("pb: prev_total — позиция у начала, сдвиг меньше дельты — не трогать",
     PBProgress.staleDeviceFraction(100, 0.02, base25) == nil)
+check("pb: prev_total — база старого формата без built_at не пересчитывается",
+    PBProgress.staleDeviceFraction(100, 1.0,
+        { total = 1200, percent = 0.116, read = 139, at = 500, prev_total = 1000 }) == nil)
 check("pb: npageEstimate — npage масштабируется отношением мер длины",
     PBProgress.npageEstimate({ npage = 1000 }, base25) == 1200
         and PBProgress.npageEstimate(nil, base25) == nil
@@ -6160,10 +6327,364 @@ local function smoke_section_shelf()
     check("модули: main.lua каждого модуля разбирается", broken == nil,
         broken)
     check("модули: полка зарегистрирована последним пунктом",
-        app_settings.app.version == "1.4.1"
+        app_settings.app.version == "1.4.2"
             and app_settings.modules[#app_settings.modules].name == "shelf")
 end
 smoke_section_shelf()
+
+------------------------------------------------------------------------
+-- Кеш модулей: единое собственное расширение (жалоба 2026-12-31: кеш с
+-- именем, похожим на html, PocketBook принимает за книгу)
+------------------------------------------------------------------------
+
+local function smoke_section_cache_ext()
+local StorageCE = require("AuthorTodayStorage")
+local ATUtilsCE = require("ATUtils")
+local ext = ATUtilsCE.CACHE_EXT
+check("cache: расширение кеша задано и не похоже на html",
+    type(ext) == "string" and #ext >= 3 and ext:match("^%l[%l%d]+$") ~= nil
+        and not ext:lower():find("htm", 1, true),
+    tostring(ext))
+local ccp = ATUtilsCE.chapterCachePath("/cache/author_today", 42, 777)
+check("cache: путь главы кеша заканчивается новым расширением, без «html»",
+    ccp == "/cache/author_today/42/777." .. ext and not ccp:lower():find("html", 1, true),
+    ccp)
+check("cache: имя файла кеша снимает старые суффиксы",
+    ATUtilsCE.cacheFileName("123") == "123." .. ext
+        and ATUtilsCE.cacheFileName("123.html") == "123." .. ext
+        and ATUtilsCE.cacheFileName("123.html.cache") == "123." .. ext,
+    ATUtilsCE.cacheFileName("123.html.cache"))
+
+-- миграция старого кеша: {id}.html и {id}.html.cache → {id}.<ext>;
+-- при конфликте имён выигрывает уже существующий новый файл
+local cache_root_ce = StorageCE:getCacheDir()
+local work_ce = cache_root_ce .. "/ce_migrate"
+StorageCE:ensureDir(work_ce)
+StorageCE:writeFile(work_ce .. "/101.html", "chapter-101")
+StorageCE:writeFile(work_ce .. "/102.html.cache", "chapter-102")
+StorageCE:writeFile(work_ce .. "/103.rlcache", "chapter-103-new")
+StorageCE:writeFile(work_ce .. "/103.html", "chapter-103-old")
+StorageCE:writeFile(work_ce .. "/meta.json", "{}")
+StorageCE:writeFile(work_ce .. "/cover.img", "img")
+local renamed_ce = StorageCE:migrateChapterExtensions("ce_migrate")
+check("cache: миграция переименовала старые главы кеша",
+    renamed_ce == 3
+        and StorageCE:readFile(work_ce .. "/101." .. ext) == "chapter-101"
+        and StorageCE:readFile(work_ce .. "/102." .. ext) == "chapter-102"
+        and not StorageCE:fileExists(work_ce .. "/101.html")
+        and not StorageCE:fileExists(work_ce .. "/102.html.cache"),
+    "renamed=" .. tostring(renamed_ce))
+check("cache: при конфликте имён новый файл не затёрт, старый удалён",
+    StorageCE:readFile(work_ce .. "/103." .. ext) == "chapter-103-new"
+        and not StorageCE:fileExists(work_ce .. "/103.html"))
+check("cache: meta.json и cover.img не тронуты",
+    StorageCE:readFile(work_ce .. "/meta.json") == "{}"
+        and StorageCE:readFile(work_ce .. "/cover.img") == "img")
+check("cache: повторная миграция — нечего переименовывать",
+    StorageCE:migrateChapterExtensions("ce_migrate") == 0)
+-- обход всего кеша (книги, которые больше не синхронизируются)
+StorageCE:ensureDir(cache_root_ce .. "/ce_migrate2")
+StorageCE:writeFile(cache_root_ce .. "/ce_migrate2/201.html", "chapter-201")
+local all_ce = StorageCE:migrateAllCacheExtensions()
+check("cache: обход всего кеша переименовывает главы всех книг",
+    all_ce == 1
+        and StorageCE:readFile(cache_root_ce .. "/ce_migrate2/201." .. ext) == "chapter-201",
+    "all=" .. tostring(all_ce))
+StorageCE:removeWorkCache("ce_migrate")
+StorageCE:removeWorkCache("ce_migrate2")
+
+-- страж по исходникам: в коде lua/ (вне комментариев) нет строковых
+-- литералов с кешевыми именами, похожими на html
+local offenders = {}
+local function scan_dir(dir)
+    for _, name in ipairs(StorageCE:listDir(dir) or {}) do
+        local full = dir .. "/" .. name
+        if StorageCE:isDir(full) then
+            scan_dir(full)
+        elseif name:match("%.lua$") then
+            local text = StorageCE:readFile(full) or ""
+            -- грубая очистка комментариев: блоки --[[ ]] и строки «--»
+            text = text:gsub("%-%-%[%[.-]%]", " ")
+            text = text:gsub("%-%-.-\n", "\n")
+            for literal in text:gmatch('"[^"\n]*"') do
+                -- «%.html» — Lua-шаблон (поиск/очистка старых имён), не имя
+                -- файла: литералы с экранированиями не считаются
+                local is_pattern = literal:find("%%", 1, true) ~= nil
+                if not is_pattern
+                    -- имя файла с непустым основанием («page.html»), конкатенация
+                    -- с ".html" в конце имени или старое «.html.cache»; просто
+                    -- расширение ".html" (список книжных форматов) — не имя
+                    and (literal:find("html.cache", 1, true)
+                        or literal:match('^"[^"/]+%.html"$')
+                        or literal:match('^"[^"/]+%.html%."$')
+                        or literal:find('".html"..', 1, true)) then
+                    offenders[#offenders + 1] = full .. ": " .. literal
+                end
+            end
+        end
+    end
+end
+scan_dir(root .. "/lua")
+check("cache: в коде lua/ нет кешевых имён, похожих на html",
+    #offenders == 0, table.concat(offenders, "\n"))
+end
+smoke_section_cache_ext()
+
+------------------------------------------------------------------------
+-- «Скачанные книги» Author.Today: строка статуса ЕДИНООБРАЗНА у каждой
+-- книги (жалоба 2026-12-31: где-то «читаю», где-то «онгоинг», где-то
+-- «онгоинг | читаю | цена»)
+------------------------------------------------------------------------
+
+local function smoke_section_downloaded_status()
+local ATds = require("author_today")
+local plugin_ds = ATds:new()
+local old_lib = Storage:read("library_cache")
+local old_push = Storage:read("push_reading_status")
+local old_view = Storage:read("library_view")
+Storage:write("push_reading_status", false) -- синк статуса не нужен
+Storage:write("library_view", { view = "list" })
+-- манифесты разной полноты — как у реальной установки
+local works_ds = {
+    -- полная запись (новые версии)
+    { id = 901, title = "Полная", author = "А", path = TMP .. "/901.fb2",
+        in_library_state = "Reading", is_finished = false, is_paid = true,
+        price = 149, chapter_count = 12, last_sync = os.time() },
+    -- старый манифест без завершённости/цены/статуса покупки — факты есть
+    -- только в кеше библиотеки
+    { id = 902, title = "Старый с кешем", author = "Б", path = TMP .. "/902.fb2",
+        in_library_state = "Reading", chapters = { { id = 1 }, { id = 2 } },
+        last_sync = os.time() },
+    -- старый манифест, книги нет и в кеше библиотеки: факты неизвестны
+    { id = 903, title = "Старый без кеша", author = "В", path = TMP .. "/903.fb2",
+        last_sync = os.time() },
+    -- бесплатная книга
+    { id = 904, title = "Бесплатная", author = "Г", path = TMP .. "/904.fb2",
+        in_library_state = "Finished", is_finished = true, is_paid = false,
+        chapter_count = 3, last_sync = os.time() },
+    -- купленная платная
+    { id = 905, title = "Купленная", author = "Д", path = TMP .. "/905.fb2",
+        in_library_state = "Reading", is_finished = true, is_paid = false,
+        price = 249, is_purchased = true, chapter_count = 5, last_sync = os.time() },
+}
+for _, w in ipairs(works_ds) do Storage:saveWork(w, true) end
+Storage:write("library_cache", { works = {
+    { id = 902, title = "Старый с кешем", inLibraryState = "Reading",
+        isFinished = false, isPurchased = true },
+}, cached_at = os.time() })
+local by_title_ds = {}
+for _, it in ipairs(plugin_ds:buildDownloadedItems()) do
+    if it.card then by_title_ds[tostring(it.text)] = it.card end
+end
+local function segments(text)
+    local n = 0
+    for _ in tostring(text):gmatch(" | ") do n = n + 1 end
+    return n
+end
+check("downloaded: полная запись — онгоинг | читаю | цена",
+    by_title_ds["Полная"] and by_title_ds["Полная"].badges == "онгоинг | читаю | цена: 149 руб.",
+    tostring(by_title_ds["Полная"] and by_title_ds["Полная"].badges))
+check("downloaded: старый манифест дополняется кешем библиотеки (онгоинг | читаю | куплено)",
+    by_title_ds["Старый с кешем"]
+        and by_title_ds["Старый с кешем"].badges == "онгоинг | читаю | куплено",
+    tostring(by_title_ds["Старый с кешем"] and by_title_ds["Старый с кешем"].badges))
+check("downloaded: неизвестные факты — «—», а не пропуск сегмента",
+    by_title_ds["Старый без кеша"]
+        and by_title_ds["Старый без кеша"].badges == "— | — | —",
+    tostring(by_title_ds["Старый без кеша"] and by_title_ds["Старый без кеша"].badges))
+check("downloaded: бесплатная — завершена | прочитано | бесплатно",
+    by_title_ds["Бесплатная"]
+        and by_title_ds["Бесплатная"].badges == "завершена | прочитано | бесплатно",
+    tostring(by_title_ds["Бесплатная"] and by_title_ds["Бесплатная"].badges))
+check("downloaded: купленная — завершена | читаю | куплено",
+    by_title_ds["Купленная"]
+        and by_title_ds["Купленная"].badges == "завершена | читаю | куплено",
+    tostring(by_title_ds["Купленная"] and by_title_ds["Купленная"].badges))
+local uniform = true
+local nonuniform
+for _, w in ipairs(works_ds) do
+    local card = by_title_ds[w.title]
+    if not card or segments(card.badges) ~= 2 then
+        uniform = false
+        nonuniform = w.title .. "=" .. tostring(card and card.badges)
+    end
+end
+check("downloaded: у КАЖДОЙ книги строка статуса из трёх сегментов",
+    uniform, nonuniform)
+check("downloaded: «глав: N» есть и у серверных книг (chapter_count)",
+    by_title_ds["Полная"] and by_title_ds["Полная"].lines
+        and by_title_ds["Полная"].lines[1] == "глав: 12"
+        and by_title_ds["Купленная"].lines[1] == "глав: 5",
+    tostring(by_title_ds["Полная"] and by_title_ds["Полная"].lines
+        and by_title_ds["Полная"].lines[1]))
+
+-- неизменённая книга: манифест после синка получает снимок details
+-- (раньше поля оставались пустыми навсегда)
+local details_ds = { id = 902, title = "Старый с кешем", isFinished = false,
+    price = 149, isPurchased = false, freeChapterCount = 3,
+    coverUrl = "https://cm.author.today/x.jpg", workForm = "Novel",
+    tags = { "фэнтези" }, lastModificationTime = "2026-12-01T00:00:00Z",
+    chapters = { { id = 1 }, { id = 2 } } }
+local prev_ds = Storage:getWork("902")
+plugin_ds:finishWorkUnchanged("902", details_ds,
+    { id = 902, title = "Старый с кешем", inLibraryState = "Reading" },
+    prev_ds, nil, true)
+local after_ds = Storage:getWork("902")
+check("downloaded: finishWorkUnchanged дополняет манифест снимком details",
+    after_ds.is_finished == false and after_ds.is_paid == true
+        and after_ds.price == 149 and after_ds.is_purchased == false
+        and after_ds.free_chapter_count == 3 and after_ds.cover_url == "https://cm.author.today/x.jpg"
+        and after_ds.tags[1] == "фэнтези" and #after_ds.chapters == 2,
+    tostring(after_ds.is_finished) .. "/" .. tostring(after_ds.price) .. "/" .. tostring(after_ds.is_paid))
+for _, w in ipairs(works_ds) do Storage:removeWork(w.id) end
+Storage:write("library_cache", old_lib)
+Storage:write("push_reading_status", old_push)
+Storage:write("library_view", old_view)
+end
+smoke_section_downloaded_status()
+
+------------------------------------------------------------------------
+-- Общая полка: авторегистрация книг, уже имеющихся у модулей (жалоба
+-- 2026-12-31: «общее окно скачанных книг должно автоматически
+-- регистрировать имеющиеся файлы книг у модулей»)
+------------------------------------------------------------------------
+
+local function smoke_section_shelf_discover()
+local StorageCE = require("AuthorTodayStorage")
+
+local BookshelfD = require("bookshelf")
+local DataStorageD = require("datastorage")
+local shared = BookshelfD.shared()
+local saved_list = shared:readSetting("downloads")
+shared:saveSetting("downloads", {})
+shared:flush()
+
+-- scan_folder: книги по расширению, «Автор - Название», скрытые пропущены,
+-- рекурсия, источник по подпапке
+local rootD = DataStorageD.getDataDir() .. "/discover_test"
+StorageCE:ensureDir(rootD .. "/Каталог Флибуста")
+StorageCE:writeFile(rootD .. "/Иванов - Сборник стихов.epub", "epub")
+StorageCE:writeFile(rootD .. "/book.fb2", "fb2")
+StorageCE:writeFile(rootD .. "/cover.jpg", "jpg")
+StorageCE:writeFile(rootD .. "/.hidden.pdf", "pdf")
+StorageCE:writeFile(rootD .. "/Каталог Флибуста/Толстой - Война и мир.pdf", "pdf")
+local foundD = BookshelfD.scan_folder(rootD, { recursive = true,
+    source = function(rel) return rel:match("^([^/]+)") or "OPDS" end })
+local by_pathD = {}
+for _, b in ipairs(foundD) do by_pathD[b.path] = b end
+check("discover: книги найдены по расширению, картинки и скрытые файлы пропущены",
+    by_pathD[rootD .. "/Иванов - Сборник стихов.epub"] ~= nil
+        and by_pathD[rootD .. "/book.fb2"] ~= nil
+        and by_pathD[rootD .. "/Каталог Флибуста/Толстой - Война и мир.pdf"] ~= nil
+        and by_pathD[rootD .. "/cover.jpg"] == nil
+        and by_pathD[rootD .. "/.hidden.pdf"] == nil
+        and #foundD == 3,
+    "n=" .. tostring(#foundD))
+local ivanov = by_pathD[rootD .. "/Иванов - Сборник стихов.epub"]
+check("discover: «Автор - Название» разобранось на автора и название",
+    ivanov and ivanov.author == "Иванов" and ivanov.title == "Сборник стихов"
+        and ivanov.ext == "epub" and ivanov.source == "OPDS"
+        and type(ivanov.time) == "number",
+    ivanov and (tostring(ivanov.author) .. "/" .. tostring(ivanov.title) .. "/" .. tostring(ivanov.time)))
+check("discover: источник — имя подпапки каталога",
+    by_pathD[rootD .. "/Каталог Флибуста/Толстой - Война и мир.pdf"].source == "Каталог Флибуста")
+check("discover: без рекурсии подпапки не обходятся",
+    #BookshelfD.scan_folder(rootD) == 2)
+-- тире внутри названия — не разделитель автора; «Лев Толстой - …» — автор
+local namesD = StorageCE:getCacheDir() .. "/discover_names"
+StorageCE:ensureDir(namesD)
+StorageCE:writeFile(namesD .. "/Маги - это наш профиль!.fb2", "fb2")
+StorageCE:writeFile(namesD .. "/Лев Толстой - Война и мир.epub", "epub")
+StorageCE:writeFile(namesD .. "/война и мир - роман.epub", "epub")
+local by_nameD = {}
+for _, b in ipairs(BookshelfD.scan_folder(namesD)) do
+    by_nameD[b.path:match("([^/]+)$")] = b
+end
+check("discover: тире внутри названия («Маги - это наш профиль!») не разбивает на автора",
+    by_nameD["Маги - это наш профиль!.fb2"] ~= nil
+        and by_nameD["Маги - это наш профиль!.fb2"].author == nil
+        and by_nameD["Маги - это наш профиль!.fb2"].title == "Маги - это наш профиль!"
+        and by_nameD["война и мир - роман.epub"].author == nil,
+    tostring(by_nameD["Маги - это наш профиль!.fb2"] and by_nameD["Маги - это наш профиль!.fb2"].author))
+check("discover: «Лев Толстой - Война и мир» — автор из двух слов",
+    by_nameD["Лев Толстой - Война и мир.epub"].author == "Лев Толстой"
+        and by_nameD["Лев Толстой - Война и мир.epub"].title == "Война и мир",
+    tostring(by_nameD["Лев Толстой - Война и мир.epub"].author))
+StorageCE:removeDir(namesD)
+check("discover: несуществующая папка — пусто, без ошибок",
+    #BookshelfD.scan_folder("/nonexistent/dir/for/discover") == 0)
+
+-- discover_all: провайдер перечисляет книги — на полке появляются только
+-- новые; существующие записи (с адресом обновления) не трогаются
+-- файл без собственной пометки источника (обход без source) — получит
+-- пометку провайдера
+StorageCE:writeFile(rootD .. "/plain.txt", "txt")
+foundD[#foundD + 1] = { path = rootD .. "/plain.txt", title = "Заметки" }
+BookshelfD.record{ path = rootD .. "/book.fb2", title = "Старая запись с адресом",
+    ext = "fb2", source = "OPDS", kind = "opds", url = "https://x/y.fb2", time = 123 }
+BookshelfD.set_provider("discover_test", {
+    source = "Тестовый модуль",
+    discover = function() return foundD end,
+})
+BookshelfD.set_provider("discover_broken", {
+    discover = function() error("модуль сломался") end,
+})
+local addedD = BookshelfD.discover_all()
+local listD = BookshelfD.shared_list()
+local n_test = 0
+for _, b in ipairs(listD) do if b.kind == "discover_test" then n_test = n_test + 1 end end
+check("discover: книги модуля зарегистрированы на полке (кроме уже известных)",
+    addedD == 3 and n_test == 3, "added=" .. tostring(addedD) .. " n=" .. tostring(n_test))
+local existingD = BookshelfD.find_by_path(listD, rootD .. "/book.fb2")
+check("discover: существующая запись не перезаписана (адрес обновления сохранён)",
+    existingD and existingD.title == "Старая запись с адресом"
+        and existingD.url == "https://x/y.fb2" and existingD.kind == "opds",
+    existingD and tostring(existingD.title))
+local ivanov_shelf = BookshelfD.find_by_path(listD, rootD .. "/Иванов - Сборник стихов.epub")
+local tolstoy_shelf = BookshelfD.find_by_path(listD, rootD .. "/Каталог Флибуста/Толстой - Война и мир.pdf")
+local plain_shelf = BookshelfD.find_by_path(listD, rootD .. "/plain.txt")
+check("discover: новая запись — владелец модуль, источник свой (каталог) или модуля по умолчанию",
+    ivanov_shelf and ivanov_shelf.source == "OPDS"
+        and ivanov_shelf.kind == "discover_test" and ivanov_shelf.author == "Иванов"
+        and tolstoy_shelf and tolstoy_shelf.source == "Каталог Флибуста"
+        and plain_shelf and plain_shelf.source == "Тестовый модуль"
+        and plain_shelf.kind == "discover_test",
+    tostring(ivanov_shelf and ivanov_shelf.source) .. "/" .. tostring(plain_shelf and plain_shelf.source))
+check("discover: повторный вызов ничего не добавляет",
+    BookshelfD.discover_all() == 0 and #BookshelfD.shared_list() == #listD)
+-- файл, которого нет на диске, не регистрируется
+BookshelfD.set_provider("discover_ghost", {
+    discover = function()
+        return { { path = "/nonexistent/ghost.epub", title = "Призрак" } }
+    end,
+})
+check("discover: отсутствующий на диске файл не регистрируется",
+    BookshelfD.discover_all() == 0
+        and BookshelfD.find_by_path(BookshelfD.shared_list(), "/nonexistent/ghost.epub") == nil)
+
+-- провайдер реального модуля Author.Today: манифест → полка
+local atD = Storage:getWorkCacheDir("discover_at")
+StorageCE:ensureDir(atD)
+StorageCE:writeFile(atD .. "/Онгоинг.fb2", "fb2")
+Storage:saveWork({ id = "discover_at", title = "Онгоинг", author = "Автор Теста",
+    path = atD .. "/Онгоинг.fb2" }, true)
+local beforeD = #BookshelfD.shared_list()
+BookshelfD.discover_all()
+local recD = BookshelfD.find_by_path(BookshelfD.shared_list(), atD .. "/Онгоинг.fb2")
+check("discover: Author.Today — книга из манифеста попадает на полку с названием и автором",
+    recD ~= nil and recD.kind == "author_today" and recD.source == "Author.Today"
+        and recD.title == "Онгоинг" and recD.author == "Автор Теста"
+        and #BookshelfD.shared_list() == beforeD + 1,
+    recD and (tostring(recD.kind) .. "/" .. tostring(recD.source) .. "/" .. tostring(recD.title)))
+
+-- уборка
+Storage:removeWork("discover_at")
+StorageCE:removeWorkCache("discover_at")
+StorageCE:removeDir(rootD)
+shared:saveSetting("downloads", saved_list or {})
+shared:flush()
+end
+smoke_section_shelf_discover()
 
 ------------------------------------------------------------------------
 

@@ -105,6 +105,12 @@ local function default_download_folder()
     return DataStorage.getDataDir() .. "/yandex_books"
 end
 
+-- Каталог скачивания (настройка или умолчание) — для авторегистрации уже
+-- скачанных файлов на общей полке (Bookshelf.discover_all)
+function M.download_folder(s)
+    return s:readSetting("download_folder") or default_download_folder()
+end
+
 local function ensure_dir(path)
     local ok, lfs = pcall(require, "libs/libkoreader-lfs")
     if ok and lfs and lfs.mkdir then
@@ -204,7 +210,7 @@ function M.download_book_online(s, uuid)
         return
     end
 
-    local folder = s:readSetting("download_folder") or default_download_folder()
+    local folder = M.download_folder(s)
     ensure_dir(folder)
     local tmp_path = folder .. "/.yandex_" .. uuid .. ".epub.part"
 
@@ -1455,7 +1461,7 @@ function M.show(o)
         end,
     }
 
-    local folder = s:readSetting("download_folder") or default_download_folder()
+    local folder = M.download_folder(s)
     items[#items + 1] = {
         text = "Папка загрузок: " .. folder,
         callback = function()

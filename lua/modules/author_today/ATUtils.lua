@@ -1007,11 +1007,28 @@ function ATUtils.pluralRu(n, one, few, many)
     return many
 end
 
--- Полный путь к главе кеша: {folder}/{workId}/{chapterId}.html.cache
--- Расширение именно .html.cache (а не .html): системные сканеры книг
--- (PocketBook) считали служебные html-файлы кеша «новыми книгами».
+-- ЕДИНОЕ расширение файлов кеша Rus.Library (требование пользователя,
+-- 2026-12-31): ни один кеш никакого модуля не должен носить расширение,
+-- похожее на html (ни «.html», ни «.html.cache») — сканер книг PocketBook
+-- принимает такие файлы за новые книги. Собственное расширение сканеру
+-- незнакомо, поэтому он их не замечает. Содержимое кеша от расширения не
+-- зависит: это те же байты HTML-глав / страниц отладки.
+ATUtils.CACHE_EXT = "rlcache"
+
+-- Имя файла кеша: «<основание>.<расширение кеша>». Основание очищается от
+-- прежних «книжных» суффиксов (html, html.cache), чтобы миграция старого
+-- кеша сводилась к одному вызову.
+function ATUtils.cacheFileName(base)
+    base = tostring(base or "")
+    base = base:gsub("%.html%.cache$", ""):gsub("%.html$", "")
+    if base == "" then base = "cache" end
+    return base .. "." .. ATUtils.CACHE_EXT
+end
+
+-- Полный путь к главе кеша: {folder}/{workId}/{chapterId}.{CACHE_EXT}
 function ATUtils.chapterCachePath(folder, work_id, chapter_id)
-    return string.format("%s/%s/%s.html.cache", folder, tostring(work_id), tostring(chapter_id))
+    return string.format("%s/%s/%s", folder, tostring(work_id),
+        ATUtils.cacheFileName(tostring(chapter_id)))
 end
 
 --[[

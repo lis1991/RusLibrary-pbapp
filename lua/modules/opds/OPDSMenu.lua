@@ -48,6 +48,12 @@ local function default_download_folder()
     return DataStorage.getDataDir() .. "/opds"
 end
 
+-- Каталог скачивания (настройка или умолчание) — для авторегистрации уже
+-- скачанных файлов на общей полке (Bookshelf.discover_all)
+function M.download_folder(s)
+    return s:readSetting("download_folder") or default_download_folder()
+end
+
 -- Список каталогов: { {name=, url=, user=, password=}, ... }
 local function get_catalogs(s)
     local list = s:readSetting("catalogs")
@@ -370,7 +376,7 @@ local function download_acquisition(s, client, catalog, entry, acq)
         show_info("Сервер вернул пустой файл.", 12)
         return
     end
-    local folder = (s:readSetting("download_folder") or default_download_folder())
+    local folder = M.download_folder(s)
         .. "/opds/" .. safe_name(catalog and catalog.name or "opds")
     ensure_dir(folder)
     local path = folder .. "/" .. safe_name(entry.title) .. "."

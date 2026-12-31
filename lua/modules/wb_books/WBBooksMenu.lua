@@ -101,6 +101,12 @@ local function default_download_folder()
     return DataStorage.getDataDir() .. "/wb_books"
 end
 
+-- Каталог скачивания (настройка или умолчание) — для авторегистрации уже
+-- скачанных файлов на общей полке (Bookshelf.discover_all)
+function M.download_folder(s)
+    return s:readSetting("download_folder") or default_download_folder()
+end
+
 local function ensure_dir(path)
     local ok, lfs = pcall(require, "libs/libkoreader-lfs")
     if ok and lfs and lfs.mkdir then
@@ -132,7 +138,7 @@ local function resolve_content_path(client, book_id)
 end
 
 function M.download_book_online(s, client, content_path, author)
-    local folder = s:readSetting("download_folder") or default_download_folder()
+    local folder = M.download_folder(s)
     ensure_dir(folder)
     local bid = WBBooksContent.book_id_from_path(content_path) or "book"
     local tmp_path = folder .. "/.wb_" .. bid .. ".epub.part"

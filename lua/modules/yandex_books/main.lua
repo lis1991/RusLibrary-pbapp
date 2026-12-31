@@ -13,9 +13,29 @@ data_dir/yandex_books_cookies.txt (см. YandexBooksMenu.lua).
 
 init не нужен: сеть и настройки читаются при открытии модуля.
 ]]
+local Bookshelf = require("bookshelf")
+local LuaSettings = require("luasettings")
+local DataStorage = require("datastorage")
+
+local function settings()
+    return LuaSettings:open(DataStorage.getSettingsDir() .. "/yandex_books.lua")
+end
+
 local M = {
     name = "yandex_books",
     title = "Яндекс Книги",
+
+    init = function()
+        -- книги, скачанные до появления общей полки «Скачанные книги»
+        -- (или без записи в ней), полка находит в папке скачивания модуля
+        -- и регистрирует сама — при каждом своём открытии
+        Bookshelf.set_provider("yandex_books", {
+            source = "Яндекс Книги",
+            discover = function()
+                return Bookshelf.scan_folder(require("YandexBooksMenu").download_folder(settings()))
+            end,
+        })
+    end,
 
     show = function()
         return require("YandexBooksMenu").show{}

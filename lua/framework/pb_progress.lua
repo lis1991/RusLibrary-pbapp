@@ -47,57 +47,42 @@ local FINISHED_FRACTION = 0.98 -- «дочитана» для completed/полк
 local DEFAULT_NPAGE = 1000     -- npage для INSERT: строку ещё никто не писал
 
 --[[
-Устаревшая ли доля устройства после довоза глав (требование пользователя)?
-Манифест хранит progress_base { total, percent, read, at } — позицию,
-пересчитанную В МОМЕНТ ПОЛУЧЕНИЯ глав («100% старого файла + 20% нового
-объёма → ~83%»). Если в базе устройства доля БОЛЬШЕ пересчитанной и её
-запись СТАРШЕ базы (читали до пересчёта, файл потом вырос) — устройство
-держит долю старого файла; читалка после переразбивки открывает по ней
-конец нового файла («прыжок в новые главы»).
+Устаревшая ли доля устройства после довоза глав (SYNC_SPEC.md, §8).
+Манифест хранит progress_base { total, percent, read, at, prev_total?,
+prev_percent?, built_at? } — позицию, пересчитанную В МОМЕНТ ПОЛУЧЕНИЯ глав
+(«100% старого файла + 20% нового объёма → ~83%»). Доля в books_settings
+относится к СТАРОМУ файлу, если запись писана ДО сборки нового.
 
 Условия (все обязательны):
-  - база валидна (total > 0, percent — число);
+  - база несёт неотработанный пересчёт: prev_total в (0, total) и built_at —
+    момент сборки файла (ставит rescaleProgressAfterBuild вместе с
+    prev_total); базы старого формата без built_at НЕ пересчитываются —
+    по ним нельзя отличить «пересчёт уже выполнен» от «ждёт выполнения»;
   - в базе устройства была реальная позиция (fraction > 0);
-  - запись базы устройства СТАРШЕ момента пересчёта (db_time < base.at):
-    чтение ПОСЛЕ синхронизации даёт db_time > base.at и не трогается;
-  - с prev_total (файл вырос): пересчитанная доля fraction * prev_total /
-    total меньше устройства на ≥ CHANGED_DELTA (иначе шум);
-  - без prev_total (старый контракт): доля базы больше пересчитанной на
-    ≥ CHANGED_DELTA, возвращаем base.percent.
+  - запись устройства СТАРШЕ сборки (db_time < built_at): чтение ПОСЛЕ
+    сборки — это уже позиция нового файла, её не трогаем;
+  - пересчитанная доля fraction * prev_total / total меньше исходной на
+    ≥ CHANGED_DELTA (иначе шум).
+Пересчёт выполняется ОДИН раз на сборку: после него (или когда записи
+нет / она свежее сборки) syncBook снимает prev_total/built_at с манифеста.
 Возвращает исправленную долю (0..1) или nil.
 ]]
 function PB.staleDeviceFraction(db_time, db_fraction, base)
     if type(base) ~= "table" then return nil end
     local total = tonumber(base.total)
-    local base_percent = tonumber(base.percent)
-    local base_at = tonumber(base.at)
+    local prev_total = tonumber(base.prev_total)
+    local built_at = tonumber(base.built_at)
     if not total or total <= 0 then return nil end
-    if not base_percent or not base_at then return nil end
+    if not prev_total or prev_total <= 0 or prev_total >= total then return nil end
+    if not built_at then return nil end
     local fraction = tonumber(db_fraction)
     local time = tonumber(db_time)
     if not fraction or fraction <= 0 or not time then return nil end
-    -- ПЕРЕСЧЁТ ПОСЛЕ ДОВОЗА ГЛАВ (base.prev_total пишет
-    -- rescaleProgressAfterBuild, файл ВЫРОС): доля устройства относится к
-    -- старому файлу целиком; честная позиция в новом = fraction *
-    -- prev_total / total (мера длины одна и та же). Запись должна быть
-    -- старше пересчёта (time < base.at): чтение ПОСЛЕ синхронизации
-    -- значит, что читалка уже открыла новый файл и её доля честная.
-    -- Раньше пересчёт фактически не работал: guard «time >= base.at»
-    -- отсекал любое чтение между синками, и старая доля 100% уезжала в
-    -- конец выросшего файла — курсор «прыгал» в новые главы (жалоба
-    -- 2026-12: после выхода двух глав курсор — «в середине 2-й новой»).
-    local prev_total = tonumber(base.prev_total)
-    if prev_total and prev_total > 0 and prev_total < total then
-        if time >= base_at then return nil end -- новый файл уже читан
-        local rescaled = math.min(fraction * prev_total / total, 1)
-        -- файл вырос на пару абзацев — не трогаем базу ради шума
-        if fraction - rescaled <= CHANGED_DELTA then return nil end
-        return rescaled
-    end
-    if fraction <= base_percent + CHANGED_DELTA then return nil end
-    if time >= base_at then return nil end
-    if base_percent < 0 or base_percent > 1 then return nil end
-    return base_percent
+    if time >= built_at then return nil end -- новый файл уже читан
+    local rescaled = math.min(fraction * prev_total / total, 1)
+    -- файл вырос на пару абзацев — не трогаем базу ради шума
+    if fraction - rescaled <= CHANGED_DELTA then return nil end
+    return rescaled
 end
 
 --[[ Оценка пагинации нового файла: npage в books_settings принадлежит
@@ -269,10 +254,9 @@ function PB.ensureBook(conn, path, meta)
             sid, folder)
         local folder_id = rows and rows[1] and tonumber(rows[1][1])
         if not folder_id then
-            if not host.db_exec(conn,
-                "INSERT INTO folders (storageid, name) VALUES (?, ?)", sid, folder) then
-                error("INSERT folders failed")
-            end
+            local changes, err = host.db_exec(conn,
+                "INSERT INTO folders (storageid, name) VALUES (?, ?)", sid, folder)
+            if not changes then error("INSERT folders failed: " .. tostring(err)) end
             rows = host.db_query(conn, "SELECT last_insert_rowid()")
             folder_id = rows and rows[1] and tonumber(rows[1][1])
             if not folder_id then error("folders rowid?") end
@@ -294,27 +278,29 @@ function PB.ensureBook(conn, path, meta)
         created = true
         local title = meta.title or file
         local author = meta.author or ""
-        if not host.db_exec(conn,
+        -- текст ошибки SQLite — в журнал: «INSERT failed» без причины
+        -- (жалба 2026-12-29, книга 685263) по журналу не разобрать
+        local changes, err = host.db_exec(conn,
             "INSERT INTO books_impl (title, first_title_letter, author,"
             .. " firstauthor, first_author_letter, sort_title, size,"
             .. " creationtime, updated, hidden)"
             .. " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)",
             title, firstLetter(title), author, author, firstLetter(author),
-            title, meta.size or 0, meta.mtime or 0) then
-            error("INSERT books_impl failed")
-        end
+            title, meta.size or 0, meta.mtime or 0)
+        if not changes then error("INSERT books_impl failed: " .. tostring(err)) end
         rows = host.db_query(conn, "SELECT last_insert_rowid()")
         bookid = rows and rows[1] and tonumber(rows[1][1])
         if not bookid then error("books_impl rowid?") end
         local ext = file:match("%.(%w+)$")
-        if not host.db_exec(conn,
+        local changes, err = host.db_exec(conn,
             "INSERT INTO files (storageid, folder_id, book_id, filename,"
             .. " size, modification_time, fast_hash, ext)"
             .. " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             sid, folder_id, bookid, file, meta.size or 0, meta.mtime or 0,
-            fastHash(path, meta.mtime), ext and ext:lower() or "") then
+            fastHash(path, meta.mtime), ext and ext:lower() or "")
+        if not changes then
             bookid = nil
-            error("INSERT files failed")
+            error("INSERT files failed: " .. tostring(err))
         end
     end)
     if ok and bookid then
@@ -492,28 +478,30 @@ function PB.writeProgress(conn, path, fraction, opentime, npage_override)
     local completed = fraction >= FINISHED_FRACTION and 1 or 0
 
     if existing and existing[1] then
-        local changes
+        local changes, db_err
         if override then
-            changes = host.db_exec(conn,
+            changes, db_err = host.db_exec(conn,
                 "UPDATE books_settings SET cpage = ?, npage = ?,"
                 .. " completed = ?, opentime = ?"
                 .. " WHERE bookid = ? AND profileid = ?",
                 cpage, npage, completed, opentime, bookid, pid)
         else
-            changes = host.db_exec(conn,
+            changes, db_err = host.db_exec(conn,
                 "UPDATE books_settings SET cpage = ?, completed = ?, opentime = ?"
                 .. " WHERE bookid = ? AND profileid = ?",
                 cpage, completed, opentime, bookid, pid)
         end
-        if not changes then return nil, "UPDATE books_settings failed" end
+        if not changes then
+            return nil, "UPDATE books_settings failed: " .. tostring(db_err)
+        end
         return true
     end
 
-    local changes = host.db_exec(conn,
+    changes, db_err = host.db_exec(conn,
         "INSERT INTO books_settings (bookid, profileid, cpage, npage, completed, opentime)"
         .. " VALUES (?, ?, ?, ?, ?, ?)",
         bookid, pid, cpage, npage, completed, opentime)
-    if not changes then return nil, "INSERT books_settings failed" end
+    if not changes then return nil, "INSERT books_settings failed: " .. tostring(db_err) end
     return true
 end
 
@@ -656,25 +644,46 @@ function PB.syncBook(ctx)
     --    глав. Доля в базе устройства, записанная ДО пересчёта (100% старого
     --    файла), устарела — исправляем её до пересчитанной, иначе на сервер
     --    уйдут вечные 100% (см. PB.staleDeviceFraction).
+    --
+    --    Регрессия «затухающая доля» (жалоба 2026-12-29, книга 671897):
+    --    пересчёт выполнялся на КАЖДОМ синке — доля устройства умножалась на
+    --    prev_total/total раз за разом (1,000 → 0,116 → 0,097 → 0,081 →
+    --    0,068) и каждый раз уезжала на сервер, хотя книгу не открывали.
+    --    Две причины, обе закрыты здесь:
+    --    а) запись писалась с opentime = «сейчас» — блок 1 принимал её за
+    --       свежее чтение и отправлял на сервер поверх более поздней
+    --       серверной позиции. Теперь opentime записи сохраняется: пересчёт
+    --       выражает ТУ ЖЕ позицию в новом файле, а не новое чтение;
+    --    б) база пересчёта не израсходовалась (prev_total оставался в
+    --       манифесте, а момент «at» сдвигался на каждом синке вперёд), и
+    --       запись снова оказывалась «старше пересчёта». Теперь база
+    --       израсходывается первым же синком после сборки: prev_total и
+    --       built_at снимаются с манифеста (остаются только при неудачной
+    --       записи — повтор на следующем синке).
     -- ------------------------------------------------------------------
     local corrected = nil
-    if db then
-        corrected = PB.staleDeviceFraction(db.time, db.fraction,
-            manifest and manifest.progress_base or nil)
+    local base_used = false -- база пересчёта израсходована (снять prev_total/built_at)
+    local base = manifest and manifest.progress_base or nil
+    if type(base) == "table" and base.prev_total ~= nil then
+        corrected = db and PB.staleDeviceFraction(db.time, db.fraction, base) or nil
         if corrected ~= nil then
             -- npage масштабируем пропорционально росту файла: у читалок с
             -- абсолютной страницей несоответствие cpage/npage = смещение
-            local npage_est = PB.npageEstimate(db,
-                manifest and manifest.progress_base or nil)
-            local ok, err = PB.writeProgress(conn, path, corrected, os.time(),
+            local npage_est = PB.npageEstimate(db, base)
+            local ok, err = PB.writeProgress(conn, path, corrected, db.time,
                 npage_est)
             if ok then
                 db = PB.readProgress(conn, path) or db
                 result.rescaled = corrected
+                base_used = true
             else
                 host.log("pb_progress: не удалось записать пересчитанную долю:",
                     tostring(err), path)
             end
+        else
+            -- пересчитывать нечего: записи нет, она свежее сборки (читалка
+            -- уже писала по новому файлу) или сдвиг в пределах шума
+            base_used = true
         end
     end
 
@@ -834,17 +843,28 @@ function PB.syncBook(ctx)
     end
     -- база расчёта позиции в манифесте: держим её равной фактической позиции
     -- устройства после этого прогона (отправили/усыновили/исправили) —
-    -- следующий пересчёт после довоза глав масштабирует от свежей точки
-    if manifest and type(manifest.progress_base) == "table"
-        and (result.pushed or result.adopted or corrected ~= nil) then
-        local total = tonumber(manifest.progress_base.total)
-        local final_fraction = result.adopted and server_fraction
-            or (db and db.fraction) or nil
-        if total and total > 0 and final_fraction and final_fraction > 0 then
-            if final_fraction > 1 then final_fraction = 1 end
-            manifest.progress_base.percent = final_fraction
-            manifest.progress_base.read = final_fraction * total
-            manifest.progress_base.at = os.time()
+    -- следующий пересчёт после довоза глав масштабирует от свежей точки.
+    -- Израсходованная база пересчёта (блок 0) снимается с манифеста здесь же
+    -- — одна запись манифеста на прогон.
+    if manifest and type(manifest.progress_base) == "table" then
+        if base_used then
+            manifest.progress_base.prev_total = nil
+            manifest.progress_base.prev_percent = nil
+            manifest.progress_base.built_at = nil
+        end
+        local settled = result.pushed or result.adopted or corrected ~= nil
+        if settled then
+            local total = tonumber(manifest.progress_base.total)
+            local final_fraction = result.adopted and server_fraction
+                or (db and db.fraction) or nil
+            if total and total > 0 and final_fraction and final_fraction > 0 then
+                if final_fraction > 1 then final_fraction = 1 end
+                manifest.progress_base.percent = final_fraction
+                manifest.progress_base.read = final_fraction * total
+                manifest.progress_base.at = os.time()
+            end
+        end
+        if settled or base_used then
             if type(storage.saveWork) == "function" then
                 storage:saveWork(manifest, true)
             end

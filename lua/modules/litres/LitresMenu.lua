@@ -60,6 +60,12 @@ local function default_download_folder()
     return DataStorage.getDataDir() .. "/litres"
 end
 
+-- Каталог скачивания (настройка или умолчание) — для авторегистрации уже
+-- скачанных файлов на общей полке (Bookshelf.discover_all)
+function M.download_folder(s)
+    return s:readSetting("download_folder") or default_download_folder()
+end
+
 local function open_client(s)
     -- куки — из шифрованного хранилища (SID вытащится из них); нет —
     -- настройка sid или старый cookies-файл
@@ -441,8 +447,7 @@ local function download_file_flow(s, client, art_id, art_title, authors)
                         .. tostring(dl.error or "пустой ответ"), 12)
                     return
                 end
-                local folder = s:readSetting("download_folder")
-                    or default_download_folder()
+                local folder = M.download_folder(s)
                 ensure_dir(folder)
                 local safe = tostring(art_title or f.filename or art_id)
                     :gsub('[%c/\\:*?"<>|]', "_")

@@ -33,8 +33,16 @@ local M = {
         Bookshelf.migrate("opds", settings())
         -- обновление книг этой полки с OPDS-серверов — за этим модулем
         Bookshelf.set_provider("opds", {
+            source = "OPDS",
             update = function(book)
                 return OPDSMenu.update_book(settings(), book)
+            end,
+            -- книги, скачанные до появления общей полки (или без записи в
+            -- ней): файлы разложены по каталогам {download_folder}/opds/<каталог>/…
+            discover = function()
+                local root = OPDSMenu.download_folder(settings()) .. "/opds"
+                return Bookshelf.scan_folder(root, { recursive = true,
+                    source = function(rel) return rel:match("^([^/]+)") or "OPDS" end })
             end,
         })
     end,
