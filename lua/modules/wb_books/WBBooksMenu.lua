@@ -199,6 +199,19 @@ function M.download_book_online(s, client, content_path, author)
     })
 end
 
+-- Авторы карточки одной строкой (для записи в общей полке и book_row).
+-- Объявлена ДО card_download: при объявлении ниже вызов из card_download
+-- попадал на глобальную authors_line (nil) — скачивание из карточки падало.
+local function authors_line(book)
+    local authors = {}
+    for _, a in ipairs(type(book.authors) == "table" and book.authors or {}) do
+        if type(a) == "table" and a.name then
+            authors[#authors + 1] = a.name
+        end
+    end
+    return #authors > 0 and table.concat(authors, ", ") or nil
+end
+
 -- Скачивание из карточки: content_path из уже имеющегося объекта книги,
 -- иначе добираем короткую карточку; фрагмент — по sample-пути.
 local function card_download(s, client, book, want_sample)
@@ -226,6 +239,7 @@ local function card_download(s, client, book, want_sample)
     end
     M.download_book_online(s, client, content_path, authors_line(book))
 end
+M._card_download = card_download -- тест-хук: скачивание из карточки
 
 -- «Скачать по ссылке…»: адрес страницы книги (/ebook/{id}/…, /book/{id})
 -- или сам id → короткая карточка → путь публикации → скачивание.
@@ -301,17 +315,6 @@ local function show_items(title, items, opts)
     table.insert(container, list)
     UIM:show(container)
     return container
-end
-
--- Авторы карточки одной строкой (для записи в общей полке и book_row).
-local function authors_line(book)
-    local authors = {}
-    for _, a in ipairs(type(book.authors) == "table" and book.authors or {}) do
-        if type(a) == "table" and a.name then
-            authors[#authors + 1] = a.name
-        end
-    end
-    return #authors > 0 and table.concat(authors, ", ") or nil
 end
 
 -- Строка книги → поля простого вида (автор/бейджи, без обложки).

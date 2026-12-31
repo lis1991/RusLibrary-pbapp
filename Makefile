@@ -61,7 +61,15 @@ WEBP_C        := $(wildcard $(WEBP_DIR)/src/dec/*.c) $(WEBP_DSP) $(WEBP_UTL)
 
 CURL_DIR  ?= /usr/local/pocketbook-curl
 
-CFLAGS    := -O2 -Wall -std=gnu99 \
+# SQLite: база прошивки содержит FTS5-таблицу search (CREATE VIRTUAL TABLE
+# … USING fts5), а триггеры trigger_on_insert/delete_books_impl пишут в неё
+# при каждой вставке/удалении книги. Без FTS5 в нашей сборке INSERT в books_impl
+# падает «no such module: fts5» — прописка книги (pb_progress.ensureBook) и
+# чистка (forgetBook) на устройстве не работали никогда (журнал 29.12,
+# «INSERT books_impl failed», книга 685263). Проверяется tests/pbdb_real_test.lua.
+SQLITE_DEFS := -DSQLITE_ENABLE_FTS5
+
+CFLAGS    := -O2 -Wall -std=gnu99 $(SQLITE_DEFS) \
              -DAT_DEFAULT_DATA_DIR=\"$(DATA_DIR)\" \
              -DAT_APP_DIR=\"/mnt/ext1/$(APP_DIR)\" \
              -I$(LUAJIT_INC) -I$(SQLITE_DIR) \
@@ -73,7 +81,7 @@ LDFLAGS   := -o $(APP_NAME) \
 
 # ------------------------------------------------------------------
 
-.PHONY: pb package desktop-check luajit sqlite webp clean
+.PHONY: pb package desktop-check pbdb-host-test luajit sqlite webp clean
 
 pb: | $(APP_NAME)
 	@test -n "$(PBSDK)" || { echo "ОШИБКА: укажите PBSDK=<путь к SDK-B288> (или используйте docker-образ из форка pocketbook-coolreader)"; exit 1; }
@@ -174,6 +182,19 @@ desktop-check:
 	host/main.c host/http.c host/pbdb.c host/crashlog.c host/webp_conv.c
 	@echo "OK: синтаксис C-хоста корректен"
 
+# Драйвер проверки SQL против РЕАЛЬНОЙ базы устройства: настоящий host/pbdb.c
+# и SQLite, собранная с ТЕМИ ЖЕ define'ами, что и для устройства
+# ($(SQLITE_DEFS)), тест-сценарий tests/pbdb_real_test.lua. Репозиторий базу
+# не содержит (личные данные) — нужен файл в PB_DB; тест работает с копией.
+#   make pbdb-host-test LUAJIT_INC=<src LuaJIT> SQLITE_DIR=<амальгамация>
+#   PB_DB=/tmp/explorer-3.db build/pbdb-host-test tests/pbdb_real_test.lua
+pbdb-host-test:
+	mkdir -p build
+	gcc -O2 -w $(SQLITE_DEFS) -c -o build/sqlite3.o $(SQLITE_DIR)/sqlite3.c
+	gcc -O2 -std=gnu99 -Wall -Wextra -DAT_HOST_DESKTOP -I$(LUAJIT_INC) -I$(SQLITE_DIR) -Ihost \
+	tests/pbdb_host_test.c host/pbdb.c build/sqlite3.o $(LUAJIT_INC)/libluajit.a \
+	-lm -ldl -lpthread -o build/pbdb-host-test
+
 clean:
 	rm -f $(APP_NAME) $(APP_NAME).zip
-	rm -rf stage
+	rm -rf stage build

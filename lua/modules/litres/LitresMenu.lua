@@ -281,6 +281,10 @@ local function show_books(s, title, entries, on_pick, extras)
     local sort_id = s:readSetting("lr_sort_books") or "default"
     local client, cover_pool, container, sort_container
     local show_sort_screen
+    -- прямое объявление: экран сортировки (ниже) вызывает render из своего
+    -- замыкания, а «local function render» ниже замыкания в него не виден —
+    -- выбор сортировки падал с «attempt to call global 'render'»
+    local render
 
     show_sort_screen = function()
         local sort_items = {}
@@ -312,7 +316,7 @@ local function show_books(s, title, entries, on_pick, extras)
         return nil
     end
 
-    local function render(list)
+    render = function(list)
         local items = {}
         items[#items + 1] = {
             text = "Сортировка: " .. sorter_label(sort_id),
@@ -345,6 +349,7 @@ local function show_books(s, title, entries, on_pick, extras)
     render(apply_sort(entries, sort_id))
     return container
 end
+M._show_books = show_books -- тест-хук: экран списка с сортировкой
 
 -- «Ещё…» для offset-листингов: каждая страница — новый экран списка.
 local function more_extras(s, title, fetch_page, next_offset, limit, on_pick)

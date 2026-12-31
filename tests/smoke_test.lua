@@ -47,7 +47,18 @@ end
 -- Мок C-хоста "host" (на устройстве его место занимает host/main.c)
 ------------------------------------------------------------------------
 
-local TMP = (os.getenv("TMPDIR") or "/tmp") .. "/at_sync_smoke_" .. tostring(os.time())
+-- Каталог уникален не только по секунде: два одновременных запуска
+-- (мутационный прогон в два шарда, соседний прогон на той же машине)
+-- с одинаковым os.time() иначе стирают файлы друг друга — тесты «флакают»
+-- (mkstemp-имя уникально; сам файл-метку удаляем; do…end — лимит 200
+-- локальных в main-чанке)
+local TMP
+do
+    local marker = os.tmpname()
+    os.remove(marker)
+    TMP = (os.getenv("TMPDIR") or "/tmp") .. "/at_sync_smoke_" .. tostring(os.time())
+        .. "_" .. marker:match("[^/]+$")
+end
 os.execute("mkdir -p '" .. TMP .. "' 2>/dev/null")
 
 local shell_lines = function(cmd)
@@ -421,6 +432,48 @@ mock_host.db_query = function(_, sql, ...)
 end
 mock_host.db_exec = function(_, sql, ...)
     local params = { ... }
+    -- подготовленные отказы (тесты пути отказа): [подстрока SQL] = текст ошибки
+    for pat, msg in pairs(pb_db.fail or {}) do
+        if sql:find(pat, 1, true) then
+            -- отказ COMMIT в SQLite тоже оставляет транзакцию открытой;
+            -- вызывающий код обязан сделать ROLLBACK (проверяется тестом)
+            return nil, msg
+        end
+    end
+    -- транзакционность, как у SQLite: BEGIN делает снимок таблиц, ROLLBACK
+    -- восстанавливает его (иначе тесты пути отказа видели бы строки, которых
+    -- в настоящей базе после отката нет)
+    if sql == "BEGIN IMMEDIATE" then
+        pb_db.in_tx = true
+        pb_db.snapshot = {}
+        for _, name in ipairs({ "folders", "files", "books", "books_impl" }) do
+            local copy = {}
+            for k, v in pairs(pb_db[name]) do copy[k] = (type(v) == "table") and {} or v end
+            if type(pb_db[name]) == "table" then
+                for k, v in pairs(pb_db[name]) do
+                    if type(v) == "table" then for k2, v2 in pairs(v) do copy[k][k2] = v2 end end
+                end
+            end
+            pb_db.snapshot[name] = copy
+        end
+        pb_db.snapshot.next_id, pb_db.snapshot.last_rowid = pb_db.next_id, pb_db.last_rowid
+    elseif sql == "COMMIT" then
+        pb_db.in_tx = false
+        pb_db.snapshot = nil
+    elseif sql == "ROLLBACK" then
+        pb_db.in_tx = false
+        if pb_db.snapshot then
+            for name, copy in pairs(pb_db.snapshot) do
+                if type(pb_db[name]) == "table" then
+                    for k in pairs(pb_db[name]) do pb_db[name][k] = nil end
+                    for k, v in pairs(copy) do pb_db[name][k] = v end
+                else
+                    pb_db[name] = copy
+                end
+            end
+        end
+        pb_db.snapshot = nil
+    end
     if sql:find("UPDATE books_settings", 1, true) then
         -- два варианта записи: cpage/completed/opentime (доля сервера или
         -- устройства) и cpage/npage/completed/opentime (пересчёт с оценкой
@@ -459,6 +512,7 @@ mock_host.db_exec = function(_, sql, ...)
         return 1
     elseif sql:find("INSERT INTO files", 1, true) then
         pb_db.files[tostring(params[2]) .. "|" .. params[4]] = params[3]
+        pb_db.last_files_insert = params           -- fast_hash/ext — см. «pb B»
         return 1
     elseif sql:find("DELETE FROM books_settings", 1, true) then
         local prefix = tostring(params[1]) .. "|"
@@ -469,6 +523,10 @@ mock_host.db_exec = function(_, sql, ...)
     elseif sql:find("DELETE FROM", 1, true) then
         -- спутники bookid (booktogenre, books_fast_hashes…), files/books_impl/folders
         local tbl = sql:match("^DELETE FROM ([%w_]+) WHERE")
+        -- как SQLite: DELETE по отсутствующей таблице — ошибка, а не 0 строк
+        if pb_db.no_tables[tbl] then
+            return nil, "sqlite error: no such table: " .. tbl
+        end
         local list = pb_db.sat[tbl]
         if list then list[params[1]] = nil; return 1 end
         if tbl == "files" then
@@ -1418,6 +1476,319 @@ pb_db.books["1002|1"] = nil
 pb_db.files["11|ongoing.fb2"] = nil
 pb_db.folders[DIR_Q] = nil
 clear_pushed()
+PBProgress.resetCache()
+end
+
+-- R. Путь отказа прописки книги в базу explorer (журнал 29.12, книга
+--    685263: «INSERT books_impl failed»): транзакция обязана закрыться,
+--    текст ошибки SQLite — попасть в журнал, усыновление — отложиться с
+--    меткой pending и удаться на следующем синке (после устранения причины)
+do
+local DIR_R = TMP .. "/pb_r_dir"
+local PATH_R = DIR_R .. "/late.fb2"
+os.execute("mkdir -p '" .. DIR_R .. "'")
+local fhR = io.open(PATH_R, "w"); fhR:write("x"); fhR:close()
+Storage:saveWork({ id = "559", title = "Отказ прописки", author = "Автор R",
+    path = PATH_R }, true)
+Storage:write("pb_progress_pending_adopt", nil)
+PBProgress.resetCache()
+clear_pushed()
+local server_tR = os.time() - 1800
+local lib_R = { lastReadTime = iso(server_tR), lastChapterId = 22, lastChapterProgress = 100 }
+-- подменяем журнал хоста, чтобы прочитать текст ошибки
+local captured_R = {}
+local real_log_R = mock_host.log
+mock_host.log = function(...)
+    local parts = {}
+    for i = 1, select("#", ...) do parts[#parts + 1] = tostring((select(i, ...))) end
+    captured_R[#captured_R + 1] = table.concat(parts, " ")
+end
+pb_db.fail = { ["INSERT INTO books_impl"] = "sqlite error: NOT NULL constraint failed: books_impl.some_column" }
+local rR = PBProgress.syncBook({ work_id = "559", details = { chapters = chapters },
+    path = PATH_R, lib_work = lib_R })
+mock_host.log = real_log_R
+local logged_R = table.concat(captured_R, "\n")
+check("pb R: отказ INSERT — синк не упал, усыновление отложено (pending)",
+    rR ~= nil and not rR.pushed and not rR.adopted
+        and (Storage:read("pb_progress_pending_adopt") or {})["559"] ~= nil,
+    rR and tostring(rR.adopted))
+check("pb R: текст ошибки SQLite попал в журнал",
+    logged_R:find("INSERT books_impl failed: sqlite error: NOT NULL constraint failed", 1, true) ~= nil,
+    logged_R:sub(1, 200))
+check("pb R: транзакция закрыта откатом (база не осталась внутри транзакции)",
+    pb_db.in_tx == false and pb_db.folders[DIR_R] == nil)
+pb_db.fail = { ["COMMIT"] = "sqlite error: database is locked" }
+PBProgress.resetCache()
+local rR2 = PBProgress.syncBook({ work_id = "559", details = { chapters = chapters },
+    path = PATH_R, lib_work = lib_R })
+check("pb R: отказ COMMIT — транзакция закрыта, прописка не удалась, повтор возможен",
+    rR2 ~= nil and not rR2.adopted and pb_db.in_tx == false
+        and pb_db.folders[DIR_R] == nil,
+    tostring(pb_db.in_tx) .. "/" .. tostring(pb_db.folders[DIR_R]))
+-- причина устранена (сканер/база освободились): следующий синк succeeds
+pb_db.fail = nil
+PBProgress.resetCache()
+local captured_R3 = {}
+mock_host.log = function(...)
+    local parts = {}
+    for i = 1, select("#", ...) do parts[#parts + 1] = tostring((select(i, ...))) end
+    captured_R3[#captured_R3 + 1] = table.concat(parts, " ")
+end
+local rR3 = PBProgress.syncBook({ work_id = "559", details = { chapters = chapters },
+    path = PATH_R, lib_work = lib_R })
+mock_host.log = real_log_R
+if os.getenv("PB_R_DEBUG") then print("R3:", rR3 and rR3.adopted, rR3 and rR3.pushed, table.concat(captured_R3, " | ")) end
+check("pb R: после устранения причины книга прописана и позиция усыновлена",
+    rR3 ~= nil and rR3.adopted == true and pb_db.in_tx == false
+        and (Storage:read("pb_progress_pending_adopt") or {})["559"] == nil,
+    rR3 and ("adopted=" .. tostring(rR3.adopted)))
+-- уборка
+os.remove(PATH_R)
+os.execute("rmdir '" .. DIR_R .. "'")
+local fidR = pb_db.folders[DIR_R]
+if fidR then
+    for key in pairs(pb_db.files) do
+        if key:sub(1, #tostring(fidR) + 1) == tostring(fidR) .. "|" then pb_db.files[key] = nil end
+    end
+    pb_db.folders[DIR_R] = nil
+end
+Storage:removeWork("559")
+Storage:write("pb_progress_pending_adopt", nil)
+clear_pushed()
+PBProgress.resetCache()
+end
+
+------------------------------------------------------------------------
+-- B. Границы и запасные пути pb_progress (найдены мутационным анализом,
+--    tools/mutation.lua: в этих строках типовые дефекты — «<=» вместо
+--    «<», «0» вместо «1», «and» вместо «or» — не меняли результат тестов)
+------------------------------------------------------------------------
+print("-- pb: границы и запасные пути")
+do
+local T0B = os.time()
+local conn_B = PBProgress._conn()
+
+-- B1. staleDeviceFraction: каждое условие обязательно
+local base_B = { total = 1200, prev_total = 1000, built_at = T0B - 1000 }
+local cases_B = {
+    { "total = 0", T0B - 2000, 1.0, { total = 0, prev_total = 1000, built_at = T0B - 1000 } },
+    { "prev_total = 0", T0B - 2000, 1.0, { total = 1200, prev_total = 0, built_at = T0B - 1000 } },
+    { "prev_total = total (файл не рос)", T0B - 2000, 1.0,
+        { total = 1200, prev_total = 1200, built_at = T0B - 1000 } },
+    { "нет built_at (база старого формата)", T0B - 2000, 1.0, { total = 1200, prev_total = 1000 } },
+    { "fraction = 0 (позиции не было)", T0B - 2000, 0, base_B },
+    { "запись ровно в момент сборки (уже новый файл)", T0B - 1000, 1.0, base_B },
+    { "сдвиг меньше шума (0.2%)", T0B - 2000, 0.5, { total = 1200, prev_total = 1195, built_at = T0B - 1000 } },
+}
+for _, c in ipairs(cases_B) do
+    check("pb B1: " .. c[1] .. " → без пересчёта",
+        PBProgress.staleDeviceFraction(c[2], c[3], c[4]) == nil)
+end
+local resc_B = PBProgress.staleDeviceFraction(T0B - 2000, 0.5,
+    { total = 1200, prev_total = 1185, built_at = T0B - 1000 })
+check("pb B1: сдвиг больше шума (0.6%) → пересчёт = fraction·prev_total/total",
+    resc_B ~= nil and math.abs(resc_B - 0.5 * 1185 / 1200) < 1e-12, tostring(resc_B))
+check("pb B1: доля > 1 в базе (мусор) → результат ограничен 1",
+    PBProgress.staleDeviceFraction(T0B - 2000, 2.0, { total = 1000, prev_total = 600, built_at = T0B - 1000 }) == 1)
+
+-- B2. npageEstimate: границы
+check("pb B2: npageEstimate — 300·1200/1000 = 360", PBProgress.npageEstimate({ npage = 300 }, base_B) == 360)
+check("pb B2: npageEstimate — npage = 0 → nil", PBProgress.npageEstimate({ npage = 0 }, base_B) == nil)
+check("pb B2: npageEstimate — оценка округляется в 0 → nil",
+    PBProgress.npageEstimate({ npage = 1 }, { total = 1, prev_total = 1000 }) == nil)
+check("pb B2: npageEstimate — без базы пересчёта → nil",
+    PBProgress.npageEstimate({ npage = 300 }, nil) == nil)
+
+-- B3. writeProgress: границы доли
+local DIR_B = TMP .. "/pb_b_dir"
+local PATH_B = DIR_B .. "/bounds.fb2"
+pb_db.folders[DIR_B] = 21
+pb_db.files["21|bounds.fb2"] = 2001
+PBProgress.resetCache()
+local okB, errB = PBProgress.writeProgress(conn_B, PATH_B, 0, 11111)
+local rowB = pb_db.books["2001|1"]
+check("pb B3: доля 0 — позиция «в начале»: cpage = 0, completed = 0, opentime из аргумента",
+    okB == true and rowB ~= nil and rowB.cpage == 0 and rowB.completed == 0 and rowB.opentime == 11111,
+    rowB and ("cpage=" .. tostring(rowB.cpage)) or tostring(errB))
+check("pb B3: доля NaN — отказ «bad fraction» (NaN проходит сравнения 0..1)",
+    select(2, PBProgress.writeProgress(conn_B, PATH_B, 0 / 0, 1)) == "bad fraction")
+pb_db.books["2001|1"] = nil
+PBProgress.writeProgress(conn_B, PATH_B, 0.979, 1)
+check("pb B3: 0.979 — не завершена", pb_db.books["2001|1"].completed == 0)
+PBProgress.writeProgress(conn_B, PATH_B, 0.98, 1)
+check("pb B3: 0.98 — завершена (граница FINISHED_FRACTION)", pb_db.books["2001|1"].completed == 1)
+local okP, errP = PBProgress.writeProgress(conn_B, "", 0.5, 1)
+check("pb B3: пустой путь — отказ «книга не найдена»", okP == nil and errP ~= nil, tostring(errP))
+
+-- B4. fast_hash прописанной книги: детерминированный вектор (bit) и запасной
+--     путь без библиотеки bit. Мок файла — для фиксированного пути
+local VEC_PATH = "/mnt/ext1/books/v.fb2"
+local VEC_MTIME = 1700000000
+local real_fs_mode_B = mock_host.fs_mode
+mock_host.fs_mode = function(p)
+    if p == VEC_PATH then return "file" end
+    return real_fs_mode_B(p)
+end
+pb_db.folders["/mnt/ext1/books"] = nil
+for key in pairs(pb_db.files) do
+    if key:find("^%d+|v%.fb2$") then pb_db.files[key] = nil end
+end
+PBProgress.resetCache()
+local bid_B = PBProgress.ensureBook(conn_B, VEC_PATH, { title = "Вектор", mtime = VEC_MTIME })
+local hash_B = pb_db.last_files_insert and pb_db.last_files_insert[7]
+local hex_B = hash_B and (hash_B:gsub(".", function(c) return string.format("%02x", c:byte()) end)) or "?"
+check("pb B4: fast_hash — фиксированный вектор (4 раунда, имя + mtime), ext в нижнем регистре",
+    bid_B ~= nil and hex_B == "51412a00e544eea4eb142f32784f9b97"
+        and pb_db.last_files_insert[8] == "fb2",
+    tostring(hex_B))
+local saved_loaders, saved_searchers = package.loaders, package.searchers
+local saved_bit = package.loaded.bit
+package.loaders, package.searchers = {}, {}          -- require("bit") недоступен
+package.loaded.bit = nil
+pb_db.files[tostring(pb_db.folders["/mnt/ext1/books"]) .. "|v.fb2"] = nil
+pb_db.folders["/mnt/ext1/books"] = nil
+PBProgress.resetCache()
+local bid_B2 = PBProgress.ensureBook(conn_B, VEC_PATH, { title = "Вектор", mtime = VEC_MTIME })
+package.loaders, package.searchers = saved_loaders, saved_searchers
+package.loaded.bit = saved_bit
+check("pb B4: без библиотеки bit — запасной хэш из mtime и длины имени",
+    bid_B2 ~= nil and pb_db.last_files_insert[7] == string.format("fh-%s-%d", tostring(VEC_MTIME), #VEC_PATH),
+    tostring(pb_db.last_files_insert and pb_db.last_files_insert[7]))
+mock_host.fs_mode = real_fs_mode_B
+for key in pairs(pb_db.files) do
+    if key:find("^%d+|v%.fb2$") then pb_db.files[key] = nil end
+end
+pb_db.folders["/mnt/ext1/books"] = nil
+PBProgress.resetCache()
+
+-- B5. forgetBook: отказ COMMIT закрывает транзакцию (тот же класс, что
+--     «pb R» для ensureBook), отсутствие таблицы на старой прошивке —
+--     не мешает чистке остальных
+pb_db.fail = { ["COMMIT"] = "sqlite error: database is locked" }
+local okF, errF = PBProgress.forgetBook(conn_B, PATH_B)
+check("pb B5: forgetBook — отказ COMMIT: ошибка возвращена, транзакция закрыта",
+    okF == nil and errF ~= nil and pb_db.in_tx == false,
+    tostring(okF) .. "/" .. tostring(errF) .. "/in_tx=" .. tostring(pb_db.in_tx))
+pb_db.fail = nil
+pb_db.books_impl[2001] = { title = "Границы" }
+pb_db.sat.booktogenre[2001] = true
+pb_db.no_tables.books_fast_hashes = true
+local okF2, errF2 = PBProgress.forgetBook(conn_B, PATH_B)
+check("pb B5: forgetBook — нет таблицы books_fast_hashes: остальные строки удалены",
+    okF2 == true and pb_db.files["21|bounds.fb2"] == nil and pb_db.books_impl[2001] == nil
+        and pb_db.sat.booktogenre[2001] == nil and pb_db.in_tx == false,
+    tostring(okF2) .. "/" .. tostring(errF2))
+pb_db.no_tables.books_fast_hashes = nil
+pb_db.folders[DIR_B] = nil
+pb_db.books["2001|1"] = nil
+
+-- B6. Запасной источник серверной позиции: reading-progress, когда книги
+--     нет в библиотечном диффе (PB632). Клиент — подставной, пишет вызовы
+local DIR_C = TMP .. "/pb_c_dir"
+local PATH_C = DIR_C .. "/rp.fb2"
+pb_db.folders[DIR_C] = 31
+pb_db.files["31|rp.fb2"] = 3001
+local calls_C = {}
+local server_tC = T0B - 100
+local client_C = {
+    getReadingProgress = function(self, since)
+        calls_C.rp = (calls_C.rp or 0) + 1
+        return { ok = true, progress = { ["977"] = { lastReadTime = iso(server_tC),
+            chapterId = 22, chapterProgress = 100 } } }
+    end,
+    updateProgress = function() calls_C.upd = (calls_C.upd or 0) + 1; return { ok = true } end,
+    setLibraryState = function(self, ids, state) calls_C.state = state; return { ok = true } end,
+}
+Storage:write("pb_sync_progress", true)
+Storage:write("pb_progress_pushed", nil)
+Storage:write("pb_progress_pending_adopt", nil)
+pb_db.books["3001|1"] = { cpage = 60, npage = 300, completed = 0, opentime = T0B - 5000 }
+Storage:saveWork({ id = "977", title = "Reading-progress", path = PATH_C,
+    progress_base = { total = 1000, percent = 0.2, read = 200, at = T0B } }, true)
+PBProgress.resetCache()
+local rC = PBProgress.syncBook({ work_id = "977", details = { chapters = chapters },
+    path = PATH_C, lib_work = {}, client = client_C })
+local rowC = pb_db.books["3001|1"]
+check("pb B6: книги нет в диффе — серверная позиция взята из reading-progress и усыновлена",
+    rC ~= nil and rC.adopted == true and rC.pushed == false and calls_C.rp == 1 and calls_C.upd == nil,
+    rC and ("adopted=" .. tostring(rC.adopted) .. " rp=" .. tostring(calls_C.rp) .. " upd=" .. tostring(calls_C.upd)))
+check("pb B6: усыновлена позиция серверной главы (22, 100%), npage чужого рендера сохранён",
+    rowC ~= nil and rowC.cpage == math.floor(require("ATUtils").progressForChapter(chapters, 22, 100) * 300 + 0.5),
+    rC and ("adopted=" .. tostring(rC.adopted) .. " rp=" .. tostring(calls_C.rp) .. " upd=" .. tostring(calls_C.upd) .. " cpage=" .. tostring(rowC and rowC.cpage)))
+check("pb B6: opentime усыновленной записи — серверный штамп",
+    rowC ~= nil and rowC.opentime == server_tC, rowC and tostring(rowC.opentime))
+
+-- B7. Полка при отправке: «Прочитано» — только завершённой книге, иначе
+--     «Читаю»; без повторной установки уже стоящего состояния
+local function push_case(fraction, is_finished, state_before)
+    calls_C.state = nil
+    calls_C.upd = nil
+    pb_db.books["3001|1"] = { cpage = math.floor(fraction * 300 + 0.5), npage = 300,
+        completed = 0, opentime = T0B }
+    Storage:write("pb_progress_pushed", nil)
+    PBProgress.resetCache()
+    local r = PBProgress.syncBook({ work_id = "977", details = { chapters = chapters, isFinished = is_finished },
+        path = PATH_C, lib_work = { inLibraryState = state_before }, client = client_C })
+    return r, calls_C.upd, calls_C.state
+end
+local r7a, upd7a, st7a = push_case(1.0, true, "Reading")
+check("pb B7: дочитанная завершённая книга → полка «Finished»",
+    r7a ~= nil and r7a.pushed == true and upd7a == 1 and st7a == "Finished", tostring(st7a))
+local r7b, upd7b, st7b = push_case(0.5, true, nil)
+check("pb B7: недочитанная (50%) → полка «Reading»", r7b ~= nil and r7b.pushed == true and st7b == "Reading", tostring(st7b))
+local _, upd7c, st7c = push_case(1.0, false, nil)
+check("pb B7: дочитанный ОНГОИНГ (isFinished = false) → «Reading», не «Finished»", upd7c == 1 and st7c == "Reading", tostring(st7c))
+local _, upd7d, st7d = push_case(1.0, true, "Finished")
+check("pb B7: состояние уже «Finished» — повторной установки нет", upd7d == 1 and st7d == nil, tostring(st7d))
+local _, upd7e, st7e = push_case(0.98, true, "Reading")
+check("pb B7: доля ровно 0.98 — книга считается дочитанной → «Finished»",
+    upd7e == 1 and st7e == "Finished", tostring(st7e))
+local _, upd7f, st7f = push_case(0.5, true, "Finished")
+check("pb B7: полка не откатывается: перечитывание с 50% не ставит «Reading» поверх «Finished»",
+    upd7f == 1 and st7f == nil, tostring(st7f))
+
+-- B8. Границы арбитража: «свежее» с допуском 60 с; «не изменилась» — 0.5%
+local function arb_case(device_dt, pushed_percent)
+    pb_db.books["3001|1"] = { cpage = 150, npage = 300, completed = 0, opentime = device_dt }
+    Storage:write("pb_progress_pushed", pushed_percent and { ["977"] = pushed_percent } or nil)
+    PBProgress.resetCache()
+    local r = PBProgress.syncBook({ work_id = "977", details = { chapters = chapters },
+        path = PATH_C, lib_work = { lastReadTime = iso(T0B), lastChapterId = 22, lastChapterProgress = 100 },
+        client = client_C })
+    return r
+end
+local r8a = arb_case(T0B - 60, nil)
+check("pb B8: запись устройства ровно на 60 с старше сервера — устройство ещё «свежее», уходит на сервер",
+    r8a ~= nil and r8a.pushed == true and r8a.adopted == false, r8a and tostring(r8a.pushed))
+local r8b = arb_case(T0B - 61, nil)
+check("pb B8: запись устройства на 61 с старше — сервер свежее, усыновление без отправки",
+    r8b ~= nil and r8b.adopted == true and r8b.pushed == false, r8b and tostring(r8b.adopted))
+local r8c = arb_case(T0B, 0.504)
+check("pb B8: сдвиг 0.4% от отправленного — не отправляется", r8c ~= nil and r8c.pushed == false, tostring(r8c and r8c.pushed))
+local r8d = arb_case(T0B, 0.506)
+check("pb B8: сдвиг 0.6% от отправленного — отправляется", r8d ~= nil and r8d.pushed == true, tostring(r8d and r8d.pushed))
+local base_d = Storage:getWork("977").progress_base
+check("pb B8: после отправки база манифеста = позиция устройства (percent 0.5, read = 500 из 1000)",
+    base_d ~= nil and base_d.percent == 0.5 and base_d.read == 500 and base_d.total == 1000,
+    base_d and (tostring(base_d.percent) .. "/" .. tostring(base_d.read)))
+-- серверная позиция совпадает с устройством (в пределах 0.5%): записи нет
+local same_frac = require("ATUtils").progressForChapter(chapters, 22, 50)
+pb_db.books["3001|1"] = { cpage = math.floor(same_frac * 300 + 0.5), npage = 300, completed = 0, opentime = T0B - 5000 }
+PBProgress.resetCache()
+local r8e = PBProgress.syncBook({ work_id = "977", details = { chapters = chapters },
+    path = PATH_C, lib_work = { lastReadTime = iso(T0B), lastChapterId = 22, lastChapterProgress = 50 },
+    client = client_C })
+check("pb B8: серверная позиция совпадает с устройством — без записи и без отправки",
+    r8e ~= nil and r8e.adopted == false and r8e.pushed == false
+        and pb_db.books["3001|1"].opentime == T0B - 5000,
+    r8e and (tostring(r8e.adopted) .. "/" .. tostring(r8e.pushed)))
+
+-- уборка
+pb_db.folders[DIR_C] = nil
+pb_db.files["31|rp.fb2"] = nil
+pb_db.books["3001|1"] = nil
+Storage:write("pb_progress_pushed", nil)
+Storage:write("pb_progress_pending_adopt", nil)
 PBProgress.resetCache()
 end
 
@@ -4272,6 +4643,7 @@ mock_routes[#mock_routes + 1] = {
     end,
 }
 local bs_wb_498_hit = false
+local bs_wb_root_calls = 0   -- было глобальной — luacheck «undefined variable»
 mock_routes[#mock_routes + 1] = {
     pattern = "books%.wildberries%.ru/api/wb%-api/v1/catalog/books/short",
     response = function(url)
@@ -4284,7 +4656,7 @@ mock_routes[#mock_routes + 1] = {
     pattern = "books%.wildberries%.ru/$",
     response = function(url, method, headers, body)
         -- первое обращение — антибот, второе — живой сайт (счётчик ниже)
-        bs_wb_root_calls = (bs_wb_root_calls or 0) + 1
+        bs_wb_root_calls = bs_wb_root_calls + 1
         if bs_wb_root_calls == 1 then
             return 498, {}, "antibot challenge"
         end
@@ -6329,6 +6701,20 @@ local function smoke_section_shelf()
     check("модули: полка зарегистрирована последним пунктом",
         app_settings.app.version == "1.4.2"
             and app_settings.modules[#app_settings.modules].name == "shelf")
+
+    -- SQLite хоста — с FTS5: база прошивки содержит FTS5-таблицу search, и
+    -- триггеры на INSERT/DELETE books_impl пишут в неё. Без модуля прописка
+    -- и чистка книг на устройстве падают «no such module: fts5» (журнал
+    -- 29.12) — а на ПК это никак не проявляется, оба места сборки — под стражей
+    local function has_fts5(path)
+        local f = io.open(root .. "/" .. path, "r")
+        if not f then return false end
+        local text = f:read("*a")
+        f:close()
+        return text:find("SQLITE_ENABLE_FTS5", 1, true) ~= nil
+    end
+    check("сборка: SQLite компилируется с FTS5 (Makefile и workflow)",
+        has_fts5("Makefile") and has_fts5(".github/workflows/pocketbook-build.yml"))
 end
 smoke_section_shelf()
 
@@ -6685,6 +7071,248 @@ shared:saveSetting("downloads", saved_list or {})
 shared:flush()
 end
 smoke_section_shelf_discover()
+
+------------------------------------------------------------------------
+-- Полка: границы чистой логики и эвристики разбора имени файла (найдены
+-- мутационным анализом bookshelf.lua — tools/mutation.lua)
+------------------------------------------------------------------------
+
+do -- do…end: в main-чанке лимит LuaJIT 200 локальных переменных
+local function smoke_section_shelf_edges()
+    local BookshelfE = require("bookshelf")
+    local StorageE = require("AuthorTodayStorage")
+    local DataStorageE = require("datastorage")
+    local rootE = DataStorageE.getDataDir() .. "/shelf_edges"
+    StorageE:ensureDir(rootE .. "/sub")
+
+    check("shelf edges: register с записью без пути или строкой — список не меняется",
+        #BookshelfE.register({ "a" }, { path = "" }) == 1
+            and #BookshelfE.register({ "a" }, "строка") == 1
+            and #BookshelfE.register(nil, {}) == 0)
+    local listE = { { title = "b", time = 20 }, { title = "a" }, { title = "c", time = 10 } }
+    local asc = BookshelfE.sort_items(listE, "time", "asc")
+    local desc = BookshelfE.sort_items(listE, "time", "desc")
+    check("shelf edges: сортировка по времени asc/desc; запись без времени — как 0",
+        asc[1].title == "a" and asc[2].title == "c" and asc[3].title == "b"
+            and desc[1].title == "b" and desc[3].title == "a",
+        asc[1].title .. asc[2].title .. asc[3].title)
+    local by_src = BookshelfE.sort_items({ { source = "b" }, { source = "a" }, {} }, "source", "asc")
+    check("shelf edges: сортировка по источнику; пустое поле — в конце",
+        by_src[1].source == "a" and by_src[2].source == "b" and by_src[3].source == nil)
+    local by_author_d = BookshelfE.sort_items({ { author = "Б" }, { author = "А" } }, "author", "desc")
+    check("shelf edges: сортировка по автору по убыванию",
+        by_author_d[1].author == "Б" and by_author_d[2].author == "А")
+    check("shelf edges: метка сортировки — ▼ для убывания, ▲ для возрастания",
+        BookshelfE.sort_label("title", "desc"):find("▼", 1, true) ~= nil
+            and BookshelfE.sort_label("title", "asc"):find("▲", 1, true) ~= nil
+            and BookshelfE.sort_label("нет_такого", "asc"):find("▼", 1, true) ~= nil,
+        BookshelfE.sort_label("title", "desc"))
+
+    -- каждое расширение из BOOK_EXTS сканер папок распознаёт как книгу
+    local exts = {}
+    for ext in pairs(BookshelfE.BOOK_EXTS) do exts[#exts + 1] = ext end
+    table.sort(exts)
+    for i, ext in ipairs(exts) do StorageE:writeFile(rootE .. "/book" .. i .. ext, "x") end
+    StorageE:writeFile(rootE .. "/cache.rlcache", "x")
+    StorageE:writeFile(rootE .. "/noext", "x")
+    StorageE:writeFile(rootE .. "/sub/deep.pdf", "x")
+    local found = BookshelfE.scan_folder(rootE, {})
+    local n_books, ext_ok = 0, true
+    for _, b in ipairs(found) do
+        if b.path:find("/book", 1, true) then
+            n_books = n_books + 1
+            local want = b.path:match("book%d+(%..*)$"):sub(2)
+            if b.ext ~= want then ext_ok = false end
+        end
+    end
+    check("shelf edges: все расширения BOOK_EXTS распознаны; кеш .rlcache, файл без расширения и подпапка — нет",
+        n_books == #exts and ext_ok and #found == #exts,
+        n_books .. "/" .. #exts .. "/" .. #found)
+    local only_pdf = BookshelfE.scan_folder(rootE, { recursive = true, exts = { [".pdf"] = true } })
+    local deep_pdf = 0
+    for _, b in ipairs(only_pdf) do
+        if b.path == rootE .. "/sub/deep.pdf" and b.ext == "pdf" then deep_pdf = deep_pdf + 1 end
+    end
+    check("shelf edges: свой список расширений — только pdf, рекурсия заходит в подпапку",
+        deep_pdf == 1 and #only_pdf == (BookshelfE.BOOK_EXTS[".pdf"] and 2 or 1),
+        #only_pdf .. "/" .. deep_pdf)
+    check("shelf edges: несуществующая папка и пустой путь — пустой список",
+        #BookshelfE.scan_folder(rootE .. "/нет_такой", {}) == 0
+            and #BookshelfE.scan_folder("", {}) == 0 and #BookshelfE.scan_folder(nil, {}) == 0)
+
+    -- «Автор - Название»: разбор только при уверенности
+    local cases = {
+        { "Раз Два Три Четыре - Название.epub", "Раз Два Три Четыре - Название", nil }, -- автор из 4 слов
+        { "иванов - Название.epub", "иванов - Название", nil },                          -- автор со строчной
+        { "Иванов - название со строчной.epub", "Иванов - название со строчной", nil },  -- название со строчной
+        { "Иванов -  Название.fb2", "Название", "Иванов" },                              -- двойной пробел после тире
+        { "A B - Title.epub", "Title", "A B" },                                          -- латиница
+        { "Иванов - Ёж.fb2.zip", "Ёж", "Иванов" },                                       -- Ё — прописная; .fb2.zip целиком
+        { "Маги - это наш профиль!.epub", "Маги - это наш профиль!", nil },              -- тире внутри названия
+    }
+    local parsed_ok, parsed_detail = true, ""
+    for i, c in ipairs(cases) do
+        local dir = rootE .. "/case" .. i
+        StorageE:ensureDir(dir)
+        StorageE:writeFile(dir .. "/" .. c[1], "x")
+        local b = BookshelfE.scan_folder(dir,
+            { exts = { [".epub"] = true, [".fb2"] = true, [".fb2.zip"] = true } })
+        local mine = b[1]
+        local want_ext = c[1]:match("%.(%w+%.%w+)$") or c[1]:match("%.(%w+)$")
+        if not mine or mine.title ~= c[2] or mine.author ~= c[3] or mine.ext ~= want_ext then
+            parsed_ok = false
+            parsed_detail = parsed_detail .. c[1] .. "→" .. tostring(mine and mine.title) .. "/" .. tostring(mine and mine.author) .. "/" .. tostring(mine and mine.ext) .. "; "
+        end
+    end
+    check("shelf edges: «Автор - Название» разбирается только в уверенных случаях", parsed_ok, parsed_detail)
+
+    StorageE:removeDir(rootE)
+end
+smoke_section_shelf_edges()
+end
+
+------------------------------------------------------------------------
+-- «Произведения автора» → «Загрузить ещё» (luacheck: замыкание ссылалось
+-- на глобальную state — локальная объявлялась в собственном инициализаторе
+-- и внутри него ещё не была видна)
+------------------------------------------------------------------------
+
+local function smoke_section_author_works_more()
+local pluginAW = require("author_today"):new()
+local ClientAW = require("AuthorTodayClient")
+local orig_aw = ClientAW.getAuthorWorksPage
+ClientAW.getAuthorWorksPage = function(_, login, page)
+    local works, base = {}, ((page or 1) - 1) * 2
+    for i = 1, 2 do
+        works[i] = { id = base + i, title = "Произведение " .. (base + i), authorFIO = "Автор" }
+    end
+    return { ok = true, page = { works = works,
+        next_page = (page or 1) < 3 and (page or 1) + 1 or nil } }
+end
+local works_item
+for _, it in ipairs(pluginAW:buildAuthorItems({ name = "login" }, "login")) do
+    if it.text == "Произведения автора" then works_item = it end
+end
+local ok_open, err_open = pcall(function() works_item.callback() end)
+local top_aw = pluginAW._menu_stack and pluginAW._menu_stack[#pluginAW._menu_stack]
+local function count_more(rows)
+    local n = 0
+    for _, it in ipairs(rows) do
+        if tostring(it.text):find("Загрузить ещё", 1, true) then n = n + 1 end
+    end
+    return n
+end
+local rows_aw = top_aw and top_aw.build() or {}
+check("author works: первая страница — 2 произведения и «Загрузить ещё»",
+    ok_open and #rows_aw == 3 and count_more(rows_aw) == 1,
+    tostring(err_open) .. "/rows=" .. tostring(#rows_aw) .. "/more=" .. tostring(count_more(rows_aw)))
+local ok_more, err_more = pcall(function()
+    for _, it in ipairs(rows_aw) do
+        if tostring(it.text):find("Загрузить ещё", 1, true) then it.callback() end
+    end
+end)
+local rows_aw2 = top_aw.build()
+check("author works: «Загрузить ещё» дописывает вторую страницу (4 произведения)",
+    ok_more and #rows_aw2 == 5 and count_more(rows_aw2) == 1,
+    tostring(err_more) .. "/rows=" .. tostring(#rows_aw2) .. "/more=" .. tostring(count_more(rows_aw2)))
+for _, it in ipairs(rows_aw2) do
+    if tostring(it.text):find("Загрузить ещё", 1, true) then it.callback() end
+end
+local rows_aw3 = top_aw.build()
+check("author works: третья страница — 6 произведений, пагинация кончилась",
+    #rows_aw3 == 6 and count_more(rows_aw3) == 0,
+    "rows=" .. tostring(#rows_aw3) .. "/more=" .. tostring(count_more(rows_aw3)))
+ClientAW.getAuthorWorksPage = orig_aw
+pluginAW:closeMenu()
+end
+smoke_section_author_works_more()
+
+------------------------------------------------------------------------
+-- Экраны списков с сортировкой (ЛитРес, Яндекс Книги): выбор порядка в
+-- экране сортировки пересобирает список. Luacheck: замыкание вызывало
+-- глобальную render — локальная была объявлена ниже замыкания.
+------------------------------------------------------------------------
+
+local function smoke_section_list_sort()
+local UIMSB = require("koshim.uimanager")
+local LuaSettingsSB = require("luasettings")
+-- (литры строк не хватает: помощник один на оба модуля)
+local function pick_sort(container, needle)
+    local menu = container and container[1]
+    for _, it in ipairs(menu and menu.item_table or {}) do
+        if tostring(it.text):find(needle, 1, true) then return it end
+    end
+    return nil
+end
+-- ЛитРес
+local LitresMenuSB = require("LitresMenu")
+UIMSB:close_all()
+local sSB = LuaSettingsSB:open(TMP .. "/lr_sort_test.lua")
+local entriesSB = { { id = 1, title = "Бета", persons = {} },
+    { id = 2, title = "Альфа", persons = {} } }
+local contSB = LitresMenuSB._show_books(sSB, "Тест", entriesSB, function() end)
+check("list sort: ЛитРес — список открыт, первая строка «Сортировка»",
+    contSB ~= nil and pick_sort(contSB, "Сортировка") ~= nil
+        and contSB[1].item_table[2].text == "Бета",
+    tostring(contSB and contSB[1] and contSB[1].item_table[1].text))
+pick_sort(contSB, "Сортировка").callback()
+local sort_contSB = UIMSB:top()
+local pickedSB = pick_sort(sort_contSB, "по названию")
+local okSB, errSB = pcall(function() pickedSB.callback() end)
+local topSB = UIMSB:top()
+check("list sort: ЛитРес — выбор «по названию» пересобирает список без ошибки (Альфа, Бета)",
+    pickedSB ~= nil and okSB and topSB ~= nil
+        and tostring(topSB[1].item_table[1].text) == "Сортировка: по названию (А→Я)"
+        and topSB[1].item_table[2].text == "Альфа"
+        and topSB[1].item_table[3].text == "Бета",
+    tostring(errSB) .. "/" .. tostring(topSB and topSB[1] and topSB[1].item_table[1].text)
+        .. "/" .. tostring(topSB and topSB[1] and topSB[1].item_table[2] and topSB[1].item_table[2].text))
+UIMSB:close_all()
+-- Яндекс Книги
+local YBSB = require("YandexBooksMenu")
+-- сортировщик «brief» сравнивает поле name — как в записях каталога API
+local contY = YBSB._test_show_list("Тест", { { name = "Бета" }, { name = "Альфа" } },
+    function(e) return e.name end, function() end, nil,
+    { sorters = YBSB._test_sorters.brief, sort_key = "sorttest" })
+local sortY = pick_sort(contY, "Сортировка")
+local ok_pickY = false
+if sortY then ok_pickY = pcall(function() sortY.callback() end) end
+local pickedY = pick_sort(UIMSB:top(), "названию")
+local okY, errY = pcall(function() pickedY.callback() end)
+local topY = UIMSB:top()
+check("list sort: Яндекс — выбор сортировки пересобирает список без ошибки",
+    contY ~= nil and sortY ~= nil and ok_pickY and pickedY ~= nil and okY
+        and topY ~= nil and #topY[1].item_table >= 3
+        and tostring(topY[1].item_table[2].text) == "Альфа"
+        and tostring(topY[1].item_table[3].text) == "Бета",
+    tostring(errY) .. "/" .. tostring(topY and topY[1] and topY[1].item_table[2] and topY[1].item_table[2].text))
+UIMSB:close_all()
+end
+smoke_section_list_sort()
+
+------------------------------------------------------------------------
+-- WB Книги: скачивание из карточки (luacheck: card_download вызывала
+-- глобальную authors_line — локальная была объявлена ниже)
+------------------------------------------------------------------------
+
+local function smoke_section_wb_card_download()
+local WBCD = require("WBBooksMenu")
+local orig_dl = WBCD.download_book_online
+local captured
+WBCD.download_book_online = function(s, client, content_path, author)
+    captured = { path = content_path, author = author }
+end
+local bookCD = { id = "B1", files = { parsed = "vol5/book/B1/content.json" },
+    authors = { { name = "Автор Один" }, { name = "Автор Два" } } }
+local okCD, errCD = pcall(WBCD._card_download, {}, {}, bookCD, false)
+check("wb: скачивание из карточки доходит до загрузки (путь публикации и авторы)",
+    okCD and captured ~= nil and captured.path == "vol5/book/B1/content.json"
+        and captured.author == "Автор Один, Автор Два",
+    tostring(errCD) .. "/" .. tostring(captured and captured.path) .. "/"
+        .. tostring(captured and captured.author))
+WBCD.download_book_online = orig_dl
+end
+smoke_section_wb_card_download()
 
 ------------------------------------------------------------------------
 

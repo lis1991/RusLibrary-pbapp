@@ -522,8 +522,12 @@ jobs:
             "$CC" $CFLAGS_ALL -c "$f" -o "build/$(basename "${f%.c}").o"
           done
           # SQLite-амальгамация — отдельный .o: тяжёлый файл (-O2 ~30 сек),
-          # линкуется статически как остальные библиотеки.
-          "$CC" $CFLAGS_ALL -c sqlite/sqlite3.c -o build/sqlite3.o
+          # линкуется статически как остальные библиотеки. FTS5 обязателен:
+          # база прошивки содержит FTS5-таблицу search, и триггеры на
+          # INSERT/DELETE books_impl пишут в неё — без модуля прописка и
+          # чистка книг падают «no such module: fts5» (тот же define —
+          # SQLITE_DEFS в Makefile; проверяется tests/pbdb_real_test.lua).
+          "$CC" $CFLAGS_ALL -DSQLITE_ENABLE_FTS5 -c sqlite/sqlite3.c -o build/sqlite3.o
           # libwebp — только декод: энкодерные файлы (enc*, lossless_enc*,
           # cost*, ssim* и в utils bit_writer/huffman_encode/quant_levels)
           # декодеру не нужны; NEON/SSE/MIPS-варианты без соответствующих

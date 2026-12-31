@@ -495,6 +495,10 @@ local function show_list(title, entries, row_of, on_pick, extra_items, opts)
 
     local container, sort_container
     local show_sort_screen
+    -- прямое объявление: экран сортировки (ниже) вызывает render из своего
+    -- замыкания, а «local function render» ниже замыкания в него не виден —
+    -- выбор сортировки падал с «attempt to call global 'render'»
+    local render
     -- пул обложек текущего списка: один на все перерисовки списка
     -- (сортировка/переключение вида), умирает вместе со списком
     local cover_pool = {}
@@ -529,7 +533,7 @@ local function show_list(title, entries, row_of, on_pick, extra_items, opts)
             { back = true })
     end
 
-    local function render(list)
+    render = function(list)
         local items = {}
         if sorters then
             items[#items + 1] = { text = "Сортировка: "
@@ -1560,6 +1564,7 @@ end
 
 -- Тест-хуки (smoke_test.lua): сортировки и устойчивая сортировка —
 -- локальные сущности модуля, наружу выставлены только для проверки на ПК.
+M._test_show_list = show_list
 M._test_sorters = { brief = BRIEF_SORTERS, library = LIBRARY_SORTERS,
                     persons = PERSON_SORTERS }
 M._test_apply_sort = apply_sort

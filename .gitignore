@@ -1,0 +1,4 @@
+# Сборка и артефакты прогонов (не исходники)
+build/
+tools/coverage-report.txt
+tools/mutation-report.txt

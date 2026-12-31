@@ -876,8 +876,24 @@ end
 
 function ATUtils.safeFilename(name, max_len)
     local result = tostring(name or ""):gsub('[<>:"/\\|%?%*%c]', "_")
-    result = result:gsub("%s+", " "):gsub("^%.+", ""):gsub("[%.%s]+$", "")
-    if #result > (max_len or 120) then result = result:sub(1, max_len or 120) end
+    -- пробелы по краям схлопываются в один и срезаются с обеих сторон
+    -- (пробел в НАЧАЛЕ имени раньше оставался: « Автор - Название (atID).fb2»)
+    result = result:gsub("%s+", " "):gsub("^%s+", ""):gsub("^%.+", ""):gsub("[%.%s]+$", "")
+    max_len = max_len or 120
+    if #result > max_len then
+        result = result:sub(1, max_len)
+        -- обрезка могла пройти внутри многобайтового символа (кириллица —
+        -- 2 байта): отступаем до границы символа, чтобы имя файла не
+        -- заканчивалось полу-символом
+        local cut = #result
+        while cut > 1 and result:byte(cut) >= 0x80 and result:byte(cut) <= 0xBF do
+            cut = cut - 1
+        end
+        if cut < #result and cut > 0 and result:byte(cut) >= 0xC0 then cut = cut - 1 end
+        result = result:sub(1, cut)
+        -- и снова без точки/пробела в конце (FAT/Windows их не любят)
+        result = result:gsub("[%.%s]+$", "")
+    end
     if result == "" then result = "book" end
     return result
 end

@@ -292,21 +292,29 @@ function PB.ensureBook(conn, path, meta)
         bookid = rows and rows[1] and tonumber(rows[1][1])
         if not bookid then error("books_impl rowid?") end
         local ext = file:match("%.(%w+)$")
-        local changes, err = host.db_exec(conn,
+        local files_changes, files_err = host.db_exec(conn,
             "INSERT INTO files (storageid, folder_id, book_id, filename,"
             .. " size, modification_time, fast_hash, ext)"
             .. " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             sid, folder_id, bookid, file, meta.size or 0, meta.mtime or 0,
             fastHash(path, meta.mtime), ext and ext:lower() or "")
-        if not changes then
+        if not files_changes then
             bookid = nil
-            error("INSERT files failed: " .. tostring(err))
+            error("INSERT files failed: " .. tostring(files_err))
         end
     end)
     if ok and bookid then
-        host.db_exec(conn, "COMMIT")
-        bookid_cache[path] = bookid
-        return bookid, created
+        local committed, commit_err = host.db_exec(conn, "COMMIT")
+        if committed then
+            bookid_cache[path] = bookid
+            return bookid, created
+        end
+        -- COMMIT не прошёл (например, читатели держат базу): транзакцию
+        -- обязательно закрыть, иначе следующий BEGIN IMMEDIATE навсегда
+        -- падает с «cannot start a transaction within a transaction»
+        host.db_exec(conn, "ROLLBACK")
+        err = "COMMIT failed: " .. tostring(commit_err)
+        bookid = nil
     end
     host.db_exec(conn, "ROLLBACK")
     if err then
@@ -389,9 +397,16 @@ function PB.forgetBook(conn, path)
         end
     end)
     if ok then
-        host.db_exec(conn, "COMMIT")
-        bookid_cache[path] = nil
-        return true
+        -- COMMIT может не пройти (базу держат читатели): проверяем результат,
+        -- иначе транзакция останется открытой и следующий BEGIN IMMEDIATE
+        -- будет падать до перезапуска приложения
+        local committed, commit_err = host.db_exec(conn, "COMMIT")
+        if committed then
+            bookid_cache[path] = nil
+            return true
+        end
+        host.db_exec(conn, "ROLLBACK")
+        return nil, "COMMIT failed: " .. tostring(commit_err)
     end
     host.db_exec(conn, "ROLLBACK")
     return nil, tostring(err)
@@ -456,7 +471,10 @@ opentime — штамп источника позиции (серверное в
 ]]
 function PB.writeProgress(conn, path, fraction, opentime, npage_override)
     fraction = tonumber(fraction)
-    if not fraction or fraction < 0 or fraction > 1 then return nil, "bad fraction" end
+    -- NaN сравнения «0..1» проходит (любое сравнение с NaN ложно) — отбиваем явно
+    if not fraction or fraction ~= fraction or fraction < 0 or fraction > 1 then
+        return nil, "bad fraction"
+    end
     opentime = tonumber(opentime) or os.time()
     local override = tonumber(npage_override)
     override = override and override > 0 and math.floor(override) or nil
@@ -477,8 +495,9 @@ function PB.writeProgress(conn, path, fraction, opentime, npage_override)
     if cpage > npage then cpage = npage end
     local completed = fraction >= FINISHED_FRACTION and 1 or 0
 
+    -- результат host.db_exec: изменено_строк | nil, текст ошибки SQLite
+    local changes, db_err
     if existing and existing[1] then
-        local changes, db_err
         if override then
             changes, db_err = host.db_exec(conn,
                 "UPDATE books_settings SET cpage = ?, npage = ?,"

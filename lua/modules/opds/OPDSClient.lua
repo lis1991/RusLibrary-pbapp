@@ -686,10 +686,12 @@ end
 --    acquisition сам type не указан (заимствование Internet Archive);
 --  * ссылки с типом манифеста (opds-publication+json/webpub+json) — это
 --    описание издания, а не файл книги: в скачивание не попадают.
--- JSON-кодек: инъекция в new(); при статическом вызове (тесты) — jsonparse.
-function M.parse_json(json_text, source_url)
-    local json_codec = type(self) == "table" and self.json or nil
-    if not json_codec then
+-- JSON-кодек: явный третий аргумент (инъекция из new() — client.json),
+-- иначе фреймворковый jsonparse. Раньше здесь читался self: все вызовы
+-- статические (M.parse_json), self — глобальная nil, а при вызове методом
+-- «:» сместились бы аргументы.
+function M.parse_json(json_text, source_url, json_codec)
+    if type(json_codec) ~= "table" then
         local ok, j = pcall(require, "jsonparse")
         json_codec = ok and j or nil
     end
@@ -758,21 +760,21 @@ end
 -- самообъявление сервера), запасной путь — первый непробельный символ
 -- ({ — OPDS 2, иначе Atom). BOM до тела срезается: JSON-кодек его не
 -- знает, xmlparse свой BOM обрабатывает сам.
-function M.parse_feed(body, source_url, content_type)
+function M.parse_feed(body, source_url, content_type, json_codec)
     if type(body) ~= "string" or body == "" then
         return nil, "пустой ответ каталога"
     end
     body = body:gsub("^\239\187\191", "")
     local hint = tostring(content_type or ""):lower()
     if hint:find("json", 1, true) then
-        return M.parse_json(body, source_url)
+        return M.parse_json(body, source_url, json_codec)
     end
     if hint:find("xml", 1, true) then
         return M.parse_atom(body, source_url)
     end
     local first = body:match("^%s*(%S)")
     if first == "{" then
-        return M.parse_json(body, source_url)
+        return M.parse_json(body, source_url, json_codec)
     end
     return M.parse_atom(body, source_url)
 end

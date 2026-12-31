@@ -4618,24 +4618,29 @@ function AuthorToday:buildAuthorItems(profile, login)
                     rows = result.page.works,
                     page = 1,
                     next_page = result.page.next_page,
-                    load_more = function()
-                        networkJob(function()
-                            Trapper:info(_("Author.Today: загрузка произведений автора…"))
-                            local next_result = Client:getAuthorWorksPage(login, (state.page or 1) + 1)
-                            Trapper:reset()
-                            if not next_result.ok then
-                                showError(next_result.error, 6)
-                                return
-                            end
-                            for _, row in ipairs(next_result.page.works or {}) do
-                                state.rows[#state.rows + 1] = row
-                            end
-                            state.next_page = next_result.page.next_page
-                            state.page = (state.page or 1) + 1
-                            self:refreshMenu()
-                        end)
-                    end,
                 }
+                -- load_more присваивается ПОСЛЕ объявления: внутри
+                -- инициализатора «local state = {…}» имя state ещё не видно
+                -- (локальная переменная входит в область действия после
+                -- оператора) — замыкание ссылалось на глобальную state и
+                -- «Загрузить ещё» падал с «attempt to index global 'state'»
+                state.load_more = function()
+                    networkJob(function()
+                        Trapper:info(_("Author.Today: загрузка произведений автора…"))
+                        local next_result = Client:getAuthorWorksPage(login, (state.page or 1) + 1)
+                        Trapper:reset()
+                        if not next_result.ok then
+                            showError(next_result.error, 6)
+                            return
+                        end
+                        for _, row in ipairs(next_result.page.works or {}) do
+                            state.rows[#state.rows + 1] = row
+                        end
+                        state.next_page = next_result.page.next_page
+                        state.page = (state.page or 1) + 1
+                        self:refreshMenu()
+                    end)
+                end
                 self:openSubmenu(_("Произведения автора"), function()
                     return buildRowListItems(state.rows, state, self)
                 end, {
