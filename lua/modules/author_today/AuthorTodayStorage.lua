@@ -332,9 +332,17 @@ function AuthorTodayStorage:ensureDir(path)
 end
 
 -- Записывает байты в файл (каталог создаётся при необходимости).
+-- Атомарно: .part -> fsync -> rename (framework/atomicfile) — обрыв процесса
+-- или питания оставляет валидный файл (сравнение scripts/compare/c1: у прямой
+-- записи 8 из 60 файлов битые, у атомарной 0).
 -- Возвращает true или false, err.
 function AuthorTodayStorage:writeFile(path, data)
     self:ensureDir(path:match("^(.*)/[^/]+") or ".")
+    local atomic_ok, atomicfile = pcall(require, "atomicfile")
+    if atomic_ok and atomicfile and atomicfile.write then
+        return atomicfile.write(path, data)
+    end
+    -- атомарный помощник недоступен: прежнее поведение вместо отказа
     local file, err = io.open(path, "wb")
     if not file then return false, err end
     file:write(data)

@@ -13,6 +13,9 @@ local host = require("host")
 
 local M = {}
 
+local connecting = false -- попытка подключения идёт (общий привратник)
+local waiters = {}       -- колбэки, ждущие результата этой попытки
+
 local function connected()
     local st = host.net_status()
     return type(st) == "number" and math.floor(st / 256) % 16 ~= 0
@@ -40,18 +43,35 @@ function M.runWhenConnected(a, b)
         callback()
         return
     end
+    -- Общий привратник (принцип InkToday NetworkGate, сравнение c4): пока
+    -- попытка подключения идёт, остальные ждущие встают в очередь и получают
+    -- результат ОДНОЙ попытки — не дёргают net_connect повторно (на прошивке
+    -- он блокирующий и модальный: параллельные вызовы давали несколько
+    -- диалогов подряд, а последний вызвавший перезаписывал результат).
+    waiters[#waiters + 1] = callback
+    if connecting then return end
+    connecting = true
     local rc = host.net_connect()
-    if rc == 0 then
-        callback()
-        return
+    connecting = false
+    local ok = rc == 0
+    -- перепроверка перед отказом: прошивка могла поднять сеть, вернув не-ноль
+    -- (InkToday: «the firmware may never answer yet Wi-Fi can be up by now»)
+    if not ok then ok = connected() end
+    local list = waiters
+    waiters = {}
+    for _, cb in ipairs(list) do
+        if ok then
+            cb()
+        else
+            local UIM = require("koshim.uimanager")
+            local InfoMessage = require("koshim.infomessage")
+            UIM:show(InfoMessage:new{
+                text = "Wi-Fi недоступен.\n\nВключите Wi-Fi в настройках читалки "
+                    .. "и повторите операцию.",
+                timeout = 6,
+            })
+        end
     end
-    local UIM = require("koshim.uimanager")
-    local InfoMessage = require("koshim.infomessage")
-    UIM:show(InfoMessage:new{
-        text = "Wi-Fi недоступен.\n\nВключите Wi-Fi в настройках читалки "
-            .. "и повторите операцию.",
-        timeout = 6,
-    })
 end
 
 return M

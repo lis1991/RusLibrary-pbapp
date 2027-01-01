@@ -5655,7 +5655,7 @@ function AuthorToday:syncReadingStatus(work_id, details, path, current_state, pr
             local_newer = local_fraction ~= nil
         end
         local same_position = local_fraction ~= nil
-            and math.abs(server_fraction - math.min(local_fraction, 1)) <= 0.005
+            and math.abs(server_fraction - math.min(local_fraction, 1)) <= ATUtils.SAME_PLACE_EPS
         if not local_newer and not same_position and not self:_bookIsOpen()
             and Storage:writeLocalProgress(path, server_fraction) then
             return { percent = server_fraction, at = server_read_time }
@@ -5679,7 +5679,7 @@ function AuthorToday:syncReadingStatus(work_id, details, path, current_state, pr
     end
     if not local_newer then return nil end
 
-    if pushed_before and math.abs(percent - pushed_before) < 0.005 then
+    if pushed_before and math.abs(percent - pushed_before) < ATUtils.SAME_PLACE_EPS then
         return nil -- локально с прошлой отправки ничего не читали
     end
 

@@ -210,6 +210,13 @@ local function parseSetCookie(set_cookie_value)
     return cookies
 end
 
+-- Ключ эндпоинта для лимитов: путь без query, числовые сегменты -> {id}
+-- (принцип InkToday RateLimiter::endpointKey: у одного эндпоинта один лимит).
+local function endpointKey(url)
+    local path = url:match("^https?://[^/]+([^?]*)") or url
+    return (path:gsub("/%d+", "/{id}"))
+end
+
 local function domainOf(url)
     return url:match("^(https?://[^/]+)")
 end
@@ -224,6 +231,20 @@ function AuthorTodayClient:_fetchBody(opts)
     opts.sink = opts.sink or sink
     local result = self:performRequest(opts)
     return result, table.concat(sink_table or {})
+end
+
+--[[
+Ожидание после 429 (секунды) из тела ответа author.today:
+  retryAfter — «подождите N с», period — окно лимита (Second/Minute/Hour).
+  Принцип InkToday (learn): сервер — единственный источник настоящего лимита.
+  Неразбираемое тело: прежняя пауза в 1 с.
+]]
+function AuthorTodayClient:_rateLimitWait(body)
+    local ok, decoded = pcall(function() return ATUtils.json.decode(body or "") end)
+    if not ok or type(decoded) ~= "table" then return 1 end
+    local retryAfter = tonumber(decoded.retryAfter) or 0
+    local periodSec = ({ Second = 1, Minute = 60, Hour = 3600 })[tostring(decoded.period or "")] or 0
+    return math.max(1, retryAfter, periodSec)
 end
 
 function AuthorTodayClient:_sleepBeforeRequest()
@@ -249,6 +270,26 @@ function AuthorTodayClient:performRequest(opts, attempt)
     -- повтора с паузами замораживали экран ~10 с на страницу, журнал
     -- 2026-12-20 00:05). По умолчанию — как раньше.
     local retries = tonumber(opts.retries) or self.REQUEST_RETRIES
+    -- Блокировка эндпоинта после 429 (принцип InkToday blockUntil): короткий
+    -- остаток окна — подождать; окно больше минуты — честный отказ сразу,
+    -- синхронный sleep дольше минуты заморозил бы экран (обложки карточек
+    -- уже жаловались на ~10 с, журнал 2026-12-20).
+    if opts.url and opts.url:find(self.API, 1, true) then
+        self._blockedUntil = self._blockedUntil or {}
+        local untilTs = self._blockedUntil[endpointKey(opts.url)]
+        if untilTs then
+            local rest = untilTs - os.time()
+            if rest > 0 then
+                if rest > 60 then
+                    logger.err("author_today.koplugin: 429 window too long", opts.url)
+                    return { ok = false, status = 429,
+                             error = "Слишком много запросов, попробуйте позже." }
+                end
+                ffiutil.sleep(rest)
+            end
+            self._blockedUntil[endpointKey(opts.url)] = nil
+        end
+    end
     self:_sleepBeforeRequest()
 
     local headers = {}
@@ -267,6 +308,16 @@ function AuthorTodayClient:performRequest(opts, attempt)
     end
 
     local sink = opts.sink or ltn12.sink.table({})
+    -- первые байты тела: 429 author.today несёт лимит в JSON-теле
+    -- (rateLimit/period/retryAfter — как у InkToday ApiError)
+    local probe = {}
+    do
+        local inner_sink = sink
+        sink = function(chunk)
+            if chunk and #probe < 8192 then probe[#probe + 1] = chunk end
+            return inner_sink(chunk)
+        end
+    end
     local request = {
         url = opts.url,
         method = opts.method or "GET",
@@ -299,6 +350,22 @@ function AuthorTodayClient:performRequest(opts, attempt)
             jar[domain][cookie.name] = cookie.value
         end
         self:_persistCookies()
+    end
+
+    -- 429: лимит узнаётся из ответа сервера (принцип InkToday ApiClient):
+    -- rateLimit/period/retryAfter из тела; ждём именно его окно, а не глухие
+    -- секунды; окно >60 с — отказ вместо парковки запроса
+    if status == 429 and opts.url and opts.url:find(self.API, 1, true) then
+        local wait = self:_rateLimitWait(table.concat(probe))
+        self._blockedUntil = self._blockedUntil or {}
+        self._blockedUntil[endpointKey(opts.url)] = os.time() + wait
+        if wait <= 60 and attempt < retries then
+            ffiutil.sleep(wait)
+            return self:performRequest(opts, attempt + 1)
+        end
+        logger.err("author_today.koplugin: 429", opts.url, "wait", wait)
+        return { ok = false, status = 429,
+                 error = "Слишком много запросов, попробуйте позже." }
     end
 
     -- редиректы 301/302
